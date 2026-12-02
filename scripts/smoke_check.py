@@ -50,8 +50,10 @@ _spec.loader.exec_module(rmc)
 
 GROUPS, OWNER, KEYWORDS = rmc.read_inputs(os.environ)
 expected = rmc.render_all(APP / "templates", os.environ)
-template_cfg = yaml.safe_load((APP / "templates/config.yaml").read_text(encoding="utf-8"))
-PERSONA = template_cfg["platforms"]["qqbot"]["channel_overrides"][rmc.PLACEHOLDER_GROUP]["system_prompt"]
+# The persona every group must get: the template's, with the {{KNOWLEDGE}} line replaced by knowledge.md.
+rendered_cfg = yaml.safe_load(expected["config.yaml"])
+PERSONA = next(iter(rendered_cfg["platforms"]["qqbot"]["channel_overrides"].values()))["system_prompt"]
+KNOWLEDGE = rmc.read_knowledge(APP / "templates")
 print(f"(fake env: {len(GROUPS)} groups, {len(KEYWORDS)} keywords)")
 
 # ── 1. managed files rendered + synced into /opt/data ──
@@ -109,9 +111,11 @@ if qq is not None:
         check(f"gateway: {key} == env", extra.get(key) == want, str(extra.get(key)))
     check("gateway: channel_overrides has exactly the env groups", sorted(qq.channel_overrides) == sorted(GROUPS),
           str(sorted(qq.channel_overrides)))
-    check("gateway: every group gets the template persona",
+    check("gateway: every group gets the rendered persona",
           all(getattr(qq.channel_overrides.get(g), "system_prompt", None) == PERSONA for g in GROUPS),
           f"{len(PERSONA)} chars, starts {PERSONA[:12]!r}")
+    check("gateway: persona carries knowledge.md, no placeholder left",
+          KNOWLEDGE in PERSONA and rmc.PLACEHOLDER_KNOWLEDGE not in PERSONA, f"knowledge {len(KNOWLEDGE)} chars")
     check("gateway: QQ app id comes from the (fake) env", str(extra.get("app_id")) == os.environ.get("QQ_APP_ID"),
           str(extra.get("app_id")))
 

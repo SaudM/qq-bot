@@ -22,7 +22,7 @@ nousresearch/hermes-agent:v0.22.4（digest 钉死）
  ├─ 内置 plugins/platforms/qqbot        官方 QQ 适配器
  └─ 本仓库加的 /opt/lingmou-qqbot/
      ├─ plugin/                         用户插件：同名覆盖内置 qqbot，继承它的 QQAdapter，加上入群审批和新人欢迎
-     ├─ templates/                      受管配置模板：config.yaml、qq_group_admin.yaml（不含群号、群主、关键词）
+     ├─ templates/                      受管配置模板：config.yaml、qq_group_admin.yaml（不含群号、群主、关键词）、knowledge.md
      ├─ render_managed_config.py        按 .env 里的 QQBOT_* 变量，从模板生成最终配置
      └─ stage2-hook                     启动钩子
 ```
@@ -31,9 +31,9 @@ nousresearch/hermes-agent:v0.22.4（digest 钉死）
 - **用户插件**：Hermes 会优先加载 `/opt/data/plugins/` 里和内置插件同名的插件。本插件复用内置 qqbot 的注册逻辑，只把适配器换成 `GroupAdminQQAdapter`。这个子类在连接 QQ 时多订阅群成员事件（`GROUP_MEMBER_EVENT`），用来处理入群申请和新人入群；还会拦下群主私聊里的「通过 N / 拒绝 N」。其他行为都沿用内置适配器。
 - **受管配置**：`config/config.yaml`（模型、工具、群 ACL、人设、斜杠命令权限）和 `config/qq_group_admin.yaml`（欢迎语、关键词规则）。仓库里只放模板，部署相关的值（群 openid、群主 openid、关键词）由部署方填在 `.env` 里。
 - **启动钩子**：通过 s6-overlay 的 `S6_STAGE2_HOOK` 接入。每次容器启动，在官方初始化脚本和所有服务之前，以 root 执行：
-  1. 读 `QQBOT_GROUP_OPENIDS`、`QQBOT_OWNER_OPENID`、`QQBOT_APPROVE_KEYWORDS`，按 YAML 结构把它们填进模板：所有群进群白名单，每个群配同一份人设，群主进斜杠命令白名单和审批配置。
+  1. 读 `QQBOT_GROUP_OPENIDS`、`QQBOT_OWNER_OPENID`、`QQBOT_APPROVE_KEYWORDS`，按 YAML 结构把它们填进模板：所有群进群白名单，每个群配同一份人设（人设里的 `{{KNOWLEDGE}}` 行换成 `knowledge.md` 全文），群主进斜杠命令白名单和审批配置。
   2. 用生成的配置和镜像里的插件覆盖 `/opt/data` 里的 `config.yaml`、`qq_group_admin.yaml`、`plugins/platforms/qqbot/`。`.env`、会话、日志、待审批记录等其他数据不碰。
-  3. 任何一个变量缺失或格式不对，就用中文写明原因，以退出码 78 停止容器，Hermes 一点都不会启动。
+  3. 任何一个变量缺失或格式不对，或者 `knowledge.md` 缺失、为空、人设里找不到接入行，就用中文写明原因，以退出码 78 停止容器，Hermes 一点都不会启动。
 
   之后官方初始化照常进行：修正文件属主、迁移配置格式、启动 gateway。
 
@@ -43,6 +43,7 @@ nousresearch/hermes-agent:v0.22.4（digest 钉死）
 Dockerfile                          基础镜像（digest 钉死）+ 本仓库的文件；test 阶段跑全部单元测试
 config/config.yaml                  受管 Hermes 配置模板：模型、工具集、群 ACL 结构、人设、斜杠命令权限
 config/qq_group_admin.yaml          受管群管理配置模板：欢迎语、关键词规则
+config/knowledge.md                 官方文档知识（精选问答 + 链接目录），启动时接进每个群的人设
 plugin/                             QQ 群管理插件（覆盖内置 platforms/qqbot）
 plugin/tests/                       插件单元测试
 docker/stage2-hook                  启动钩子
@@ -88,11 +89,15 @@ docker compose up -d
 ## 怎么改人设、欢迎语、关键词
 
 - **人设**：`config/config.yaml` 里 `platforms.qqbot.channel_overrides."__ALL_GROUPS__".system_prompt`。`__ALL_GROUPS__` 是占位键，启动时会复制给每个群，不要改成真实的群号。
+- **官方文档知识**：`config/knowledge.md`，从官方文档 docs.lmuai.ai 整理的「精选问答 + 链接目录」。启动时渲染脚本把人设里「# 官方文档知识」下面单独一行的 `{{KNOWLEDGE}}` 换成这个文件的全文，机器人只按它回答文档相关问题。
+  - 更新：照着文档改 `knowledge.md`。问答每条写成「问：… 答：…」，答案末尾附来源链接 `[页面标题](https://docs.lmuai.ai/cn/docs/...)`；只写文档里明确写着的内容；价格、额度、模型 ID 清单这类会变的东西不写进答案，只给页面链接。工具配置、开放 API 这两组页面只在「链接目录」里各写一行。
+  - 控制篇幅：整个文件不超过 6000 个汉字（单元测试会检查）。它每次 @ 都随人设发给模型，越长越慢、越贵。
+  - `knowledge.md` 缺失、为空，或人设里的 `{{KNOWLEDGE}}` 行被删掉、重复，渲染都会失败，容器拒绝启动（和缺 `.env` 变量一样）。不要在 `knowledge.md` 里写 `{{KNOWLEDGE}}`。
 - **欢迎语**：`config/qq_group_admin.yaml` 里的 `welcome_text`，开头会自动 @ 新人。
 - **关键词、群、群主**：不在仓库里，改服务器上的 `.env`（`QQBOT_APPROVE_KEYWORDS`、`QQBOT_GROUP_OPENIDS`、`QQBOT_OWNER_OPENID`），然后 `docker compose up -d`，不用重新出包。
 - 模板里的 `allow_admin_from`、`group_allow_admin_from`、`group_allow_from`、`group_allowed_chats`、`groups`、`approve_keywords` 必须保持为空列表，`owner_openid` 必须保持为空字符串。渲染脚本发现它们不为空会拒绝启动，以免有人把真实值提交进公开仓库。
 
-改完人设或欢迎语后，提交，再用 `scripts/release.sh` 出新包，按部署说明的「升级」一节部署。直接改服务器上 `data/` 里的文件没用，每次启动都会被重新生成的版本覆盖。
+改完人设、知识或欢迎语后，先跑单元测试（`docker/tests` 会检查占位行和知识文件），提交，再用 `scripts/release.sh` 出新包，按部署说明的「升级」一节部署。直接改服务器上 `data/` 里的文件没用，每次启动都会被重新生成的版本覆盖。
 
 不要往配置里写密钥。需要密钥的地方用 `${环境变量名}` 引用（例如 `model.api_key: ${HERMES_CUSTOM_API_LMUAI_COM_API_KEY}`），变量加到 `deploy/.env.example`，值由部署方填。
 

@@ -14,11 +14,11 @@ ARG LINGMOU_QQBOT_VERSION=dev
 ARG GIT_COMMIT=unknown
 
 # /opt/lingmou-qqbot/
-#   templates/   config.yaml、qq_group_admin.yaml 模板（不含群号、群主、关键词）
+#   templates/   config.yaml、qq_group_admin.yaml 模板（不含群号、群主、关键词），knowledge.md 官方文档知识
 #   plugin/      群管理插件（不含 tests/）
 #   render_managed_config.py  按 .env 的 QQBOT_* 变量从模板生成最终配置
-#   stage2-hook  每次启动：生成配置 → 覆盖到 /opt/data；缺变量就停止容器
-COPY config/config.yaml config/qq_group_admin.yaml /opt/lingmou-qqbot/templates/
+#   stage2-hook  每次启动：生成配置 → 覆盖到 /opt/data；缺变量或缺知识文件就停止容器
+COPY config/config.yaml config/qq_group_admin.yaml config/knowledge.md /opt/lingmou-qqbot/templates/
 COPY plugin/ /opt/lingmou-qqbot/plugin/
 COPY docker/render_managed_config.py docker/stage2-hook /opt/lingmou-qqbot/
 RUN rm -rf /opt/lingmou-qqbot/plugin/tests \

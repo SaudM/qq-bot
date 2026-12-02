@@ -8,7 +8,9 @@
 # the CMD. So nothing of Hermes has started yet when it runs.
 #
 # 1. Render config.yaml + qq_group_admin.yaml from the templates in the image and the
-#    QQBOT_GROUP_OPENIDS / QQBOT_OWNER_OPENID / QQBOT_APPROVE_KEYWORDS env vars.
+#    QQBOT_GROUP_OPENIDS / QQBOT_OWNER_OPENID / QQBOT_APPROVE_KEYWORDS env vars. The persona's
+#    {{KNOWLEDGE}} line is replaced by templates/knowledge.md (official-docs Q&A + link list);
+#    knowledge.md itself is not copied to $HERMES_HOME, it only lives inside config.yaml.
 # 2. Overwrite the managed files in $HERMES_HOME (/opt/data) with the rendered files and
 #    the plugin copy from the image:
 #      config.yaml, qq_group_admin.yaml, plugins/platforms/qqbot/
@@ -17,7 +19,8 @@
 #    The image's 01-hermes-setup then re-owns config.yaml to the runtime user (after any
 #    HERMES_UID remap) and runs the config-schema migration on the fresh copy. The plugin
 #    tree and qq_group_admin.yaml stay root-owned and world-readable (read-only at runtime).
-# 3. If either step fails (e.g. a required variable is missing), print why in Chinese and
+# 3. If either step fails (e.g. a required variable is missing, knowledge.md is missing or empty,
+#    or the persona has no {{KNOWLEDGE}} line), print why in Chinese and
 #    stop the container with exit code 78 before anything else starts. A cont-init script
 #    cannot do this: s6 ignores cont-init failures unless S6_BEHAVIOUR_IF_STAGE2_FAILS is
 #    raised for the whole image, and halting from cont-init does not stop the boot.

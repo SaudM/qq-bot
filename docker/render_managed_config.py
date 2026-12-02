@@ -13,11 +13,13 @@ What gets filled in (by structure, via ruamel round-trip so comments and the per
     config.yaml  platforms.qqbot.group_allow_from / group_allowed_chats  <- every group
                  platforms.qqbot.allow_admin_from / group_allow_admin_from <- the owner
                  platforms.qqbot.channel_overrides: the single template entry keyed
-                 ``__ALL_GROUPS__`` is replaced by one copy per group
+                 ``__ALL_GROUPS__`` is replaced by one copy per group, after the line
+                 ``{{KNOWLEDGE}}`` in its system_prompt is replaced by templates/knowledge.md
     qq_group_admin.yaml  owner_openid, groups, approve_keywords
 
-Any missing / empty / malformed variable -> exit code 2, a Chinese message on stderr naming the
-variable, and nothing written to --out. The hook then stops the container.
+Any missing / empty / malformed variable, a missing or empty knowledge.md, or a persona without
+exactly one ``{{KNOWLEDGE}}`` line -> exit code 2, a Chinese message on stderr, and nothing written
+to --out. The hook then stops the container.
 """
 
 from __future__ import annotations
@@ -33,11 +35,14 @@ from typing import Mapping
 
 from ruamel.yaml import YAML
 from ruamel.yaml.comments import CommentedMap, CommentedSeq
-from ruamel.yaml.scalarstring import DoubleQuotedScalarString
+from ruamel.yaml.scalarstring import DoubleQuotedScalarString, LiteralScalarString
 
 PLACEHOLDER_GROUP = "__ALL_GROUPS__"
+# A line of its own in the persona; replaced by the whole knowledge file.
+PLACEHOLDER_KNOWLEDGE = "{{KNOWLEDGE}}"
 CONFIG_NAME = "config.yaml"
 GROUP_ADMIN_NAME = "qq_group_admin.yaml"
+KNOWLEDGE_NAME = "knowledge.md"
 # Same shape the plugin accepts for openids (group_admin_adapter._OPENID_RE).
 _OPENID_RE = re.compile(r"^[A-Za-z0-9_-]+$")
 
@@ -114,7 +119,36 @@ def _fill_seq(parent: CommentedMap, key: str, values: list[str], where: str) -> 
     parent[key] = new
 
 
-def render_config(text: str, groups: list[str], owner: str) -> str:
+def read_knowledge(templates: Path) -> str:
+    """Load knowledge.md: BOM, trailing spaces and surrounding blank lines dropped (they would force
+    the persona out of YAML block style). Missing or blank -> RenderError."""
+    path = templates / KNOWLEDGE_NAME
+    try:
+        raw = path.read_text(encoding="utf-8")
+    except FileNotFoundError:
+        raise RenderError(f"缺少知识文件 {KNOWLEDGE_NAME}（官方文档精选问答 + 链接目录），镜像打包不完整") from None
+    except (OSError, UnicodeDecodeError) as exc:
+        raise RenderError(f"读不了知识文件 {KNOWLEDGE_NAME}：{type(exc).__name__}") from None
+    text = "\n".join(line.rstrip() for line in raw.lstrip("\ufeff").splitlines()).strip("\n")
+    if not text.strip():
+        raise RenderError(f"知识文件 {KNOWLEDGE_NAME} 是空的，机器人没有可依据的文档知识")
+    if PLACEHOLDER_KNOWLEDGE in text:
+        raise RenderError(f"知识文件 {KNOWLEDGE_NAME} 里不能出现占位符 {PLACEHOLDER_KNOWLEDGE}")
+    return text
+
+
+def inject_knowledge(prompt: str, knowledge: str, where: str) -> str:
+    """Replace the single ``{{KNOWLEDGE}}`` line of the persona with the knowledge text."""
+    lines = prompt.split("\n")
+    hits = [i for i, line in enumerate(lines) if line.strip() == PLACEHOLDER_KNOWLEDGE]
+    if len(hits) != 1 or prompt.count(PLACEHOLDER_KNOWLEDGE) != 1:
+        raise RenderError(f"模板 {where} 的 system_prompt 里必须有且只有一行 {PLACEHOLDER_KNOWLEDGE}（知识接入点），"
+                          f"现在有 {prompt.count(PLACEHOLDER_KNOWLEDGE)} 处")
+    i = hits[0]
+    return "\n".join(lines[:i] + knowledge.split("\n") + lines[i + 1:])
+
+
+def render_config(text: str, groups: list[str], owner: str, knowledge: str) -> str:
     y = _yaml()
     cfg = y.load(text)
     try:
@@ -133,6 +167,8 @@ def render_config(text: str, groups: list[str], owner: str) -> str:
     persona = overrides[PLACEHOLDER_GROUP]
     if not isinstance(persona, dict) or not persona.get("system_prompt"):
         raise RenderError(f"模板 {where}.channel_overrides.{PLACEHOLDER_GROUP} 缺少 system_prompt（人设）")
+    persona["system_prompt"] = LiteralScalarString(
+        inject_knowledge(str(persona["system_prompt"]), knowledge, f"{where}.channel_overrides.{PLACEHOLDER_GROUP}"))
     rendered = CommentedMap()
     for gid in groups:
         rendered[DoubleQuotedScalarString(gid)] = copy.deepcopy(persona)
@@ -164,8 +200,9 @@ def render_group_admin(text: str, groups: list[str], owner: str, keywords: list[
 
 def render_all(templates: Path, env: Mapping[str, str]) -> dict[str, str]:
     groups, owner, keywords = read_inputs(env)
+    knowledge = read_knowledge(templates)
     return {
-        CONFIG_NAME: render_config((templates / CONFIG_NAME).read_text(encoding="utf-8"), groups, owner),
+        CONFIG_NAME: render_config((templates / CONFIG_NAME).read_text(encoding="utf-8"), groups, owner, knowledge),
         GROUP_ADMIN_NAME: render_group_admin(
             (templates / GROUP_ADMIN_NAME).read_text(encoding="utf-8"), groups, owner, keywords),
     }
@@ -181,7 +218,8 @@ def main(argv: list[str] | None = None, env: Mapping[str, str] | None = None) ->
     except RenderError as exc:
         for line in str(exc).splitlines():
             print(f"[lingmou-render] 错误：{line}", file=sys.stderr)
-        print("[lingmou-render] 请在 docker-compose.yml 同目录的 .env 里填好后，用 docker compose up -d 重新启动。", file=sys.stderr)
+        print("[lingmou-render] 缺环境变量的，请在 docker-compose.yml 同目录的 .env 里填好后，用 docker compose up -d 重新启动；"
+              "模板或知识文件有问题的，需要修好后重新出包。", file=sys.stderr)
         return 2
     args.out.mkdir(parents=True, exist_ok=True)
     for name, text in files.items():
@@ -190,7 +228,8 @@ def main(argv: list[str] | None = None, env: Mapping[str, str] | None = None) ->
         tmp.replace(args.out / name)
     groups, _owner, keywords = read_inputs(os.environ if env is None else env)
     # Counts only: openids and keywords are deployment data, keep them out of the log.
-    print(f"[lingmou-render] 已生成 {CONFIG_NAME}、{GROUP_ADMIN_NAME}：{len(groups)} 个群，1 个群主，{len(keywords)} 个关键词")
+    print(f"[lingmou-render] 已生成 {CONFIG_NAME}、{GROUP_ADMIN_NAME}：{len(groups)} 个群，1 个群主，{len(keywords)} 个关键词，"
+          f"人设已接入 {KNOWLEDGE_NAME}")
     return 0
 
 
