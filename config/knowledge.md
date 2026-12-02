@@ -8,13 +8,13 @@
 答：① 在 [api.lmuai.ai](https://api.lmuai.ai) 用邮箱和密码注册；② 登录后点左侧菜单「充值/订阅」，订阅套餐（按月享用固定额度）或直接充值余额；③ 点左侧菜单「API 密钥」→「创建密钥」，名称随意，记下 sk- 开头的密钥；④ 在工具里填好请求地址和密钥即可使用。[快速开始](https://docs.lmuai.ai/cn/docs/guide/getting-started)
 
 问：请求地址（Base URL）怎么填？
-答：Anthropic 协议填 https://api.lmuai.ai（不带 /v1），用于 Claude Code、Cherry Studio、Trae、官方 anthropic SDK 等；OpenAI 协议填 https://api.lmuai.ai/v1（要带 /v1），用于 Cursor、Cline、OpenCode、官方 openai SDK 等；Gemini 原生协议主机是 https://api.lmuai.ai，路径用 /v1beta/models/...。三种协议用同一把 sk- 密钥。填错协议会报 401 或 404。[接入协议](https://docs.lmuai.ai/cn/docs/guide/api-protocols)
+答：Anthropic 协议填 `https://api.lmuai.ai`（不带 /v1），用于 Claude Code、Cherry Studio、Trae、官方 anthropic SDK 等；OpenAI 协议填 `https://api.lmuai.ai/v1`（要带 /v1），用于 Cursor、Cline、OpenCode、官方 openai SDK 等；Gemini 原生协议主机是 `https://api.lmuai.ai`，路径用 `/v1beta/models/...`。三种协议用同一把 sk- 密钥。填错协议会报 401 或 404。Codex CLI / Codex App 的 config.toml 照 Codex 教程模板填，不套用这里的 /v1。[接入协议](https://docs.lmuai.ai/cn/docs/guide/api-protocols)
 
 问：Claude Code 怎么接？
-答：Claude Code 走 Anthropic 协议，地址填 https://api.lmuai.ai（不带 /v1），密钥填 sk- 开头的灵眸密钥，模型 ID 填在 settings.json 的 "model" 字段。推荐用 CC Switch 一键导入，也可以照教程手动配置。[快速开始](https://docs.lmuai.ai/cn/docs/guide/getting-started)，教程：[CC Switch 一键导入](https://docs.lmuai.ai/cn/docs/tools/cc-switch)、[Claude Code CLI](https://docs.lmuai.ai/cn/docs/tools/claude-code)
+答：Claude Code 走 Anthropic 协议，地址填 `https://api.lmuai.ai`（不带 /v1），密钥填 sk- 开头的灵眸密钥，模型 ID 填在 settings.json 的 "model" 字段。推荐用 CC Switch 一键导入，也可以照教程手动配置。[快速开始](https://docs.lmuai.ai/cn/docs/guide/getting-started)，教程：[CC Switch 一键导入](https://docs.lmuai.ai/cn/docs/tools/cc-switch)、[Claude Code CLI](https://docs.lmuai.ai/cn/docs/tools/claude-code)
 
 问：Codex CLI / Codex App 怎么接？
-答：按对应教程写好 ~/.codex/config.toml，密钥写在配置里的请求头（http_headers）中，不需要第三方配置工具。之前登录过官方或其他平台账号的，先退出再配置。教程：[Codex CLI（Mac/Linux）](https://docs.lmuai.ai/cn/docs/tools/codex-cli-mac)、[Codex CLI（Windows）](https://docs.lmuai.ai/cn/docs/tools/codex-cli-windows)、[Codex App 桌面版](https://docs.lmuai.ai/cn/docs/tools/codex-app)；来源：[常见问题](https://docs.lmuai.ai/cn/docs/guide/faq)
+答：按对应教程写好 ~/.codex/config.toml：Codex 的 base_url 以教程模板为准，模板里写的是 `https://api.lmuai.ai`（不带 /v1，常见问题第 10 条的模板也一样），密钥写在配置里的请求头（http_headers）中，不需要第三方配置工具。之前登录过官方或其他平台账号的，先退出再配置。教程：[Codex CLI（Mac/Linux）](https://docs.lmuai.ai/cn/docs/tools/codex-cli-mac)、[Codex CLI（Windows）](https://docs.lmuai.ai/cn/docs/tools/codex-cli-windows)、[Codex App 桌面版](https://docs.lmuai.ai/cn/docs/tools/codex-app)；来源：[常见问题](https://docs.lmuai.ai/cn/docs/guide/faq)
 
 问：能用哪些模型？和用哪种协议有关吗？
 答：能调哪些模型由 API Key 所属分组（你买的套餐）决定，和协议无关。当前 Key 实际能用的模型，在后台「API 密钥」详情或「可用模型」页查看；调用分组外的模型会报「模型不可用 / No available accounts」。全部模型 ID 和按场景选型见 [模型广场](https://docs.lmuai.ai/cn/docs/guide/models)。[接入协议](https://docs.lmuai.ai/cn/docs/guide/api-protocols)
@@ -23,7 +23,7 @@
 答：到模型广场点模型卡片复制 ID：Claude Code 填 settings.json 的 "model" 字段；Codex CLI 填 ~/.codex/config.toml 的 model = "..."；Cherry Studio、VS Code 插件在模型下拉框里粘贴。[模型广场](https://docs.lmuai.ai/cn/docs/guide/models)
 
 问：Claude Max 分组的密钥能用在哪？
-答：只能在 Claude Code（CLI、桌面版、VS Code 插件）里用，只走 Anthropic 协议 https://api.lmuai.ai；不能用在 Codex CLI、Cursor、Cherry Studio 等走 OpenAI 协议的工具上，也不能填 /v1 地址。要在 OpenAI 协议工具里用，请改用按量充值或普通订阅分组的密钥。[接入协议](https://docs.lmuai.ai/cn/docs/guide/api-protocols)
+答：只能在 Claude Code（CLI、桌面版、VS Code 插件）里用，只走 Anthropic 协议 `https://api.lmuai.ai`；不能用在 Codex CLI、Cursor、Cherry Studio 等走 OpenAI 协议的工具上，也不能填 /v1 地址。要在 OpenAI 协议工具里用，请改用按量充值或普通订阅分组的密钥。[接入协议](https://docs.lmuai.ai/cn/docs/guide/api-protocols)
 
 问：需要科学上网吗？国外能直连吗？
 答：不需要代理。api.lmuai.ai 是国际站网关，境外网络可以直接调用，不用 VPN 或代理。反过来，挂着代理时出口 IP 自动切换，容易造成断流，直连最快也最稳。[常见问题](https://docs.lmuai.ai/cn/docs/guide/faq)
@@ -37,7 +37,7 @@
 答：常见的「exceeded retry limit, last status: 429」是当日额度用完了：到「我的订阅」确认；要增加额度，购买不同规格的套餐，再在后台 API 密钥里切到新套餐的分组。注意买相同套餐是续期，不是增量。429 也可能是并发、RPM 或上游额度受限，这时降低并发和 RPM，指数退避后有限次重试。[常见问题](https://docs.lmuai.ai/cn/docs/guide/faq)、[错误码速查](https://docs.lmuai.ai/cn/docs/guide/errors)
 
 问：其他状态码分别是什么意思？
-答：400 请求体、参数或模型 ID 不合法，改请求，重试没用；402 余额不足，充值或减少任务量；403 分组没开通该能力（如图片生成）或余额、订阅、权限不足，ACCESS_DENIED 多半是 IP 白名单或黑名单拦截；404 OpenAI 地址漏了 /v1、Anthropic 地址多了 /v1、Gemini 没用 /v1beta/models/...，或该接口不支持当前分组；413 图生图请求体太大，压缩图片；500 内部或容量错误，记下请求 ID 后有限次重试；502 上游暂时失败，退避重试；503 无可用上游或上游过载，也可能是环境变量覆盖了密钥；504 网关或上游超时，重新发起请求。能重试的是 429、502、503、504 和网络中断，建议 2～3 次；400、401 和余额、权限、参数错误要先改请求。[错误码速查](https://docs.lmuai.ai/cn/docs/guide/errors)
+答：400 请求体、参数或模型 ID 不合法，改请求，重试没用；402 余额不足，充值或减少任务量；403 分组没开通该能力（如图片生成）或余额、订阅、权限不足，ACCESS_DENIED 多半是 IP 白名单或黑名单拦截；404 OpenAI 地址漏了 /v1、Anthropic 地址多了 /v1、Gemini 没用 `/v1beta/models/...`，或该接口不支持当前分组；413 图生图请求体太大，压缩图片；500 内部或容量错误，记下请求 ID 后有限次重试；502 上游暂时失败，退避重试；503 无可用上游或上游过载，也可能是环境变量覆盖了密钥；504 网关或上游超时，重新发起请求。能重试的是 429、502、503、504 和网络中断，建议 2～3 次；400、401 和余额、权限、参数错误要先改请求。[错误码速查](https://docs.lmuai.ai/cn/docs/guide/errors)
 
 问：报 503 No available accounts 怎么办？
 答：常见原因是 ~/.zshrc 或 ~/.bashrc 里设了 ANTHROPIC_AUTH_TOKEN、ANTHROPIC_BASE_URL、ANTHROPIC_MODEL 环境变量，覆盖了 IDE 里配置的密钥。删掉这几行后执行 source ~/.zshrc 并重启 IDE；或者把它们挪到单独的 ~/.claude_env 文件，只在启动 Claude Code 时用 source ~/.claude_env && claude 加载。另外，调用了不在你分组里的模型也会报 No available accounts。[常见问题](https://docs.lmuai.ai/cn/docs/guide/faq)
@@ -49,13 +49,13 @@
 答：同一段对话里跨分组切换了 Claude 模型，新分组的上游验证不了旧对话里的思考签名，重试也没用。切换分组时新开对话，或同一会话固定用一个分组。[常见问题](https://docs.lmuai.ai/cn/docs/guide/faq)
 
 问：报 400 Unknown parameter: 'tools[0].n'？
-答：图片接口不接受 tools 参数：删掉请求里的 tools 字段；要一次生成多张，把 n 放在顶层（只有 /v1/images/generations 支持）。[常见问题](https://docs.lmuai.ai/cn/docs/guide/faq)
+答：图片接口不接受 tools 参数：删掉请求里的 tools 字段；要一次生成多张，把 n 放在顶层（只有 `/v1/images/generations` 支持）。[常见问题](https://docs.lmuai.ai/cn/docs/guide/faq)
 
 问：Windows 提示「禁止运行脚本」或「CODEX 无法识别为 cmdlet」？
 答：前者在终端运行 Set-ExecutionPolicy RemoteSigned -Scope CurrentUser，再开新终端；后者是 Node.js 没装好，重新安装 Node.js 20+ 后重开终端。[常见问题](https://docs.lmuai.ai/cn/docs/guide/faq)
 
 问：排查报错前要准备什么？
-答：记下响应头里的请求 ID 和完整报错文本，这是定位问题最有用的信息。求助时不要发送完整的 API Key。[错误码速查](https://docs.lmuai.ai/cn/docs/guide/errors)
+答：记下响应头里的请求 ID 和完整报错文本，这是定位问题最有用的信息。在群里 @群主 或 @管理员 求助时附上请求 ID 和完整报错文本，不要发送完整的 API Key。[错误码速查](https://docs.lmuai.ai/cn/docs/guide/errors)
 
 ### 余额、用量与 Token
 
@@ -82,7 +82,7 @@
 答：请求和响应内容（prompt 与模型回复）不持久化，转发完成即从内存释放，不用于人工分析或模型训练，也不出售给第三方。会保留的是调用元数据（时间、模型、token、耗时、状态码）和错误日志（可能含截断的请求片段），都存在中国国内，保留期限见数据与隐私页。账户数据（邮箱、手机号、订单、API Key）只存在国内，不跨境。请求内容要经海外通道才能到达模型提供方，全程 TLS 加密，海外节点不存数据、不带用户身份。请不要通过 API 发送国家秘密、商业秘密、身份证号等高敏感数据。[数据与隐私](https://docs.lmuai.ai/cn/docs/guide/privacy)
 
 问：服务稳定吗？偶尔失败怎么办？
-答：同一模型背后接入多条独立通道，持续探测健康度，主通道返回 5xx、限流或超时时自动切到备用通道；流式响应中断时，对支持的协议会尝试续传。切换会带来毫秒到秒级的额外延迟，失败请求只做有限次重试。任何系统都做不到 100% 可用，如果同一类请求 5 分钟内多次失败，记下请求 ID 再求助。各档位的可用性目标见 [稳定性架构](https://docs.lmuai.ai/cn/docs/guide/reliability)。
+答：同一模型背后接入多条独立通道，持续探测健康度，主通道返回 5xx、限流或超时时自动切到备用通道；流式响应中断时，对支持的协议会尝试续传。切换会带来毫秒到秒级的额外延迟，失败请求只做有限次重试。任何系统都做不到 100% 可用，如果同一类请求 5 分钟内多次失败，记下请求 ID，@群主 或 @管理员 反馈。各档位的可用性目标见 [稳定性架构](https://docs.lmuai.ai/cn/docs/guide/reliability)。
 
 ### 推荐有奖与企业方案
 
