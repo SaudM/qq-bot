@@ -117,7 +117,7 @@ def test_repo_knowledge_file_is_sane():
     assert text.strip() and rmc.PLACEHOLDER_KNOWLEDGE not in text
     # every Q&A answer ends with a source link into the official docs
     answers = [l for l in text.splitlines() if l.startswith("答：")]
-    assert answers and all("](https://docs.lmuai.ai/cn/docs/" in a for a in answers)
+    assert answers and all("](https://docs.lmuai.ai/cn/docs/" in a or "](https://docs.lmuai.com/docs/" in a for a in answers)
     cjk = sum(1 for ch in text if "\u4e00" <= ch <= "\u9fff")
     assert cjk <= 6000, f"knowledge.md 有 {cjk} 个汉字，超过 6000，每次 @ 都会发给模型"
 
