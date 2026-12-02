@@ -1,0 +1,283 @@
+"""Group-admin logic for the QQ Bot override: config, join-request decisions, owner
+commands, notification text and the pending-request store.
+
+Kept free of adapter state so it can be unit-tested on its own; the adapter subclass in
+``group_admin_adapter.py`` wires it to QQ events.
+"""
+
+from __future__ import annotations
+
+import json
+import logging
+import re
+import time
+from dataclasses import dataclass
+from pathlib import Path
+from typing import Any, Optional
+
+logger = logging.getLogger(__name__)
+
+CONFIG_FILENAME = "qq_group_admin.yaml"
+PENDING_FILENAME = "qq_group_admin_pending.json"
+
+# Join-request outcomes (see decide_join_request).
+ALREADY_APPROVED = "already_approved"
+APPROVE = "approve"
+FORWARD = "forward"
+
+# "通过 3" / "拒绝 3": whole message, optional spaces around and between, ASCII digits only.
+_OWNER_COMMAND_RE = re.compile(r"^\s*(通过|拒绝)\s*([0-9]+)\s*$")
+_OWNER_OPS = {"通过": "approve", "拒绝": "decline"}
+
+
+@dataclass(frozen=True)
+class GroupAdminConfig:
+    owner_openid: str = ""
+    groups: frozenset = frozenset()
+    approve_keywords: tuple = ()
+    welcome_text: str = ""
+
+    @property
+    def active(self) -> bool:
+        """Review and welcome only run when both an owner and at least one group are configured."""
+        return bool(self.owner_openid and self.groups)
+
+    def covers(self, group_openid: str) -> bool:
+        return self.active and str(group_openid or "") in self.groups
+
+
+EMPTY_CONFIG = GroupAdminConfig()
+
+
+def _str_list(raw: Any, name: str) -> list:
+    if raw is None:
+        return []
+    if not isinstance(raw, list):
+        raise ValueError(f"{name} must be a list")
+    return [str(item).strip() for item in raw if item is not None and str(item).strip()]
+
+
+def parse_config(data: Any) -> GroupAdminConfig:
+    """Build a config from the parsed YAML mapping; raises ValueError on a wrong shape."""
+    if data is None:
+        return EMPTY_CONFIG
+    if not isinstance(data, dict):
+        raise ValueError("top level must be a mapping")
+    welcome = data.get("welcome_text") or ""
+    if not isinstance(welcome, str):
+        raise ValueError("welcome_text must be a string")
+    return GroupAdminConfig(
+        owner_openid=str(data.get("owner_openid") or "").strip(),
+        groups=frozenset(_str_list(data.get("groups"), "groups")),
+        approve_keywords=tuple(_str_list(data.get("approve_keywords"), "approve_keywords")),
+        welcome_text=welcome.strip("\n"),
+    )
+
+
+class ConfigFile:
+    """Reads the YAML config and re-reads it whenever its mtime/size changes, so edits apply
+    without a gateway restart. A missing or invalid file means "inactive" (fail closed)."""
+
+    def __init__(self, path: Path):
+        self.path = Path(path)
+        self._signature: Optional[tuple] = None
+        self._config: GroupAdminConfig = EMPTY_CONFIG
+
+    def get(self) -> GroupAdminConfig:
+        try:
+            st = self.path.stat()
+        except FileNotFoundError:
+            if self._signature != ("missing",):
+                logger.info("QQ group admin: %s not found; review/welcome inactive", self.path)
+                self._signature, self._config = ("missing",), EMPTY_CONFIG
+            return self._config
+        signature = (st.st_mtime_ns, st.st_size)
+        if signature == self._signature:
+            return self._config
+        self._signature = signature
+        try:
+            from utils import fast_safe_load  # Hermes' own YAML reader (ruamel)
+            with open(self.path, encoding="utf-8-sig") as fh:
+                self._config = parse_config(fast_safe_load(fh))
+            logger.info(
+                "QQ group admin: config loaded from %s (active=%s, groups=%d, keywords=%d)",
+                self.path, self._config.active, len(self._config.groups), len(self._config.approve_keywords))
+        except Exception as exc:
+            logger.warning("QQ group admin: invalid config %s (%s); review/welcome inactive", self.path, exc)
+            self._config = EMPTY_CONFIG
+        return self._config
+
+
+# ── Join-request decision ──
+
+def _verify_info(event: dict) -> dict:
+    info = event.get("verify_info")
+    return info if isinstance(info, dict) else {}
+
+
+def _qa_list(event: dict) -> list:
+    qa = _verify_info(event).get("review_qa_list")
+    return [item for item in qa if isinstance(item, dict)] if isinstance(qa, list) else []
+
+
+def matches_keywords(event: dict, keywords) -> bool:
+    """True when verify_message or any review answer contains a keyword (case-insensitive,
+    keywords stripped of surrounding whitespace, empty keywords ignored)."""
+    needles = [str(k).strip().lower() for k in keywords or () if str(k).strip()]
+    if not needles:
+        return False
+    texts = [str(_verify_info(event).get("verify_message") or "")]
+    texts += [str(item.get("answer") or "") for item in _qa_list(event)]
+    return any(needle in text.lower() for text in texts if text for needle in needles)
+
+
+def decide_join_request(event: dict, keywords) -> str:
+    """a) auto_approved present -> ALREADY_APPROVED; b) risk_tips -> FORWARD regardless of answers;
+    c) keyword hit -> APPROVE; d) otherwise FORWARD."""
+    if event.get("auto_approved") is not None:
+        return ALREADY_APPROVED
+    if str(event.get("risk_tips") or "").strip():
+        return FORWARD
+    if matches_keywords(event, keywords):
+        return APPROVE
+    return FORWARD
+
+
+# ── Owner commands ──
+
+@dataclass(frozen=True)
+class OwnerCommand:
+    op: str  # "approve" | "decline"
+    word: str  # "通过" | "拒绝"
+    number: int
+
+
+def parse_owner_command(text: str) -> Optional[OwnerCommand]:
+    match = _OWNER_COMMAND_RE.match(str(text or ""))
+    if not match:
+        return None
+    word = match.group(1)
+    return OwnerCommand(op=_OWNER_OPS[word], word=word, number=int(match.group(2)))
+
+
+# ── Notification text ──
+
+def format_owner_notice(number: int, entry: dict, group_label: str) -> str:
+    """Private notice to the owner for a request that needs a manual decision."""
+    lines = [f"编号：{number}", f"申请人：{entry.get('username') or '（无昵称）'}"]
+    qa = entry.get("review_qa_list") or []
+    if qa:
+        lines.append("问答：")
+        for item in qa:
+            lines.append(f"问：{item.get('question') or ''}")
+            lines.append(f"答：{item.get('answer') or ''}")
+    else:
+        lines.append(f"验证消息：{entry.get('verify_message') or '（无）'}")
+    if entry.get("apply_source") == "invited":
+        lines.append(f"来源：被邀请（邀请人 openid：{entry.get('invited_by') or '未知'}）")
+    else:
+        lines.append("来源：自己申请")
+    if entry.get("risk_tips"):
+        lines.append(f"风险提示：{entry['risk_tips']}")
+    lines.append(f"群：{group_label}")
+    lines.append(f"回复：通过 {number} / 拒绝 {number}")
+    return "\n".join(lines)
+
+
+def entry_from_event(event: dict) -> dict:
+    """The fields of a GROUP_JOIN_REQUEST worth keeping for a later manual decision."""
+    info = _verify_info(event)
+    return {
+        "group_openid": str(event.get("group_openid") or ""),
+        "member_openid": str(event.get("member_openid") or ""),
+        "join_request_id": str(event.get("join_request_id") or ""),
+        "username": str(event.get("username") or ""),
+        "apply_source": str(event.get("apply_source") or ""),
+        "invited_by": str(event.get("invited_by") or ""),
+        "risk_tips": str(event.get("risk_tips") or "").strip(),
+        "verify_method": str(info.get("method") or ""),
+        "verify_message": str(info.get("verify_message") or ""),
+        "review_qa_list": [
+            {"question": str(item.get("question") or ""), "answer": str(item.get("answer") or "")}
+            for item in _qa_list(event)
+        ],
+        "apply_at": str(event.get("apply_at") or ""),
+    }
+
+
+# ── Pending-request store (survives gateway restarts) ──
+
+class PendingStore:
+    """``{"next_id": int, "pending": {"<id>": entry}}`` in a JSON file under HERMES_HOME.
+
+    Numbers start at 1 and are never reused. A second request from the same member for the same
+    group while the first is pending keeps the old number and replaces the stored content (the
+    latest join_request_id is the one the approval call must use)."""
+
+    def __init__(self, path: Path):
+        self.path = Path(path)
+        self._data: Optional[dict] = None
+
+    def _load(self) -> dict:
+        if self._data is not None:
+            return self._data
+        data = {"next_id": 1, "pending": {}}
+        try:
+            with open(self.path, encoding="utf-8") as fh:
+                raw = json.load(fh)
+            if isinstance(raw, dict) and isinstance(raw.get("pending"), dict):
+                data["pending"] = {str(k): v for k, v in raw["pending"].items() if isinstance(v, dict)}
+                data["next_id"] = max(int(raw.get("next_id") or 1),
+                                      max((int(k) for k in data["pending"] if k.isdigit()), default=0) + 1)
+        except FileNotFoundError:
+            pass
+        except Exception as exc:
+            logger.warning("QQ group admin: unreadable pending file %s (%s); starting empty", self.path, exc)
+        self._data = data
+        return data
+
+    def _save(self) -> None:
+        from utils import atomic_json_write
+        atomic_json_write(self.path, self._load(), indent=2, mode=0o600)
+
+    def find(self, group_openid: str, member_openid: str) -> Optional[int]:
+        for key, entry in self._load()["pending"].items():
+            if entry.get("group_openid") == group_openid and entry.get("member_openid") == member_openid:
+                return int(key)
+        return None
+
+    def upsert(self, entry: dict) -> tuple:
+        """Store *entry*; returns ``(number, is_new)``."""
+        data = self._load()
+        number = self.find(entry.get("group_openid", ""), entry.get("member_openid", ""))
+        is_new = number is None
+        if is_new:
+            number = data["next_id"]
+            data["next_id"] = number + 1
+        data["pending"][str(number)] = {**entry, "number": number, "updated_at": int(time.time())}
+        self._save()
+        return number, is_new
+
+    def get(self, number: int) -> Optional[dict]:
+        return self._load()["pending"].get(str(number))
+
+    def pop(self, number: int) -> Optional[dict]:
+        entry = self._load()["pending"].pop(str(number), None)
+        if entry is not None:
+            self._save()
+        return entry
+
+    def discard_member(self, group_openid: str, member_openid: str) -> Optional[int]:
+        number = self.find(group_openid, member_openid)
+        if number is not None:
+            self.pop(number)
+        return number
+
+    def numbers(self) -> list:
+        return sorted(int(k) for k in self._load()["pending"])
+
+
+def default_paths() -> tuple:
+    from hermes_constants import get_hermes_home
+    home = Path(get_hermes_home())
+    return home / CONFIG_FILENAME, home / PENDING_FILENAME

@@ -1,0 +1,147 @@
+# qq-bot：灵眸 QQ 群机器人
+
+基于 [Hermes Agent](https://hermes-agent.nousresearch.com/) 的 QQ 群 AI 客服和管理机器人（群里叫「灵眸小助手」）。它用 QQ 开放平台的官方机器人接口，只在指定的群里工作：回答固定范围内的问题、审核入群申请、欢迎新人。
+
+本仓库是它的源码和 Docker 发布包：官方 Hermes 镜像，加上一个 QQ 群管理插件和一套受管配置，打成一个 arm64 镜像。部署方拿到发布包后只需要 `docker load`、填 `.env`、`docker compose up -d`。
+
+## 功能
+
+- **入群审批**：收到入群申请时，先看 QQ 有没有已经自动通过；QQ 标了风险提示的，一律转给群主；入群验证消息或问答答案里包含任一关键词（子串匹配，英文不区分大小写）的，自动通过；其余的私聊通知群主，群主回复「通过 N」或「拒绝 N」处理。
+- **新人欢迎**：有人入群后，机器人在群里 @ 新人，发一段欢迎语（防骗提醒和官方网址）。
+- **固定问答**：群成员 @机器人 提问时，机器人按人设回答：问它是谁、能做什么、官方网址、怎么举报等。人设规定了只能根据给定内容作答、不编造、不承诺退款，范围外的问题引导去找管理员或看官方文档。
+- **安全设置**：
+  - QQ 平台上的工具全部关闭（`platform_toolsets.qqbot: []`），机器人在 QQ 上只能聊天，不能执行命令、读写文件、上网。
+  - 只在白名单里的群响应 @（`group_policy: allowlist`）。
+  - 斜杠命令只有群主能用全部，其他人只能用 `/help`、`/whoami`。
+  - 不主动私聊群成员，不向任何人要账号、密码、API key。
+
+## 工作原理
+
+```
+nousresearch/hermes-agent:v0.22.4（digest 钉死）
+ ├─ 内置 plugins/platforms/qqbot        官方 QQ 适配器
+ └─ 本仓库加的 /opt/lingmou-qqbot/
+     ├─ plugin/                         用户插件：同名覆盖内置 qqbot，继承它的 QQAdapter，加上入群审批和新人欢迎
+     ├─ templates/                      受管配置模板：config.yaml、qq_group_admin.yaml（不含群号、群主、关键词）
+     ├─ render_managed_config.py        按 .env 里的 QQBOT_* 变量，从模板生成最终配置
+     └─ stage2-hook                     启动钩子
+```
+
+- **官方镜像**：Hermes 的全部数据放在挂载的 `/opt/data`，进程由 s6-overlay 托管，启动命令是 `gateway run`。
+- **用户插件**：Hermes 会优先加载 `/opt/data/plugins/` 里和内置插件同名的插件。本插件复用内置 qqbot 的注册逻辑，只把适配器换成 `GroupAdminQQAdapter`。这个子类在连接 QQ 时多订阅群成员事件（`GROUP_MEMBER_EVENT`），用来处理入群申请和新人入群；还会拦下群主私聊里的「通过 N / 拒绝 N」。其他行为都沿用内置适配器。
+- **受管配置**：`config/config.yaml`（模型、工具、群 ACL、人设、斜杠命令权限）和 `config/qq_group_admin.yaml`（欢迎语、关键词规则）。仓库里只放模板，部署相关的值（群 openid、群主 openid、关键词）由部署方填在 `.env` 里。
+- **启动钩子**：通过 s6-overlay 的 `S6_STAGE2_HOOK` 接入。每次容器启动，在官方初始化脚本和所有服务之前，以 root 执行：
+  1. 读 `QQBOT_GROUP_OPENIDS`、`QQBOT_OWNER_OPENID`、`QQBOT_APPROVE_KEYWORDS`，按 YAML 结构把它们填进模板：所有群进群白名单，每个群配同一份人设，群主进斜杠命令白名单和审批配置。
+  2. 用生成的配置和镜像里的插件覆盖 `/opt/data` 里的 `config.yaml`、`qq_group_admin.yaml`、`plugins/platforms/qqbot/`。`.env`、会话、日志、待审批记录等其他数据不碰。
+  3. 任何一个变量缺失或格式不对，就用中文写明原因，以退出码 78 停止容器，Hermes 一点都不会启动。
+
+  之后官方初始化照常进行：修正文件属主、迁移配置格式、启动 gateway。
+
+## 目录结构
+
+```
+Dockerfile                          基础镜像（digest 钉死）+ 本仓库的文件；test 阶段跑全部单元测试
+config/config.yaml                  受管 Hermes 配置模板：模型、工具集、群 ACL 结构、人设、斜杠命令权限
+config/qq_group_admin.yaml          受管群管理配置模板：欢迎语、关键词规则
+plugin/                             QQ 群管理插件（覆盖内置 platforms/qqbot）
+plugin/tests/                       插件单元测试
+docker/stage2-hook                  启动钩子
+docker/render_managed_config.py     配置渲染脚本
+docker/tests/                       渲染脚本单元测试
+deploy/docker-compose.yml           部署用 compose（镜像 tag 用 ${IMAGE_TAG}，不开端口）
+deploy/.env.example                 环境变量模板（只有变量名和说明）
+deploy/部署说明.md                   给运维看的部署、升级、回滚说明
+scripts/release.sh                  一条命令出包
+scripts/smoke_check.py              冒烟测试时在容器里跑的检查
+```
+
+## 快速部署
+
+见 [deploy/部署说明.md](deploy/部署说明.md)。大致步骤：
+
+```bash
+docker load -i lingmou-qqbot-<版本>-arm64.tar.gz
+cp .env.example .env && chmod 600 .env && vi .env
+docker compose up -d
+```
+
+同一个 QQ 机器人（同一个 AppID）同一时间只能跑一份。启动新实例前，先停掉旧实例。
+
+## .env 变量
+
+| 变量 | 必填 | 说明 |
+|---|---|---|
+| `IMAGE_TAG` | 是 | 要运行的镜像版本，形如 `0.22.4-qq-<短commit>`。升级、回滚只改这一项 |
+| `QQ_APP_ID` | 是 | QQ 开放平台机器人的 AppID |
+| `QQ_CLIENT_SECRET` | 是 | QQ 开放平台机器人的 AppSecret（密钥） |
+| `QQ_ALLOW_ALL_USERS` | | 是否放行所有 QQ 用户：`true` / `false` |
+| `QQ_ALLOWED_USERS` | | 用户白名单 openid，逗号分隔 |
+| `QQBOT_HOME_CHANNEL` | | 主频道 openid，定时任务和系统通知默认发到这里 |
+| `QQBOT_GROUP_OPENIDS` | 是 | 机器人生效的群 openid，逗号分隔，可以有多个群 |
+| `QQBOT_OWNER_OPENID` | 是 | 群主 openid，只能一个：收审批通知、唯一能用全部斜杠命令的人 |
+| `QQBOT_APPROVE_KEYWORDS` | 是 | 入群自动通过的关键词，逗号分隔 |
+| `HERMES_CUSTOM_API_LMUAI_COM_API_KEY` | 是 | 中转站 api.lmuai.com 的 API key（当前模型 deepseek-v4-flash 用） |
+| `HERMES_CUSTOM_API_LMUAI_AI_API_KEY` | | 中转站 api.lmuai.ai 的 API key（备用模型 gpt-6-luna 用） |
+
+`QQBOT_*` 三项缺任何一项，容器拒绝启动。`.env` 放在 `docker-compose.yml` 旁边，通过 compose 的 `env_file` 进容器；不要把这些变量写进数据目录里的 `data/.env`，那里的同名变量优先级更高，会让部署目录 `.env` 里的修改不生效。
+
+## 怎么改人设、欢迎语、关键词
+
+- **人设**：`config/config.yaml` 里 `platforms.qqbot.channel_overrides."__ALL_GROUPS__".system_prompt`。`__ALL_GROUPS__` 是占位键，启动时会复制给每个群，不要改成真实的群号。
+- **欢迎语**：`config/qq_group_admin.yaml` 里的 `welcome_text`，开头会自动 @ 新人。
+- **关键词、群、群主**：不在仓库里，改服务器上的 `.env`（`QQBOT_APPROVE_KEYWORDS`、`QQBOT_GROUP_OPENIDS`、`QQBOT_OWNER_OPENID`），然后 `docker compose up -d`，不用重新出包。
+- 模板里的 `allow_admin_from`、`group_allow_admin_from`、`group_allow_from`、`group_allowed_chats`、`groups`、`approve_keywords` 必须保持为空列表，`owner_openid` 必须保持为空字符串。渲染脚本发现它们不为空会拒绝启动，以免有人把真实值提交进公开仓库。
+
+改完人设或欢迎语后，提交，再用 `scripts/release.sh` 出新包，按部署说明的「升级」一节部署。直接改服务器上 `data/` 里的文件没用，每次启动都会被重新生成的版本覆盖。
+
+不要往配置里写密钥。需要密钥的地方用 `${环境变量名}` 引用（例如 `model.api_key: ${HERMES_CUSTOM_API_LMUAI_COM_API_KEY}`），变量加到 `deploy/.env.example`，值由部署方填。
+
+## 出包
+
+```bash
+scripts/release.sh
+```
+
+要求：工作区没有未提交的改动（只打 `HEAD`）；本机 Docker 能构建 `linux/arm64`；能访问 Docker Hub 和 PyPI。
+
+脚本依次做：
+
+1. `git archive HEAD` 导出干净源码；
+2. 构建 `test` 阶段：在镜像里装 pytest，跑插件测试和渲染测试（pytest 只在 test 阶段，不进最终镜像）；
+3. 构建最终镜像 `lingmou-qqbot:<tag>`，`tag = <Hermes 版本>-qq-<短 commit>`；
+4. 冒烟测试，全部用假凭证和假群号、在 `--network none` 下运行：
+   - 启动两次，检查生成的配置、配置同步、Hermes 实际读到的配置（模型、工具集为空、群 ACL、每个群的人设）、用户插件替换了内置 qqbot、其他数据没被改动；
+   - 再检查缺变量时容器以退出码 78 拒绝启动，并且 Hermes 没有开始初始化；
+5. `docker save | gzip` 输出到 `dist/lingmou-qqbot-<tag>-arm64.tar.gz`；
+6. 镜像包、`deploy/`、`VERSION`、`SHA256SUMS` 打成 `dist/lingmou-qqbot-<tag>-release.tar`，另附 `.sha256`。
+
+冒烟测试绝不能用真的 QQ 凭证：同一个 QQ 机器人同时在线两份会抢消息。
+
+只改了渲染脚本或插件时，也可以单独跑单元测试，需要有 Hermes 和 pytest 的环境：
+
+```bash
+python -m pytest -q plugin/tests docker/tests
+```
+
+## 升级 Hermes 时要核对的地方
+
+1. 改 `Dockerfile` 里的 `HERMES_VERSION` 和 `HERMES_IMAGE`，tag 和 digest 一起改。Docker Hub 上的 tag 带 `v`（如 `v0.22.4`）。
+2. 比对新旧镜像里 `plugins/platforms/qqbot/` 的内置文件，重点是 `adapter.py`。插件继承内置的 `QQAdapter`，重写了 `_send_ws_auth`、`_dispatch_payload`、`_handle_group_message`、`_handle_c2c_message`，并复用内置的 `register()`；这些有变化就可能不兼容。`__init__.py` 在 `register()` 的形状变了时会直接报错，不会悄悄装错适配器。
+3. 看新版本的配置格式版本（`_config_version`）有没有变。变了的话，启动时官方脚本会迁移 `config.yaml`，要确认迁移后的 `platform_toolsets`、`known_*_toolsets` 仍然让 qqbot 没有任何工具。
+4. 确认官方镜像还是 s6-overlay，入口还是 PID 1 的 `/init`，并且没有占用 `S6_STAGE2_HOOK`。
+5. 跑 `scripts/release.sh`，测试和冒烟测试都要通过。
+
+## QQ 开放平台那边的设置
+
+- 机器人要被设为群管理员，否则收不到入群申请，也处理不了。
+- 打开「主动在群聊内发言」，否则发不了新人欢迎语。
+- 消息范围必须选「仅@机器人的消息」。选「全部消息」时，QQ 推送的是 `GROUP_MESSAGE_CREATE` 事件，内置适配器只处理 `GROUP_AT_MESSAGE_CREATE`，群消息会被丢掉，机器人在群里就不回复了。
+- 如果开放平台开了 IP 白名单，要把服务器的出口 IP 加进去，否则拿不到 access token，日志里会报 `Failed to get QQ Bot access token`。
+
+## 安全说明
+
+- 不要提交 `.env`。`.gitignore` 已经忽略了 `.env` 和 `dist/`。群 openid、群主 openid、关键词、AppID 和所有密钥都只放在部署方的 `.env` 里。
+- QQ 平台上的工具全部关闭：机器人不能执行命令、读写文件、上网，只能按人设聊天。
+- 斜杠命令只有群主（`QQBOT_OWNER_OPENID`）能用全部，其他人只有 `/help`、`/whoami`。
+- 机器人只往外连 QQ 的 WebSocket 和中转站，不对外开放任何端口。
+- 冒烟测试只用假凭证，并且在没有网络的容器里跑。

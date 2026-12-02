@@ -1,0 +1,232 @@
+"""QQAdapter subclass that adds group join-request review and new-member welcome.
+
+Everything else (C2C, group @-messages, buttons, sending) is inherited from the bundled
+adapter unchanged. Hooks used, none of which copy bundled logic:
+- ``_send_ws_auth``: OR GROUP_MEMBER_EVENT (1<<24) into the Identify intents;
+- ``_dispatch_payload``: after the bundled dispatch, route GROUP_ADD_ROBOT / GROUP_JOIN_REQUEST /
+  GROUP_MEMBER_ADD to the handlers below;
+- ``_handle_group_message``: log the group_openid of @-messages the group ACL drops;
+- ``_handle_c2c_message``: take the owner's "通过 N" / "拒绝 N" before the agent sees it.
+"""
+
+from __future__ import annotations
+
+import logging
+import re
+from pathlib import Path
+from typing import Any, Optional
+from urllib.parse import quote
+
+from plugins.platforms.qqbot.adapter import QQAdapter
+from plugins.platforms.qqbot.constants import API_BASE, DEFAULT_API_TIMEOUT
+
+from . import group_admin as ga
+
+logger = logging.getLogger(__name__)
+
+GROUP_MEMBER_EVENT_INTENT = 1 << 24
+_OPENID_RE = re.compile(r"^[A-Za-z0-9_-]+$")
+
+
+class GroupAdminQQAdapter(QQAdapter):
+    """Bundled QQAdapter + GROUP_MEMBER_EVENT handling (config: ~/.hermes/qq_group_admin.yaml)."""
+
+    _GA_EVENTS = {
+        "GROUP_ADD_ROBOT": "_ga_on_add_robot",
+        "GROUP_JOIN_REQUEST": "_ga_on_join_request",
+        "GROUP_MEMBER_ADD": "_ga_on_member_add",
+    }
+
+    def __init__(self, config, *, ga_config_path: Optional[Path] = None,
+                 ga_pending_path: Optional[Path] = None):
+        super().__init__(config)
+        default_config, default_pending = ga.default_paths()
+        self._ga_config_file = ga.ConfigFile(ga_config_path or default_config)
+        self._ga_pending = ga.PendingStore(ga_pending_path or default_pending)
+        self._ga_group_names: dict[str, str] = {}
+        self._ga_tasks: set = set()
+        logger.info("[%s] Using user plugin adapter GroupAdminQQAdapter (group review/welcome)", self._log_tag)
+        self._ga_config()
+
+    def _ga_config(self) -> ga.GroupAdminConfig:
+        return self._ga_config_file.get()
+
+    # ── Gateway hooks ──
+
+    async def _send_ws_auth(self, name: str, payload: dict[str, Any], sent_msg: str, *log_args) -> bool:
+        if name == "Identify" and isinstance(payload.get("d"), dict):
+            d = dict(payload["d"])
+            d["intents"] = int(d.get("intents") or 0) | GROUP_MEMBER_EVENT_INTENT
+            payload = {**payload, "d": d}
+            logger.info("[%s] Identify intents=%d (includes GROUP_MEMBER_EVENT 1<<24)", self._log_tag, d["intents"])
+        return await super()._send_ws_auth(name, payload, sent_msg, *log_args)
+
+    def _dispatch_payload(self, payload: dict[str, Any]) -> None:
+        super()._dispatch_payload(payload)  # seq tracking, READY, messages; ours log "Unhandled" at DEBUG there
+        event_type = payload.get("t")
+        if payload.get("op") == 0 and event_type in self._GA_EVENTS:
+            task = self._create_task(self._ga_on_event(event_type, payload.get("d"), payload.get("id")))
+            if task is not None:  # keep a strong ref until done
+                self._ga_tasks.add(task)
+                task.add_done_callback(self._ga_tasks.discard)
+
+    async def _ga_on_event(self, event_type: str, d: Any, event_id: Optional[str] = None) -> None:
+        if not isinstance(d, dict):
+            return
+        if event_id and self._dedup.is_duplicate(f"group-admin:{event_id}"):
+            logger.debug("[%s] Duplicate %s event %s", self._log_tag, event_type, event_id)
+            return
+        try:
+            await getattr(self, self._GA_EVENTS[event_type])(d)
+        except Exception:
+            logger.exception("[%s] Group admin handler for %s failed", self._log_tag, event_type)
+
+    async def _handle_group_message(self, d, msg_id, content, author, timestamp) -> None:
+        group_openid = str(d.get("group_openid", ""))
+        member = str(author.get("member_openid", ""))
+        if group_openid and not self._is_group_allowed(group_openid, member):
+            logger.info("[%s] Group @-message dropped by group ACL (group_policy=%s): group_openid=%s",
+                        self._log_tag, self._group_policy, group_openid)
+        await super()._handle_group_message(d, msg_id, content, author, timestamp)
+
+    async def _handle_c2c_message(self, d, msg_id, content, author, timestamp) -> None:
+        command = ga.parse_owner_command(content)
+        if command is not None:
+            user_openid = str(author.get("user_openid", ""))
+            cfg = self._ga_config()
+            if cfg.active and user_openid and user_openid == cfg.owner_openid \
+                    and self._is_dm_intake_allowed(user_openid):
+                await self._ga_run_owner_command(command, user_openid, msg_id)
+                return
+        await super()._handle_c2c_message(d, msg_id, content, author, timestamp)
+
+    # ── Event handlers ──
+
+    async def _ga_on_add_robot(self, d: dict) -> None:
+        logger.info("[%s] Bot added to group: group_openid=%s op_member_openid=%s",
+                    self._log_tag, d.get("group_openid", ""), d.get("op_member_openid", ""))
+
+    async def _ga_on_join_request(self, d: dict) -> None:
+        group_openid = str(d.get("group_openid") or "")
+        member_openid = str(d.get("member_openid") or "")
+        cfg = self._ga_config()
+        if not cfg.covers(group_openid):
+            logger.info("[%s] GROUP_JOIN_REQUEST ignored (group not configured): group_openid=%s member_openid=%s",
+                        self._log_tag, group_openid, member_openid)
+            return
+        decision = ga.decide_join_request(d, cfg.approve_keywords)
+        if decision == ga.ALREADY_APPROVED:
+            strategy = (d.get("auto_approved") or {}).get("strategy_id", "") if isinstance(
+                d.get("auto_approved"), dict) else ""
+            logger.info("[%s] Join request already auto-approved by platform: group_openid=%s member_openid=%s "
+                        "strategy_id=%s", self._log_tag, group_openid, member_openid, strategy)
+            return
+        if decision == ga.APPROVE:
+            try:
+                await self._ga_review(group_openid, member_openid, d.get("join_request_id"), "approve")
+            except Exception as exc:
+                logger.warning("[%s] Keyword approval failed for member_openid=%s (%s); forwarding to owner",
+                               self._log_tag, member_openid, exc)
+            else:
+                logger.info("[%s] Join request approved by keyword: group_openid=%s member_openid=%s",
+                            self._log_tag, group_openid, member_openid)
+                self._ga_pending.discard_member(group_openid, member_openid)
+                return
+        reason = "risk_tips" if str(d.get("risk_tips") or "").strip() else "no keyword match"
+        await self._ga_forward_to_owner(cfg, d, reason)
+
+    async def _ga_forward_to_owner(self, cfg: ga.GroupAdminConfig, d: dict, reason: str) -> None:
+        entry = ga.entry_from_event(d)
+        number, is_new = self._ga_pending.upsert(entry)
+        text = ga.format_owner_notice(number, entry, await self._ga_group_label(entry["group_openid"]))
+        logger.info("[%s] Join request #%d (%s, %s) forwarded to owner: group_openid=%s member_openid=%s",
+                    self._log_tag, number, reason, "new" if is_new else "re-applied, same number",
+                    entry["group_openid"], entry["member_openid"])
+        try:
+            await self._send_c2c_text(cfg.owner_openid, text)
+        except Exception as exc:
+            logger.warning("[%s] Could not notify owner about join request #%d: %s", self._log_tag, number, exc)
+
+    async def _ga_on_member_add(self, d: dict) -> None:
+        group_openid = str(d.get("group_openid") or "")
+        member_openid = str(d.get("member_openid") or "")
+        cfg = self._ga_config()
+        if not cfg.covers(group_openid):
+            logger.info("[%s] GROUP_MEMBER_ADD ignored (group not configured): group_openid=%s",
+                        self._log_tag, group_openid)
+            return
+        cleared = self._ga_pending.discard_member(group_openid, member_openid)
+        if cleared is not None:
+            logger.info("[%s] Pending join request #%d cleared: member joined", self._log_tag, cleared)
+        text = cfg.welcome_text.strip()
+        if not text:
+            logger.info("[%s] No welcome_text configured; skipping welcome", self._log_tag)
+            return
+        if self._markdown_support and _OPENID_RE.match(member_openid):
+            # Group @-mention syntax works in markdown messages only (QQ docs: 文本交互).
+            text = f'<qqbot-at-user id="{member_openid}" /> {text}'
+        try:
+            await self._send_group_text(group_openid, text)  # active message: no msg_id
+            logger.info("[%s] Welcome sent: group_openid=%s member_openid=%s",
+                        self._log_tag, group_openid, member_openid)
+        except Exception as exc:
+            logger.warning("[%s] Welcome to group_openid=%s failed: %s", self._log_tag, group_openid, exc)
+
+    # ── Owner commands ──
+
+    async def _ga_run_owner_command(self, command: ga.OwnerCommand, owner_openid: str, msg_id: str) -> None:
+        logger.info("[%s] Owner command intercepted (not sent to agent): %s %d",
+                    self._log_tag, command.word, command.number)
+        entry = self._ga_pending.get(command.number)
+        if entry is None:
+            reply = f"没有编号 {command.number} 的待审批申请（可能已处理）。"
+        else:
+            who = entry.get("username") or entry.get("member_openid") or ""
+            try:
+                await self._ga_review(entry.get("group_openid", ""), entry.get("member_openid", ""),
+                                      entry.get("join_request_id"), command.op)
+            except Exception as exc:
+                logger.warning("[%s] %s #%d failed: %s", self._log_tag, command.op, command.number, exc)
+                reply = f"{command.word} {command.number} 失败：{exc}"
+            else:
+                self._ga_pending.pop(command.number)
+                logger.info("[%s] Join request #%d %s by owner", self._log_tag, command.number, command.op)
+                reply = f"已{command.word} {command.number}：{who}"
+        try:
+            await self._send_c2c_text(owner_openid, reply, reply_to=msg_id)
+        except Exception as exc:
+            logger.warning("[%s] Could not reply to owner: %s", self._log_tag, exc)
+
+    # ── REST helpers ──
+
+    async def _ga_review(self, group_openid: str, member_openid: str, join_request_id: Any, op: str) -> None:
+        """POST /v2/groups/{group}/approval_join_request/{member}; op approve|decline, never blacklists.
+        Uses the adapter's HTTP client and token; any 2xx (body may be ``{}``) is success."""
+        if not group_openid or not member_openid:
+            raise RuntimeError("missing group_openid or member_openid")
+        body: dict[str, Any] = {"op": op}
+        if join_request_id:
+            body["join_request_id"] = str(join_request_id)
+        path = f"/v2/groups/{quote(group_openid, safe='')}/approval_join_request/{quote(member_openid, safe='')}"
+        client = self._require_http_client()
+        resp = await client.post(f"{API_BASE}{path}", headers=await self._auth_headers(), json=body,
+                                 timeout=DEFAULT_API_TIMEOUT)
+        if resp.status_code >= 400:
+            try:
+                detail = resp.json().get("message")
+            except Exception:
+                detail = (resp.text or "")[:200]
+            raise RuntimeError(f"HTTP {resp.status_code}: {detail}")
+
+    async def _ga_group_label(self, group_openid: str) -> str:
+        """``群名（openid）`` when /v2/groups/{id}/info answers, else the bare openid."""
+        name = self._ga_group_names.get(group_openid, "")
+        if not name:
+            try:
+                data = await self._api_request("GET", f"/v2/groups/{quote(group_openid, safe='')}/info")
+                name = str((data or {}).get("group_name") or "").strip()
+            except Exception as exc:
+                logger.debug("[%s] Group info lookup failed for %s: %s", self._log_tag, group_openid, exc)
+            if name:
+                self._ga_group_names[group_openid] = name
+        return f"{name}（{group_openid}）" if name else group_openid

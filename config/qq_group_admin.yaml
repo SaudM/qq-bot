@@ -1,0 +1,30 @@
+# QQ 群管理插件配置（插件 platforms/qqbot 读取）
+# 本文件是模板：owner_openid、groups、approve_keywords 在仓库里留空，容器每次启动时由启动钩子
+# 按 .env 里的 QQBOT_OWNER_OPENID、QQBOT_GROUP_OPENIDS、QQBOT_APPROVE_KEYWORDS 填好，写到 /opt/data/qq_group_admin.yaml。
+# 直接改服务器 /opt/data 里的那份没有用，下次启动会被覆盖；要改欢迎语，改这个模板后重新出包。
+# groups 为空时，入群审批、欢迎、群主「通过 N / 拒绝 N」命令都不起作用，所以启动钩子不允许它为空。
+
+# 群主 QQ openid（私聊收审批通知、发「通过 N / 拒绝 N」的人）
+owner_openid: ""
+
+# 生效的群 openid 列表
+groups: []
+
+# 验证消息或任一问答答案包含其中任一关键词（子串、英文不区分大小写）即自动通过
+approve_keywords: []
+
+# 新人入群欢迎语（开头会自动 @ 新人）
+welcome_text: |
+  **欢迎加入灵眸用户群！**
+
+  ⚠️ **谨防诈骗**
+  群内可能混入第三方推广号，请勿轻信私聊、链接或二维码，请认准群管理员。
+
+  🔗 **官方网址（仅认准以下地址）**
+
+  - 国际站「全量模型」：[api.lmuai.ai](https://api.lmuai.ai)
+  - 官方社区：[community.lmuai.ai](https://community.lmuai.ai)
+  - 官方文档：[docs.lmuai.ai](https://docs.lmuai.ai)
+
+  📢 发现可疑账号，请 @管理员 举报
+  💬 有问题请 @我

@@ -1,0 +1,23 @@
+# 灵眸 QQ 群机器人。用法见同目录的「部署说明.md」。
+# 同一个 QQ 机器人（同一个 QQ_APP_ID）同一时间只能跑一份：启动前先停掉旧实例。
+services:
+  lingmou-qqbot:
+    # 版本号写在同目录 .env 的 IMAGE_TAG 里；升级、回滚只改这一行。
+    image: lingmou-qqbot:${IMAGE_TAG:?请在 .env 里填 IMAGE_TAG，例如 0.22.4-qq-abc1234}
+    # 镜像是 docker load 进来的，不要去 Docker Hub 拉。
+    pull_policy: never
+    container_name: lingmou-qqbot
+    command: gateway run
+    restart: unless-stopped
+    # 密钥和 QQ 凭证从同目录 .env 读进容器环境变量。
+    env_file: .env
+    volumes:
+      # 机器人的全部数据（会话、日志、待审批记录……）。不要和别的容器共用这个目录。
+      - ./data:/opt/data
+    # 只往外连 QQ 的 WebSocket 和中转站，不对外开端口。
+    stop_grace_period: 30s
+    logging:
+      driver: json-file
+      options:
+        max-size: "10m"
+        max-file: "5"

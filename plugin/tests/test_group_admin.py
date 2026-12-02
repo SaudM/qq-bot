@@ -1,0 +1,443 @@
+"""Unit tests for the QQ group-admin override. No network: the HTTP client, the token and every
+send helper are replaced by in-memory fakes. HERMES_HOME points at a throwaway directory.
+
+Run with the Hermes interpreter (the plugin imports Hermes' own modules):
+    /opt/homebrew/Cellar/hermes-agent/0.22.4_1/libexec/bin/python -m pytest -q <this dir>
+"""
+
+from __future__ import annotations
+
+import asyncio
+import atexit
+import importlib.util
+import os
+import shutil
+import sys
+import tempfile
+import time
+from pathlib import Path
+
+_TEST_HOME = tempfile.mkdtemp(prefix="qq_group_admin_test_home_")
+atexit.register(shutil.rmtree, _TEST_HOME, True)
+os.environ["HERMES_HOME"] = _TEST_HOME  # before any Hermes import
+
+PLUGIN_DIR = Path(__file__).resolve().parents[1]
+_PKG = "qq_group_admin_under_test"
+if _PKG not in sys.modules:
+    _spec = importlib.util.spec_from_file_location(
+        _PKG, PLUGIN_DIR / "__init__.py", submodule_search_locations=[str(PLUGIN_DIR)])
+    _mod = importlib.util.module_from_spec(_spec)
+    sys.modules[_PKG] = _mod
+    _spec.loader.exec_module(_mod)
+
+plugin = sys.modules[_PKG]
+ga = sys.modules[f"{_PKG}.group_admin"]
+gaa = sys.modules[f"{_PKG}.group_admin_adapter"]
+
+from gateway.config import PlatformConfig  # noqa: E402
+
+OWNER = "OWNER0PENID0000000000000000000001"
+OTHER_USER = "STRANGER000000000000000000000002"
+GROUP = "GROUP0PENID000000000000000000001"
+OTHER_GROUP = "GROUP0PENID000000000000000000999"
+MEMBER = "MEMBER0PENID00000000000000000001"
+WELCOME = "您好，欢迎加入！\n\n有问题请 @我。"
+
+
+def write_config(path: Path, *, groups=(GROUP,), keywords=("order_",), owner=OWNER, welcome=WELCOME) -> None:
+    lines = [f'owner_openid: "{owner}"', "groups:" + ("" if groups else " []")]
+    lines += [f'  - "{g}"' for g in groups]
+    lines.append("approve_keywords:" + ("" if keywords else " []"))
+    lines += [f'  - "{k}"' for k in keywords]
+    lines.append("welcome_text: |")
+    lines += [f"  {line}" if line else "" for line in welcome.split("\n")]
+    path.write_text("\n".join(lines) + "\n", encoding="utf-8")
+
+
+class FakeResponse:
+    def __init__(self, status_code=200, payload=None):
+        self.status_code = status_code
+        self._payload = {} if payload is None else payload
+        self.text = ""
+
+    def json(self):
+        return self._payload
+
+
+class FakeHttpClient:
+    """Stands in for httpx.AsyncClient; records calls, never touches the network."""
+
+    def __init__(self, status_code=200, payload=None):
+        self.calls = []
+        self.status_code, self.payload = status_code, payload
+
+    async def post(self, url, headers=None, json=None, timeout=None):
+        self.calls.append({"url": url, "json": json})
+        return FakeResponse(self.status_code, self.payload)
+
+
+class Env:
+    """An adapter wired to fakes, with its config/pending files in a temp dir."""
+
+    def __init__(self, tmp: Path, *, write=True, http_status=200, **config_kwargs):
+        self.tmp = tmp
+        self.config_path = tmp / "qq_group_admin.yaml"
+        self.pending_path = tmp / "pending.json"
+        if write:
+            write_config(self.config_path, **config_kwargs)
+        self.adapter = self.make_adapter()
+        self.http = FakeHttpClient(status_code=http_status)
+        self.adapter._http_client = self.http
+        self.c2c, self.group_sends, self.ingested = [], [], []
+        a = self.adapter
+
+        async def auth_headers():
+            return {"Authorization": "QQBot test"}
+
+        async def send_c2c(openid, content, reply_to=None, keyboard=None):
+            self.c2c.append((openid, content, reply_to))
+
+        async def send_group(group_openid, content, reply_to=None, keyboard=None):
+            self.group_sends.append((group_openid, content, reply_to))
+
+        async def api_request(method, path, body=None, timeout=None):
+            return {"group_name": "测试群"} if path.endswith("/info") else {}
+
+        async def ingest(d, msg_id, content, attachments, timestamp, **kwargs):
+            self.ingested.append((msg_id, content, kwargs.get("chat_id")))
+
+        a._auth_headers, a._send_c2c_text, a._send_group_text = auth_headers, send_c2c, send_group
+        a._api_request, a._ingest = api_request, ingest
+
+    def make_adapter(self):
+        return gaa.GroupAdminQQAdapter(
+            PlatformConfig(enabled=True, extra={"app_id": "1", "client_secret": "test"}),
+            ga_config_path=self.config_path, ga_pending_path=self.pending_path)
+
+    def event(self, event_type, d, event_id=None):
+        asyncio.run(self.adapter._ga_on_event(event_type, d, event_id or f"evt-{time.monotonic_ns()}"))
+
+    def c2c_message(self, content, user=OWNER, msg_id=None):
+        msg_id = msg_id or f"msg-{time.monotonic_ns()}"
+        asyncio.run(self.adapter._handle_c2c_message(
+            {"id": msg_id}, msg_id, content, {"user_openid": user}, ""))
+        return msg_id
+
+
+def tmpdir():
+    return tempfile.TemporaryDirectory(prefix="qq_group_admin_test_")
+
+
+def join_request(**overrides):
+    d = {"group_openid": GROUP, "join_request_id": "JRID-1", "member_openid": MEMBER, "username": "小明",
+         "apply_at": "2026-12-01T17:00:00+08:00", "apply_source": "self_apply",
+         "verify_info": {"method": "verify_message", "verify_message": "我的订单号 ORDER_9F8E"}}
+    d.update(overrides)
+    return d
+
+
+# ── a-d: the decision itself ──
+
+def test_decide_a_auto_approved_wins_over_everything():
+    d = join_request(auto_approved={"strategy_id": "st_1"}, risk_tips="warning_tips")
+    assert ga.decide_join_request(d, ["order_"]) == ga.ALREADY_APPROVED
+
+
+def test_decide_b_risk_tips_forwards_even_with_correct_answer():
+    assert ga.decide_join_request(join_request(risk_tips="top_tips"), ["order_"]) == ga.FORWARD
+
+
+def test_decide_c_keyword_in_verify_message_case_insensitive_and_stripped():
+    assert ga.decide_join_request(join_request(), ["  order_  "]) == ga.APPROVE
+
+
+def test_decide_c_keyword_in_any_review_answer():
+    d = join_request(verify_info={"method": "admin_review_qa", "review_qa_list": [
+        {"question": "从哪知道本群", "answer": "朋友"}, {"question": "订单号", "answer": "order_abc"}]})
+    assert ga.decide_join_request(d, ["ORDER_"]) == ga.APPROVE
+
+
+def test_decide_d_no_keyword_or_no_keywords_configured():
+    assert ga.decide_join_request(join_request(verify_info={"verify_message": "你好"}), ["order_"]) == ga.FORWARD
+    assert ga.decide_join_request(join_request(), []) == ga.FORWARD
+    assert ga.decide_join_request(join_request(), ["  "]) == ga.FORWARD
+    assert ga.decide_join_request(join_request(verify_info=None), ["order_"]) == ga.FORWARD
+
+
+# ── a-d: what the adapter does with each outcome ──
+
+def test_flow_a_auto_approved_only_logs():
+    with tmpdir() as t:
+        env = Env(Path(t))
+        env.event("GROUP_JOIN_REQUEST", join_request(auto_approved={"strategy_id": "st_1"}))
+        assert env.http.calls == [] and env.c2c == [] and not env.pending_path.exists()
+
+
+def test_flow_b_risk_tips_forwarded_to_owner_with_tips():
+    with tmpdir() as t:
+        env = Env(Path(t))
+        env.event("GROUP_JOIN_REQUEST", join_request(risk_tips="该用户存在风险"))
+        assert env.http.calls == []
+        [(to, text, reply_to)] = env.c2c
+        assert to == OWNER and reply_to is None
+        assert "风险提示：该用户存在风险" in text and "编号：1" in text
+
+
+def test_flow_c_keyword_hit_calls_approve_api_and_does_not_notify():
+    with tmpdir() as t:
+        env = Env(Path(t))
+        env.event("GROUP_JOIN_REQUEST", join_request())
+        [call] = env.http.calls
+        assert call["url"] == f"https://api.sgroup.qq.com/v2/groups/{GROUP}/approval_join_request/{MEMBER}"
+        assert call["json"] == {"op": "approve", "join_request_id": "JRID-1"}
+        assert env.c2c == []
+
+
+def test_flow_c_failed_approval_falls_back_to_owner():
+    with tmpdir() as t:
+        env = Env(Path(t), http_status=500)
+        env.event("GROUP_JOIN_REQUEST", join_request())
+        assert len(env.http.calls) == 1 and len(env.c2c) == 1 and "编号：1" in env.c2c[0][1]
+
+
+def test_flow_d_notice_content_and_pending_survives_restart():
+    with tmpdir() as t:
+        env = Env(Path(t))
+        d = join_request(apply_source="invited", invited_by="INVITER0001",
+                         verify_info={"method": "admin_review_qa",
+                                      "review_qa_list": [{"question": "订单号？", "answer": "没有"}]})
+        env.event("GROUP_JOIN_REQUEST", d)
+        assert env.http.calls == []
+        [(to, text, _)] = env.c2c
+        assert to == OWNER
+        for expected in ("编号：1", "申请人：小明", "问：订单号？", "答：没有",
+                         "来源：被邀请（邀请人 openid：INVITER0001）", f"群：测试群（{GROUP}）"):
+            assert expected in text, expected
+        assert text.splitlines()[-1] == "回复：通过 1 / 拒绝 1"
+        assert "风险提示" not in text
+        restarted = env.make_adapter()  # new process, same files
+        assert restarted._ga_pending.get(1)["join_request_id"] == "JRID-1"
+
+
+def test_flow_d_self_apply_shows_verify_message():
+    with tmpdir() as t:
+        env = Env(Path(t))
+        env.event("GROUP_JOIN_REQUEST", join_request(verify_info={"verify_message": "想进群"}))
+        text = env.c2c[0][1]
+        assert "验证消息：想进群" in text and "来源：自己申请" in text
+
+
+def test_reapplication_keeps_number_and_latest_request_id():
+    with tmpdir() as t:
+        env = Env(Path(t), keywords=())
+        env.event("GROUP_JOIN_REQUEST", join_request(join_request_id="OLD"))
+        env.event("GROUP_JOIN_REQUEST", join_request(join_request_id="NEW"))
+        env.event("GROUP_JOIN_REQUEST", join_request(member_openid="SOMEONE2", join_request_id="X"))
+        assert env.adapter._ga_pending.numbers() == [1, 2]
+        assert env.adapter._ga_pending.get(1)["join_request_id"] == "NEW"
+        assert ["编号：1" in c[1] for c in env.c2c] == [True, True, False]
+
+
+def test_unconfigured_group_is_ignored():
+    with tmpdir() as t:
+        env = Env(Path(t))
+        env.event("GROUP_JOIN_REQUEST", join_request(group_openid=OTHER_GROUP))
+        env.event("GROUP_MEMBER_ADD", {"group_openid": OTHER_GROUP, "member_openid": MEMBER})
+        assert env.http.calls == [] and env.c2c == [] and env.group_sends == []
+
+
+def test_duplicate_event_id_handled_once():
+    with tmpdir() as t:
+        env = Env(Path(t), keywords=())
+        env.event("GROUP_JOIN_REQUEST", join_request(), event_id="same")
+        env.event("GROUP_JOIN_REQUEST", join_request(), event_id="same")
+        assert len(env.c2c) == 1
+
+
+# ── Owner command parsing ──
+
+def test_parse_owner_command_accepts_strict_forms():
+    assert ga.parse_owner_command("通过 3") == ga.OwnerCommand("approve", "通过", 3)
+    assert ga.parse_owner_command("拒绝12") == ga.OwnerCommand("decline", "拒绝", 12)
+    assert ga.parse_owner_command("  通过   7  ") == ga.OwnerCommand("approve", "通过", 7)
+    assert ga.parse_owner_command("　拒绝　4　") == ga.OwnerCommand("decline", "拒绝", 4)
+
+
+def test_parse_owner_command_rejects_everything_else():
+    for text in ("通过", "通过 3 个", "请通过 3", "通过 3 4", "通过 -1", "通过 abc", "通过 ３",
+                 "通过 3。", "同意 3", "/通过 3", "", "通过 1\n拒绝 2"):
+        assert ga.parse_owner_command(text) is None, text
+
+
+# ── Owner command interception ──
+
+def _env_with_pending(t, **kwargs):
+    env = Env(Path(t), keywords=(), **kwargs)
+    env.event("GROUP_JOIN_REQUEST", join_request())
+    env.c2c.clear()
+    return env
+
+
+def test_owner_approve_is_intercepted_and_executed():
+    with tmpdir() as t:
+        env = _env_with_pending(t)
+        msg_id = env.c2c_message("通过 1")
+        [call] = env.http.calls
+        assert call["json"] == {"op": "approve", "join_request_id": "JRID-1"}
+        assert env.c2c == [(OWNER, "已通过 1：小明", msg_id)]
+        assert env.ingested == []  # never reached the agent
+        assert env.adapter._ga_pending.get(1) is None
+
+
+def test_owner_decline_does_not_blacklist():
+    with tmpdir() as t:
+        env = _env_with_pending(t)
+        env.c2c_message(" 拒绝1 ")
+        [call] = env.http.calls
+        assert call["json"] == {"op": "decline", "join_request_id": "JRID-1"}
+        assert "add_to_member_blacklist" not in call["json"]
+        assert env.c2c[0][1] == "已拒绝 1：小明" and env.ingested == []
+
+
+def test_owner_unknown_number_gets_reply_not_agent():
+    with tmpdir() as t:
+        env = _env_with_pending(t)
+        env.c2c_message("通过 99")
+        assert env.http.calls == [] and env.ingested == []
+        assert env.c2c[0][1] == "没有编号 99 的待审批申请（可能已处理）。"
+
+
+def test_owner_api_failure_reported_and_kept_pending():
+    with tmpdir() as t:
+        env = _env_with_pending(t, http_status=400)
+        env.c2c_message("通过 1")
+        assert env.c2c[0][1].startswith("通过 1 失败：HTTP 400")
+        assert env.adapter._ga_pending.get(1) is not None and env.ingested == []
+
+
+def test_non_owner_command_goes_to_agent():
+    with tmpdir() as t:
+        env = _env_with_pending(t)
+        msg_id = env.c2c_message("通过 1", user=OTHER_USER)
+        assert env.http.calls == [] and env.c2c == []
+        assert env.ingested == [(msg_id, "通过 1", OTHER_USER)]
+
+
+def test_owner_non_matching_text_goes_to_agent():
+    with tmpdir() as t:
+        env = _env_with_pending(t)
+        env.c2c_message("通过 1 吧")
+        env.c2c_message("你好")
+        assert env.http.calls == [] and env.c2c == []
+        assert [i[1] for i in env.ingested] == ["通过 1 吧", "你好"]
+
+
+# ── Empty / missing / broken config => inactive ──
+
+def test_empty_groups_disables_review_welcome_and_interception():
+    with tmpdir() as t:
+        env = Env(Path(t), groups=())
+        assert env.adapter._ga_config().active is False
+        env.event("GROUP_JOIN_REQUEST", join_request())
+        env.event("GROUP_MEMBER_ADD", {"group_openid": GROUP, "member_openid": MEMBER})
+        msg_id = env.c2c_message("通过 1")
+        assert env.http.calls == [] and env.c2c == [] and env.group_sends == []
+        assert env.ingested == [(msg_id, "通过 1", OWNER)]
+        assert not env.pending_path.exists()
+
+
+def test_missing_or_invalid_config_is_inactive():
+    with tmpdir() as t:
+        env = Env(Path(t), write=False)
+        env.event("GROUP_JOIN_REQUEST", join_request())
+        assert env.c2c == [] and env.http.calls == []
+        env.config_path.write_text("groups: [unclosed\n", encoding="utf-8")
+        assert env.adapter._ga_config().active is False
+        env.config_path.write_text("groups: not-a-list\nowner_openid: x\n", encoding="utf-8")
+        assert env.adapter._ga_config().active is False
+
+
+def test_config_edits_apply_without_restart():
+    with tmpdir() as t:
+        env = Env(Path(t), groups=())
+        assert env.adapter._ga_config().active is False
+        time.sleep(0.01)
+        write_config(env.config_path, groups=(GROUP, OTHER_GROUP))
+        assert env.adapter._ga_config().groups == frozenset({GROUP, OTHER_GROUP})
+
+
+# ── Welcome ──
+
+def test_member_add_sends_welcome_with_at_mention_and_no_msg_id():
+    with tmpdir() as t:
+        env = Env(Path(t))
+        env.event("GROUP_MEMBER_ADD", {"timestamp": 1, "group_openid": GROUP, "member_openid": MEMBER})
+        assert env.group_sends == [(GROUP, f'<qqbot-at-user id="{MEMBER}" /> {WELCOME}', None)]
+
+
+def test_member_add_without_markdown_skips_mention():
+    with tmpdir() as t:
+        env = Env(Path(t))
+        env.adapter._markdown_support = False
+        env.event("GROUP_MEMBER_ADD", {"group_openid": GROUP, "member_openid": MEMBER})
+        assert env.group_sends == [(GROUP, WELCOME, None)]
+
+
+def test_member_add_clears_pending_entry():
+    with tmpdir() as t:
+        env = _env_with_pending(t)
+        env.event("GROUP_MEMBER_ADD", {"group_openid": GROUP, "member_openid": MEMBER})
+        assert env.adapter._ga_pending.numbers() == []
+
+
+# ── Gateway hooks ──
+
+def test_identify_adds_group_member_event_intent():
+    with tmpdir() as t:
+        env = Env(Path(t))
+        sent = []
+
+        class FakeWs:
+            closed = False
+
+            async def send_json(self, payload):
+                sent.append(payload)
+
+        env.adapter._ws = FakeWs()
+
+        async def token():
+            return "tok"
+
+        env.adapter._ensure_token = token
+        asyncio.run(env.adapter._send_identify())
+        intents = sent[0]["d"]["intents"]
+        assert intents == (1 << 25) | (1 << 30) | (1 << 12) | (1 << 26) | (1 << 24)
+
+
+def test_dispatch_routes_group_member_events_and_keeps_seq():
+    with tmpdir() as t:
+        env = Env(Path(t))
+
+        async def run():
+            env.adapter._dispatch_payload({"op": 0, "t": "GROUP_MEMBER_ADD", "s": 42, "id": "E1",
+                                           "d": {"group_openid": GROUP, "member_openid": MEMBER}})
+            for _ in range(5):
+                await asyncio.sleep(0)
+
+        asyncio.run(run())
+        assert env.adapter._last_seq == 42
+        assert len(env.group_sends) == 1
+
+
+def test_register_swaps_adapter_and_keeps_bundled_registration():
+    captured = {}
+
+    class Ctx:
+        def register_platform(self, **kwargs):
+            captured.update(kwargs)
+
+    plugin.register(Ctx())
+    assert captured["name"] == "qqbot"
+    assert captured["adapter_factory"] is gaa.GroupAdminQQAdapter
+    assert captured["allowed_users_env"] == "QQ_ALLOWED_USERS"
+    assert captured["env_overrides"] and captured["setup_fn"] is not None

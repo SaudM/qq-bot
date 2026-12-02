@@ -1,0 +1,93 @@
+#!/command/with-contenv sh
+# shellcheck shell=sh
+# lingmou-qqbot boot hook, wired in as s6-overlay's S6_STAGE2_HOOK (see Dockerfile).
+#
+# s6 runs it as root at the very start of stage 2: after the container environment
+# (compose env_file / -e) is in /run/s6/container_environment, but BEFORE fix-attrs,
+# every /etc/cont-init.d script (the image's own 01-hermes-setup etc.), every service and
+# the CMD. So nothing of Hermes has started yet when it runs.
+#
+# 1. Render config.yaml + qq_group_admin.yaml from the templates in the image and the
+#    QQBOT_GROUP_OPENIDS / QQBOT_OWNER_OPENID / QQBOT_APPROVE_KEYWORDS env vars.
+# 2. Overwrite the managed files in $HERMES_HOME (/opt/data) with the rendered files and
+#    the plugin copy from the image:
+#      config.yaml, qq_group_admin.yaml, plugins/platforms/qqbot/
+#    Everything else on the volume is left alone: .env, state.db*, sessions/, logs/,
+#    qq_group_admin_pending.json, memories/, cron/ ...
+#    The image's 01-hermes-setup then re-owns config.yaml to the runtime user (after any
+#    HERMES_UID remap) and runs the config-schema migration on the fresh copy. The plugin
+#    tree and qq_group_admin.yaml stay root-owned and world-readable (read-only at runtime).
+# 3. If either step fails (e.g. a required variable is missing), print why in Chinese and
+#    stop the container with exit code 78 before anything else starts. A cont-init script
+#    cannot do this: s6 ignores cont-init failures unless S6_BEHAVIOUR_IF_STAGE2_FAILS is
+#    raised for the whole image, and halting from cont-init does not stop the boot.
+#
+# Only runs when the entrypoint is PID 1 (no `init: true` / `docker run --init`).
+set -u
+
+APP=/opt/lingmou-qqbot
+DATA="${HERMES_HOME:-/opt/data}"
+RENDERED=/run/lingmou-qqbot/rendered
+
+log() { echo "[lingmou-qqbot] $*"; }
+
+refuse() {
+    echo "[lingmou-qqbot] 容器拒绝启动：$1" >&2
+    echo 78 > /run/s6-linux-init-container-results/exitcode
+    /run/s6/basedir/bin/halt
+    # halt shuts the container down asynchronously; block here so the boot never goes on.
+    exec sleep infinity
+}
+
+# ---- step 2, run as a child `sh -eu "$0" --sync` so `set -e` really applies ----
+if [ "${1:-}" = "--sync" ]; then
+    set -e
+    src_dir="$2"
+    die() { echo "[lingmou-qqbot] 错误：$*" >&2; exit 1; }
+    refuse_symlink() { [ ! -L "$1" ] || die "$1 是符号链接，拒绝通过它覆盖文件"; }
+
+    refuse_symlink "$DATA"
+    mkdir -p "$DATA"
+
+    # Single files: write next to the target, then rename over it.
+    for f in config.yaml qq_group_admin.yaml; do
+        dst="$DATA/$f"
+        tmp="$DATA/.$f.lingmou-new"
+        refuse_symlink "$dst"
+        rm -f "$tmp"
+        cp "$src_dir/$f" "$tmp"
+        chmod 0644 "$tmp"
+        mv -f "$tmp" "$dst"
+    done
+
+    # Plugin directory: replace the whole tree so files deleted from the image do not linger.
+    plugdir="$DATA/plugins/platforms"
+    refuse_symlink "$DATA/plugins"
+    refuse_symlink "$plugdir"
+    mkdir -p "$plugdir"
+    new="$plugdir/.qqbot.lingmou-new"
+    old="$plugdir/.qqbot.lingmou-old"
+    rm -rf "$new" "$old"
+    cp -R "$APP/plugin" "$new"
+    chmod -R u=rwX,go=rX "$new"
+    if [ -e "$plugdir/qqbot" ] || [ -L "$plugdir/qqbot" ]; then
+        refuse_symlink "$plugdir/qqbot"
+        mv "$plugdir/qqbot" "$old"
+    fi
+    mv "$new" "$plugdir/qqbot"
+    rm -rf "$old"
+    exit 0
+fi
+
+# ---- step 1: render (validation errors are printed by the renderer itself) ----
+rm -rf "$RENDERED"
+mkdir -p "$RENDERED"
+chmod 0700 "$RENDERED"
+/opt/hermes/.venv/bin/python -I "$APP/render_managed_config.py" --templates "$APP/templates" --out "$RENDERED" \
+    || refuse "没能生成机器人配置，原因见上面。没有改动数据目录里的任何文件。"
+
+# ---- step 2 ----
+sh -eu "$0" --sync "$RENDERED" || refuse "同步受管文件到 $DATA 失败，原因见上面。"
+rm -rf "$RENDERED"
+
+log "synced managed files from image ${LINGMOU_QQBOT_VERSION:-unknown}: config.yaml qq_group_admin.yaml plugins/platforms/qqbot/"

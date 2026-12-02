@@ -1,0 +1,19 @@
+name: qqbot-platform
+label: QQ Bot (group admin)
+kind: platform
+version: 1.0.0
+description: >
+  User override of the bundled QQ Bot adapter. Inherits everything from the
+  bundled QQAdapter and adds group join-request review and new-member welcome
+  (config: ~/.hermes/qq_group_admin.yaml).
+author: local
+requires_env:
+  - name: QQ_APP_ID
+    description: "QQ Bot App ID from QQ Open Platform (q.qq.com)"
+    prompt: "QQ App ID"
+    url: "https://q.qq.com"
+    password: false
+  - name: QQ_CLIENT_SECRET
+    description: "QQ Bot Client Secret from QQ Open Platform"
+    prompt: "QQ Client Secret"
+    password: true

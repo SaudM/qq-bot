@@ -1,0 +1,142 @@
+"""Smoke-test checks, run INSIDE the lingmou-qqbot container by scripts/release.sh.
+
+The expected values come from the container's (fake) QQBOT_* environment and the templates in
+the image, never from literals here. API keys are only compared, never printed.
+
+    docker exec -u hermes -w /opt/hermes <container> /opt/hermes/.venv/bin/python /path/smoke_check.py
+
+Exit code 0 = every check passed.
+"""
+
+from __future__ import annotations
+
+import hashlib
+import importlib.util
+import json
+import os
+import sys
+from pathlib import Path
+
+sys.path.insert(0, "/opt/hermes")
+
+import hermes_yaml as yaml  # Hermes ships its own YAML wrapper (no PyYAML in the image)
+
+APP = Path("/opt/lingmou-qqbot")
+DATA = Path(os.environ.get("HERMES_HOME", "/opt/data"))
+# Sentinels release.sh plants in the data dir between the two boots (must survive the sync).
+SENTINELS = json.loads(os.environ.get("LINGMOU_SMOKE_SENTINELS", "{}"))
+
+failures: list[str] = []
+
+
+def check(name: str, ok: bool, detail: str = "") -> None:
+    print(f"[{'PASS' if ok else 'FAIL'}] {name}" + (f" -- {detail}" if detail else ""))
+    if not ok:
+        failures.append(name)
+
+
+def sha(path: Path) -> str:
+    return hashlib.sha256(path.read_bytes()).hexdigest()
+
+
+def tree(root: Path) -> dict[str, str]:
+    return {str(p.relative_to(root)): sha(p) for p in sorted(root.rglob("*")) if p.is_file()}
+
+
+_spec = importlib.util.spec_from_file_location("render_managed_config", APP / "render_managed_config.py")
+rmc = importlib.util.module_from_spec(_spec)
+sys.modules["render_managed_config"] = rmc
+_spec.loader.exec_module(rmc)
+
+GROUPS, OWNER, KEYWORDS = rmc.read_inputs(os.environ)
+expected = rmc.render_all(APP / "templates", os.environ)
+template_cfg = yaml.safe_load((APP / "templates/config.yaml").read_text(encoding="utf-8"))
+PERSONA = template_cfg["platforms"]["qqbot"]["channel_overrides"][rmc.PLACEHOLDER_GROUP]["system_prompt"]
+print(f"(fake env: {len(GROUPS)} groups, {len(KEYWORDS)} keywords)")
+
+# ── 1. managed files rendered + synced into /opt/data ──
+for name in ("config.yaml", "qq_group_admin.yaml"):
+    check(f"sync: {name} == rendered from template + env", (DATA / name).read_text(encoding="utf-8") == expected[name])
+img_tree = tree(APP / "plugin")
+data_tree = tree(DATA / "plugins/platforms/qqbot")
+check("sync: plugins/platforms/qqbot/ == image copy (no extra / stale files)", img_tree == data_tree,
+      f"{len(data_tree)} files" if img_tree == data_tree else f"image={sorted(img_tree)} data={sorted(data_tree)}")
+check("sync: plugin ships without tests/", not any(k.startswith("tests/") for k in data_tree))
+data_overrides = yaml.safe_load((DATA / "config.yaml").read_text(encoding="utf-8"))["platforms"]["qqbot"]["channel_overrides"]
+check("sync: placeholder key replaced by the env groups", rmc.PLACEHOLDER_GROUP not in data_overrides
+      and sorted(data_overrides) == sorted(GROUPS))
+for rel, want in SENTINELS.items():
+    p = DATA / rel
+    if want.startswith("line:"):
+        ok = p.is_file() and want[5:] in p.read_text(encoding="utf-8").splitlines()
+    else:
+        ok = p.is_file() and sha(p) == want
+    check(f"untouched: {rel}", ok)
+
+# ── 2. the config Hermes actually reads ──
+from hermes_cli.env_loader import load_hermes_dotenv  # noqa: E402
+
+load_hermes_dotenv()
+from hermes_cli.config import load_config  # noqa: E402
+from hermes_cli.tools_config import _get_platform_tools  # noqa: E402
+
+cfg = load_config()
+model = cfg.get("model") or {}
+check("config: model.default = deepseek-v4-flash", model.get("default") == "deepseek-v4-flash", str(model.get("default")))
+check("config: model.provider = custom", model.get("provider") == "custom", str(model.get("provider")))
+check("config: model.base_url = https://api.lmuai.com", model.get("base_url") == "https://api.lmuai.com", str(model.get("base_url")))
+env_key = os.environ.get("HERMES_CUSTOM_API_LMUAI_COM_API_KEY", "")
+check("config: model.api_key expands ${HERMES_CUSTOM_API_LMUAI_COM_API_KEY}",
+      bool(env_key) and model.get("api_key") == env_key, "match" if model.get("api_key") == env_key else "mismatch")
+check("config: agent.reasoning_effort = none", (cfg.get("agent") or {}).get("reasoning_effort") == "none",
+      str((cfg.get("agent") or {}).get("reasoning_effort")))
+check("config: platform_toolsets.qqbot = []", (cfg.get("platform_toolsets") or {}).get("qqbot") == [])
+tools = _get_platform_tools(cfg, "qqbot")
+check("config: resolved qqbot toolsets is empty", tools == set(), str(sorted(tools)))
+check("config: plugins.enabled has platforms/qqbot", "platforms/qqbot" in ((cfg.get("plugins") or {}).get("enabled") or []))
+
+from gateway.config import Platform, load_gateway_config  # noqa: E402
+
+gw = load_gateway_config()
+qq = gw.platforms.get(Platform.QQBOT)
+check("gateway: qqbot platform configured", qq is not None)
+if qq is not None:
+    extra = qq.extra or {}
+    check("gateway: qqbot enabled", bool(qq.enabled))
+    check("gateway: group_policy = allowlist", extra.get("group_policy") == "allowlist", str(extra.get("group_policy")))
+    for key, want in (("group_allow_from", GROUPS), ("group_allowed_chats", GROUPS),
+                      ("allow_admin_from", [OWNER]), ("group_allow_admin_from", [OWNER])):
+        check(f"gateway: {key} == env", extra.get(key) == want, str(extra.get(key)))
+    check("gateway: channel_overrides has exactly the env groups", sorted(qq.channel_overrides) == sorted(GROUPS),
+          str(sorted(qq.channel_overrides)))
+    check("gateway: every group gets the template persona",
+          all(getattr(qq.channel_overrides.get(g), "system_prompt", None) == PERSONA for g in GROUPS),
+          f"{len(PERSONA)} chars, starts {PERSONA[:12]!r}")
+    check("gateway: QQ app id comes from the (fake) env", str(extra.get("app_id")) == os.environ.get("QQ_APP_ID"),
+          str(extra.get("app_id")))
+
+# ── 3. user plugin replaces the bundled qqbot ──
+from hermes_cli.plugins import discover_plugins  # noqa: E402
+from gateway.platform_registry import platform_registry  # noqa: E402
+
+discover_plugins()
+entry = platform_registry.get("qqbot")
+factory = getattr(entry, "adapter_factory", None)
+check("plugin: qqbot adapter_factory is GroupAdminQQAdapter", getattr(factory, "__name__", "") == "GroupAdminQQAdapter",
+      f"{getattr(factory, '__module__', '?')}.{getattr(factory, '__name__', '?')}")
+mod_file = getattr(sys.modules.get(getattr(factory, "__module__", ""), None), "__file__", "") or ""
+check("plugin: adapter loaded from /opt/data/plugins/platforms/qqbot", mod_file.startswith(str(DATA / "plugins/platforms/qqbot")), mod_file)
+
+from importlib import import_module  # noqa: E402
+
+ga = import_module(factory.__module__.rsplit(".", 1)[0] + ".group_admin")
+gcfg = ga.ConfigFile(ga.default_paths()[0]).get()
+check("plugin: group-admin owner/groups/keywords == env",
+      gcfg.owner_openid == OWNER and set(gcfg.groups) == set(GROUPS) and list(gcfg.approve_keywords) == KEYWORDS,
+      f"owner={gcfg.owner_openid} groups={sorted(gcfg.groups)} keywords={list(gcfg.approve_keywords)}")
+want_welcome = yaml.safe_load((APP / "templates/qq_group_admin.yaml").read_text(encoding="utf-8"))["welcome_text"].strip("\n")
+check("plugin: welcome_text == template (plugin strips surrounding newlines)", gcfg.welcome_text == want_welcome,
+      f"{len(gcfg.welcome_text or '')} chars")
+
+print(f"\nsmoke_check: {len(failures)} failure(s)" + (": " + ", ".join(failures) if failures else ""))
+sys.exit(1 if failures else 0)
