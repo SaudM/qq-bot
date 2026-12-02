@@ -52,6 +52,7 @@ def test_templates_have_empty_deploy_fields():
     assert list(q["channel_overrides"]) == [rmc.PLACEHOLDER_GROUP]
     ga = template("qq_group_admin.yaml")
     assert ga["owner_openid"] == "" and ga["groups"] == [] and ga["approve_keywords"] == []
+    assert ga["reject_keywords"] == []
 
 
 # ── config.yaml ──
@@ -90,6 +91,13 @@ def _copy_templates(dst: Path, knowledge: str | None = None, persona_patch=None)
         cfg = dst / "config.yaml"
         cfg.write_text(persona_patch(cfg.read_text(encoding="utf-8")), encoding="utf-8")
     return dst
+
+
+def test_fallback_phrase_is_the_same_everywhere():
+    """Every 「这个我回答不了…」 in the persona is the full fallback, with both docs sites."""
+    prompt = template("config.yaml")["platforms"]["qqbot"]["channel_overrides"][rmc.PLACEHOLDER_GROUP]["system_prompt"]
+    full = "这个我回答不了，请 @群主 或 @管理员，或者查看官方文档 docs.lmuai.ai（国内站 docs.lmuai.com）"
+    assert prompt.count("这个我回答不了") == prompt.count(full) >= 2
 
 
 def test_template_persona_has_exactly_one_knowledge_line():
@@ -177,8 +185,49 @@ def test_group_admin_filled(rendered):
     assert out["owner_openid"] == OWNER
     assert out["groups"] == [G1, G2]
     assert out["approve_keywords"] == ["order_", "vip-"]
+    assert out["reject_keywords"] == []  # QQBOT_REJECT_KEYWORDS not set: empty list, not an error
     assert out["welcome_text"] == tpl["welcome_text"]
     assert set(out) == set(tpl)
+
+
+FAKE_REJECTS = "10000000001, fake.reject@example.invalid ,,10000000001"
+
+
+def test_reject_list_is_optional_and_filled_from_env():
+    for value in (None, "", "  ", " , ,"):
+        env = dict(ENV) if value is None else {**ENV, rmc.ENV_REJECTS: value}
+        out = load(rmc.render_all(TEMPLATES, env)["qq_group_admin.yaml"])
+        assert out["reject_keywords"] == [], value
+    out = rmc.render_all(TEMPLATES, {**ENV, rmc.ENV_REJECTS: FAKE_REJECTS})["qq_group_admin.yaml"]
+    assert load(out)["reject_keywords"] == ["10000000001", "fake.reject@example.invalid"]
+    assert '- "10000000001"' in out  # quoted: stays a string, never an int
+
+
+def test_plugin_parses_rendered_reject_list(tmp_path):
+    ga_path = HERE.parent / "plugin" / "group_admin.py"
+    if not ga_path.is_file():
+        ga_path = HERE.parents[1] / "plugin" / "group_admin.py"
+    spec = importlib.util.spec_from_file_location("ga_under_render_reject_test", ga_path)
+    ga = importlib.util.module_from_spec(spec)
+    sys.modules[spec.name] = ga
+    try:
+        spec.loader.exec_module(ga)
+    except ImportError:
+        pytest.skip("plugin imports Hermes modules that are not on this interpreter")
+    for env, want in ((ENV, ()), ({**ENV, rmc.ENV_REJECTS: FAKE_REJECTS}, ("10000000001", "fake.reject@example.invalid"))):
+        (tmp_path / "qq_group_admin.yaml").write_text(rmc.render_all(TEMPLATES, env)["qq_group_admin.yaml"], encoding="utf-8")
+        cfg = ga.ConfigFile(tmp_path / "qq_group_admin.yaml").get()
+        assert cfg.reject_keywords == want and cfg.active
+
+
+def test_template_with_committed_reject_value_is_refused(tmp_path):
+    for name in ("config.yaml", "qq_group_admin.yaml", rmc.KNOWLEDGE_NAME):
+        (tmp_path / name).write_text((TEMPLATES / name).read_text(encoding="utf-8"), encoding="utf-8")
+    ga_file = tmp_path / "qq_group_admin.yaml"
+    ga_file.write_text(ga_file.read_text(encoding="utf-8").replace("reject_keywords: []", 'reject_keywords: ["x"]'),
+                       encoding="utf-8")
+    with pytest.raises(rmc.RenderError, match="reject_keywords 应该是空列表"):
+        rmc.render_all(tmp_path, ENV)
 
 
 def test_plugin_parses_rendered_group_admin(rendered, tmp_path):
@@ -259,10 +308,10 @@ def test_template_with_committed_values_is_refused(tmp_path):
 
 def test_main_success_logs_counts_not_values(tmp_path, capsys):
     out = tmp_path / "out"
-    assert rmc.main(["--templates", str(TEMPLATES), "--out", str(out)], env=ENV) == 0
+    assert rmc.main(["--templates", str(TEMPLATES), "--out", str(out)], env={**ENV, rmc.ENV_REJECTS: FAKE_REJECTS}) == 0
     printed = capsys.readouterr()
-    assert "2 个群" in printed.out and "2 个关键词" in printed.out
-    for secret_ish in (G1, G2, OWNER, "order_"):
+    assert "2 个群" in printed.out and "2 个关键词" in printed.out and "2 项拒绝名单" in printed.out
+    for secret_ish in (G1, G2, OWNER, "order_", "10000000001", "fake.reject@example.invalid"):
         assert secret_ish not in printed.out + printed.err
     assert sorted(p.name for p in out.iterdir()) == ["config.yaml", "qq_group_admin.yaml"]
 

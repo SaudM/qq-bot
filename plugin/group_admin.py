@@ -11,6 +11,7 @@ import json
 import logging
 import re
 import time
+import unicodedata
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Optional
@@ -22,8 +23,12 @@ PENDING_FILENAME = "qq_group_admin_pending.json"
 
 # Join-request outcomes (see decide_join_request).
 ALREADY_APPROVED = "already_approved"
+REJECT = "reject"
 APPROVE = "approve"
 FORWARD = "forward"
+
+# Reason sent with an automatic decline (shown to the applicant by QQ).
+AUTO_REJECT_REASON = "未通过审核"
 
 # "通过 3" / "拒绝 3": whole message, optional spaces around and between, ASCII digits only.
 _OWNER_COMMAND_RE = re.compile(r"^\s*(通过|拒绝)\s*([0-9]+)\s*$")
@@ -35,6 +40,7 @@ class GroupAdminConfig:
     owner_openid: str = ""
     groups: frozenset = frozenset()
     approve_keywords: tuple = ()
+    reject_keywords: tuple = ()
     welcome_text: str = ""
 
     @property
@@ -70,6 +76,7 @@ def parse_config(data: Any) -> GroupAdminConfig:
         owner_openid=str(data.get("owner_openid") or "").strip(),
         groups=frozenset(_str_list(data.get("groups"), "groups")),
         approve_keywords=tuple(_str_list(data.get("approve_keywords"), "approve_keywords")),
+        reject_keywords=tuple(_str_list(data.get("reject_keywords"), "reject_keywords")),
         welcome_text=welcome.strip("\n"),
     )
 
@@ -100,8 +107,9 @@ class ConfigFile:
             with open(self.path, encoding="utf-8-sig") as fh:
                 self._config = parse_config(fast_safe_load(fh))
             logger.info(
-                "QQ group admin: config loaded from %s (active=%s, groups=%d, keywords=%d)",
-                self.path, self._config.active, len(self._config.groups), len(self._config.approve_keywords))
+                "QQ group admin: config loaded from %s (active=%s, groups=%d, keywords=%d, rejects=%d)",
+                self.path, self._config.active, len(self._config.groups), len(self._config.approve_keywords),
+                len(self._config.reject_keywords))
         except Exception as exc:
             logger.warning("QQ group admin: invalid config %s (%s); review/welcome inactive", self.path, exc)
             self._config = EMPTY_CONFIG
@@ -120,22 +128,68 @@ def _qa_list(event: dict) -> list:
     return [item for item in qa if isinstance(item, dict)] if isinstance(qa, list) else []
 
 
+def _applicant_texts(event: dict) -> list:
+    """verify_message plus every review answer (the only applicant-written fields)."""
+    texts = [str(_verify_info(event).get("verify_message") or "")]
+    texts += [str(item.get("answer") or "") for item in _qa_list(event)]
+    return [text for text in texts if text]
+
+
 def matches_keywords(event: dict, keywords) -> bool:
     """True when verify_message or any review answer contains a keyword (case-insensitive,
     keywords stripped of surrounding whitespace, empty keywords ignored)."""
     needles = [str(k).strip().lower() for k in keywords or () if str(k).strip()]
     if not needles:
         return False
-    texts = [str(_verify_info(event).get("verify_message") or "")]
-    texts += [str(item.get("answer") or "") for item in _qa_list(event)]
-    return any(needle in text.lower() for text in texts if text for needle in needles)
+    return any(needle in text.lower() for text in _applicant_texts(event) for needle in needles)
 
 
-def decide_join_request(event: dict, keywords) -> str:
-    """a) auto_approved present -> ALREADY_APPROVED; b) risk_tips -> FORWARD regardless of answers;
-    c) keyword hit -> APPROVE; d) otherwise FORWARD."""
+# Spaces, "-" and "." between two digits: "1000 000-0001" is read as "10000000001".
+_DIGIT_SEPARATORS_RE = re.compile(r"(?<=[0-9])[\s.\-]+(?=[0-9])")
+_ALL_DIGITS_RE = re.compile(r"[0-9]+")
+
+
+def _fold(text: str) -> str:
+    """NFKC (full-width letters, digits, "＠" -> ASCII) then lower case."""
+    return unicodedata.normalize("NFKC", str(text)).lower()
+
+
+def find_reject(event: dict, rejects) -> Optional[int]:
+    """Index (0-based, into *rejects*) of the first reject-list item found in the applicant's text,
+    or None.
+
+    Both sides are NFKC-folded and lower-cased. An all-digit item (a QQ number, a phone number)
+    must stand alone: the characters right before and after it may not be digits, so it does not
+    fire on a slice of an order number or a longer number. It is looked for in the text as written
+    and in the text with separators between digits removed, which catches "2186 417 212". Every
+    other item (an e-mail address ...) is a plain substring match on both forms."""
+    items = [_fold(item).strip() for item in rejects or ()]
+    if not any(items):
+        return None
+    haystacks = []
+    for text in _applicant_texts(event):
+        folded = _fold(text)
+        haystacks += [folded, _DIGIT_SEPARATORS_RE.sub("", folded)]
+    for index, item in enumerate(items):
+        if not item:
+            continue
+        if _ALL_DIGITS_RE.fullmatch(item):
+            pattern = re.compile(rf"(?<![0-9]){re.escape(item)}(?![0-9])")
+            if any(pattern.search(h) for h in haystacks):
+                return index
+        elif any(item in h for h in haystacks):
+            return index
+    return None
+
+
+def decide_join_request(event: dict, keywords, rejects=()) -> str:
+    """a) auto_approved present -> ALREADY_APPROVED (the adapter still checks the reject list, to warn
+    the owner); b) reject-list hit -> REJECT, even with a correct answer or risk tips;
+    c) risk_tips -> FORWARD regardless of answers; d) keyword hit -> APPROVE; e) otherwise FORWARD."""
     if event.get("auto_approved") is not None:
         return ALREADY_APPROVED
+    if find_reject(event, rejects) is not None:
+        return REJECT
     if str(event.get("risk_tips") or "").strip():
         return FORWARD
     if matches_keywords(event, keywords):
@@ -162,8 +216,21 @@ def parse_owner_command(text: str) -> Optional[OwnerCommand]:
 
 # ── Notification text ──
 
-def format_owner_notice(number: int, entry: dict, group_label: str) -> str:
-    """Private notice to the owner for a request that needs a manual decision."""
+def format_reject_notice(entry: dict, item: str, group_label: str) -> str:
+    """Private notice to the owner after an automatic decline."""
+    return (f"已自动拒绝入群申请：申请人 {entry.get('username') or '（无昵称）'}，"
+            f"命中拒绝名单：{item}，群：{group_label}")
+
+
+def format_auto_approved_reject_notice(entry: dict, item: str, group_label: str) -> str:
+    """Private notice when QQ already let someone in who is on the reject list."""
+    return (f"QQ 已自动通过入群申请，但命中拒绝名单，已经拒绝不了，请手动处理（踢出）：申请人 "
+            f"{entry.get('username') or '（无昵称）'}，命中拒绝名单：{item}，群：{group_label}")
+
+
+def format_owner_notice(number: int, entry: dict, group_label: str, note: str = "") -> str:
+    """Private notice to the owner for a request that needs a manual decision. *note* goes right
+    above the reply line (e.g. why an automatic decline did not happen)."""
     lines = [f"编号：{number}", f"申请人：{entry.get('username') or '（无昵称）'}"]
     qa = entry.get("review_qa_list") or []
     if qa:
@@ -180,6 +247,8 @@ def format_owner_notice(number: int, entry: dict, group_label: str) -> str:
     if entry.get("risk_tips"):
         lines.append(f"风险提示：{entry['risk_tips']}")
     lines.append(f"群：{group_label}")
+    if note:
+        lines.append(note)
     lines.append(f"回复：通过 {number} / 拒绝 {number}")
     return "\n".join(lines)
 

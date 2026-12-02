@@ -49,12 +49,13 @@ sys.modules["render_managed_config"] = rmc
 _spec.loader.exec_module(rmc)
 
 GROUPS, OWNER, KEYWORDS = rmc.read_inputs(os.environ)
+REJECTS = rmc.read_rejects(os.environ)
 expected = rmc.render_all(APP / "templates", os.environ)
 # The persona every group must get: the template's, with the {{KNOWLEDGE}} line replaced by knowledge.md.
 rendered_cfg = yaml.safe_load(expected["config.yaml"])
 PERSONA = next(iter(rendered_cfg["platforms"]["qqbot"]["channel_overrides"].values()))["system_prompt"]
 KNOWLEDGE = rmc.read_knowledge(APP / "templates")
-print(f"(fake env: {len(GROUPS)} groups, {len(KEYWORDS)} keywords)")
+print(f"(fake env: {len(GROUPS)} groups, {len(KEYWORDS)} keywords, {len(REJECTS)} rejects)")
 
 # ── 1. managed files rendered + synced into /opt/data ──
 for name in ("config.yaml", "qq_group_admin.yaml"):
@@ -138,6 +139,8 @@ gcfg = ga.ConfigFile(ga.default_paths()[0]).get()
 check("plugin: group-admin owner/groups/keywords == env",
       gcfg.owner_openid == OWNER and set(gcfg.groups) == set(GROUPS) and list(gcfg.approve_keywords) == KEYWORDS,
       f"owner={gcfg.owner_openid} groups={sorted(gcfg.groups)} keywords={list(gcfg.approve_keywords)}")
+check("plugin: group-admin reject list == env (optional, may be empty)", list(gcfg.reject_keywords) == REJECTS,
+      f"{len(gcfg.reject_keywords)} items")
 want_welcome = yaml.safe_load((APP / "templates/qq_group_admin.yaml").read_text(encoding="utf-8"))["welcome_text"].strip("\n")
 check("plugin: welcome_text == template (plugin strips surrounding newlines)", gcfg.welcome_text == want_welcome,
       f"{len(gcfg.welcome_text or '')} chars")

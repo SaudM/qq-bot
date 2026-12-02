@@ -8,6 +8,7 @@ Inputs (environment, normally from the compose ``env_file: .env``):
     QQBOT_GROUP_OPENIDS     group openids, comma separated (one or more)
     QQBOT_OWNER_OPENID      the group owner's openid (exactly one)
     QQBOT_APPROVE_KEYWORDS  join-request auto-approve keywords, comma separated (one or more)
+    QQBOT_REJECT_KEYWORDS   optional: join-request auto-reject list, comma separated (may be empty)
 
 What gets filled in (by structure, via ruamel round-trip so comments and the persona block survive):
     config.yaml  platforms.qqbot.group_allow_from / group_allowed_chats  <- every group
@@ -15,7 +16,7 @@ What gets filled in (by structure, via ruamel round-trip so comments and the per
                  platforms.qqbot.channel_overrides: the single template entry keyed
                  ``__ALL_GROUPS__`` is replaced by one copy per group, after the line
                  ``{{KNOWLEDGE}}`` in its system_prompt is replaced by templates/knowledge.md
-    qq_group_admin.yaml  owner_openid, groups, approve_keywords
+    qq_group_admin.yaml  owner_openid, groups, approve_keywords, reject_keywords
 
 Any missing / empty / malformed variable, a missing or empty knowledge.md, or a persona without
 exactly one ``{{KNOWLEDGE}}`` line -> exit code 2, a Chinese message on stderr, and nothing written
@@ -49,6 +50,7 @@ _OPENID_RE = re.compile(r"^[A-Za-z0-9_-]+$")
 ENV_GROUPS = "QQBOT_GROUP_OPENIDS"
 ENV_OWNER = "QQBOT_OWNER_OPENID"
 ENV_KEYWORDS = "QQBOT_APPROVE_KEYWORDS"
+ENV_REJECTS = "QQBOT_REJECT_KEYWORDS"  # optional
 ENV_HELP = {
     ENV_GROUPS: "机器人生效的 QQ 群 openid，多个用英文逗号分隔",
     ENV_OWNER: "群主的 QQ openid，收入群审批通知、唯一能用全部斜杠命令的人",
@@ -90,6 +92,11 @@ def read_inputs(env: Mapping[str, str]) -> tuple[list[str], str, list[str]]:
     if problems:
         raise RenderError("\n".join(problems))
     return groups, owner, keywords
+
+
+def read_rejects(env: Mapping[str, str]) -> list[str]:
+    """The optional reject list; unset or blank means an empty list, never an error."""
+    return _split_list(env.get(ENV_REJECTS, ""))
 
 
 def _yaml() -> YAML:
@@ -181,7 +188,8 @@ def render_config(text: str, groups: list[str], owner: str, knowledge: str) -> s
     return buf.getvalue()
 
 
-def render_group_admin(text: str, groups: list[str], owner: str, keywords: list[str]) -> str:
+def render_group_admin(text: str, groups: list[str], owner: str, keywords: list[str],
+                       rejects: list[str] = ()) -> str:
     y = _yaml()
     ga = y.load(text)
     if not isinstance(ga, dict):
@@ -191,6 +199,7 @@ def render_group_admin(text: str, groups: list[str], owner: str, keywords: list[
     ga["owner_openid"] = DoubleQuotedScalarString(owner)
     _fill_seq(ga, "groups", groups, GROUP_ADMIN_NAME)
     _fill_seq(ga, "approve_keywords", keywords, GROUP_ADMIN_NAME)
+    _fill_seq(ga, "reject_keywords", list(rejects), GROUP_ADMIN_NAME)
     if not isinstance(ga.get("welcome_text"), str):
         raise RenderError(f"模板 {GROUP_ADMIN_NAME} 缺少 welcome_text（欢迎语）")
     buf = io.StringIO()
@@ -204,7 +213,7 @@ def render_all(templates: Path, env: Mapping[str, str]) -> dict[str, str]:
     return {
         CONFIG_NAME: render_config((templates / CONFIG_NAME).read_text(encoding="utf-8"), groups, owner, knowledge),
         GROUP_ADMIN_NAME: render_group_admin(
-            (templates / GROUP_ADMIN_NAME).read_text(encoding="utf-8"), groups, owner, keywords),
+            (templates / GROUP_ADMIN_NAME).read_text(encoding="utf-8"), groups, owner, keywords, read_rejects(env)),
     }
 
 
@@ -227,9 +236,10 @@ def main(argv: list[str] | None = None, env: Mapping[str, str] | None = None) ->
         tmp.write_text(text, encoding="utf-8")
         tmp.replace(args.out / name)
     groups, _owner, keywords = read_inputs(os.environ if env is None else env)
-    # Counts only: openids and keywords are deployment data, keep them out of the log.
+    rejects = read_rejects(os.environ if env is None else env)
+    # Counts only: openids, keywords and the reject list are deployment data, keep them out of the log.
     print(f"[lingmou-render] 已生成 {CONFIG_NAME}、{GROUP_ADMIN_NAME}：{len(groups)} 个群，1 个群主，{len(keywords)} 个关键词，"
-          f"人设已接入 {KNOWLEDGE_NAME}")
+          f"{len(rejects)} 项拒绝名单，人设已接入 {KNOWLEDGE_NAME}")
     return 0
 
 

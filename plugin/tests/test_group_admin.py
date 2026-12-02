@@ -10,6 +10,7 @@ from __future__ import annotations
 import asyncio
 import atexit
 import importlib.util
+import logging
 import os
 import shutil
 import sys
@@ -42,13 +43,24 @@ GROUP = "GROUP0PENID000000000000000000001"
 OTHER_GROUP = "GROUP0PENID000000000000000000999"
 MEMBER = "MEMBER0PENID00000000000000000001"
 WELCOME = "您好，欢迎加入！\n\n有问题请 @我。"
+# Fake reject list: a QQ-number-like item, an e-mail, a phone-number-like item.
+REJ_QQ, REJ_MAIL, REJ_PHONE = "10000000001", "fake.reject@example.invalid", "13800000000"
+REJECTS = (REJ_QQ, REJ_MAIL, REJ_PHONE)
 
 
-def write_config(path: Path, *, groups=(GROUP,), keywords=("order_",), owner=OWNER, welcome=WELCOME) -> None:
+def full_width(text: str) -> str:
+    """ASCII -> full-width forms (what NFKC folds back)."""
+    return "".join(chr(ord(c) + 0xFEE0) if "!" <= c <= "~" else c for c in text)
+
+
+def write_config(path: Path, *, groups=(GROUP,), keywords=("order_",), owner=OWNER, welcome=WELCOME,
+                 rejects=()) -> None:
     lines = [f'owner_openid: "{owner}"', "groups:" + ("" if groups else " []")]
     lines += [f'  - "{g}"' for g in groups]
     lines.append("approve_keywords:" + ("" if keywords else " []"))
     lines += [f'  - "{k}"' for k in keywords]
+    lines.append("reject_keywords:" + ("" if rejects else " []"))
+    lines += [f'  - "{r}"' for r in rejects]
     lines.append("welcome_text: |")
     lines += [f"  {line}" if line else "" for line in welcome.split("\n")]
     path.write_text("\n".join(lines) + "\n", encoding="utf-8")
@@ -252,6 +264,120 @@ def test_duplicate_event_id_handled_once():
         env.event("GROUP_JOIN_REQUEST", join_request(), event_id="same")
         env.event("GROUP_JOIN_REQUEST", join_request(), event_id="same")
         assert len(env.c2c) == 1
+
+
+# ── Reject list: matching ──
+
+def _msg(text):
+    return join_request(verify_info={"method": "verify_message", "verify_message": text})
+
+
+def test_reject_digit_item_matches_only_as_a_standalone_number():
+    for text in (REJ_QQ, f"我的QQ是{REJ_QQ}", f"qq{REJ_QQ}号", f"({REJ_QQ})", f"订单 ORDER_1 / {REJ_QQ}"):
+        assert ga.find_reject(_msg(text), REJECTS) == 0, text
+    for text in (f"9{REJ_QQ}", f"{REJ_QQ}7", f"ORDER_2026{REJ_QQ}88", "1000000000", "100000000012"):
+        assert ga.find_reject(_msg(text), REJECTS) is None, text
+
+
+def test_reject_digit_item_split_by_spaces_dashes_dots_or_full_width():
+    for text in ("1000 000 0001", "100-0000-0001", "10.000.000.001", "1 0 0 0 0 0 0 0 0 0 1", "1000　000　0001",
+                 full_width(REJ_QQ), full_width("1000 000-0001"), "138-0000-0000"):
+        assert ga.find_reject(_msg(text), REJECTS) is not None, text
+    # a comma is not a digit separator, so the split number still stands alone after joining
+    assert ga.find_reject(_msg("编号 5, 1000 000 0001"), REJECTS) == 0
+    # joined onto a neighbouring digit (directly or through a separator) it is part of a longer number
+    assert ga.find_reject(_msg("51000-000-0001"), REJECTS) is None
+    assert ga.find_reject(_msg("5 1000 000 0001"), REJECTS) is None
+
+
+def test_reject_mail_item_substring_case_and_full_width():
+    for text in (REJ_MAIL, "FAKE.REJECT@EXAMPLE.INVALID", full_width(REJ_MAIL), full_width(REJ_MAIL.upper()),
+                 f"邮箱:{REJ_MAIL}，谢谢", f"x{REJ_MAIL}y"):
+        assert ga.find_reject(_msg(text), REJECTS) == 1, text
+    assert ga.find_reject(_msg("fake.reject@example.com"), REJECTS) is None
+
+
+def test_reject_checks_review_answers_and_reports_first_item():
+    d = join_request(verify_info={"method": "admin_review_qa", "review_qa_list": [
+        {"question": "订单号", "answer": "order_abc"}, {"question": "联系方式", "answer": f"{REJ_PHONE} {REJ_QQ}"}]})
+    assert ga.find_reject(d, REJECTS) == 0
+    assert ga.find_reject(d, (REJ_PHONE,)) == 0
+    assert ga.find_reject(_msg("你好"), REJECTS) is None
+    assert ga.find_reject(_msg(REJ_QQ), ()) is None and ga.find_reject(_msg(REJ_QQ), ("  ",)) is None
+    assert ga.find_reject(join_request(verify_info=None), REJECTS) is None
+
+
+def test_decide_reject_beats_keyword_and_risk_tips_but_not_auto_approved():
+    hit = _msg(f"我的订单号 ORDER_9F8E 邮箱 {REJ_MAIL}")
+    assert ga.decide_join_request(hit, ["order_"], REJECTS) == ga.REJECT
+    assert ga.decide_join_request({**hit, "risk_tips": "top_tips"}, ["order_"], REJECTS) == ga.REJECT
+    assert ga.decide_join_request({**hit, "auto_approved": {}}, ["order_"], REJECTS) == ga.ALREADY_APPROVED
+    assert ga.decide_join_request(join_request(), ["order_"], REJECTS) == ga.APPROVE  # no hit: unchanged
+    assert ga.decide_join_request(hit, ["order_"]) == ga.APPROVE  # no list configured: unchanged
+
+
+# ── Reject list: what the adapter does ──
+
+def test_flow_reject_declines_without_blacklist_notifies_owner_and_clears_pending(caplog):
+    with tmpdir() as t:
+        env = Env(Path(t), keywords=(), rejects=REJECTS)
+        env.event("GROUP_JOIN_REQUEST", join_request(verify_info={"verify_message": "先等等"}))
+        assert env.adapter._ga_pending.numbers() == [1]
+        env.c2c.clear()
+        caplog.set_level(logging.INFO)
+        env.event("GROUP_JOIN_REQUEST", join_request(join_request_id="JRID-2", verify_info={
+            "verify_message": f"订单 ORDER_1，QQ {REJ_QQ[:4]} {REJ_QQ[4:]}"}))
+        [call] = env.http.calls
+        assert call["url"].endswith(f"/v2/groups/{GROUP}/approval_join_request/{MEMBER}")
+        assert call["json"] == {"op": "decline", "join_request_id": "JRID-2", "reject_reason": "未通过审核"}
+        assert env.c2c == [(OWNER, f"已自动拒绝入群申请：申请人 小明，命中拒绝名单：{REJ_QQ}，群：测试群（{GROUP}）", None)]
+        assert env.adapter._ga_pending.numbers() == []
+        logs = "\n".join(r.getMessage() for r in caplog.records)
+        assert "reject list #1" in logs and MEMBER in logs and REJ_QQ not in logs
+
+
+def test_flow_reject_api_failure_goes_to_owner_never_approves():
+    with tmpdir() as t:
+        env = Env(Path(t), http_status=500, rejects=REJECTS)  # keywords=("order_",) would match too
+        env.event("GROUP_JOIN_REQUEST", join_request(verify_info={"verify_message": f"ORDER_1 {REJ_MAIL}"}))
+        [call] = env.http.calls
+        assert call["json"]["op"] == "decline"
+        [(to, text, _)] = env.c2c
+        assert to == OWNER and "编号：1" in text
+        assert f"命中拒绝名单：{REJ_MAIL}" in text and "命中拒绝名单，自动拒绝失败，请回复 拒绝 1" in text
+        assert text.splitlines()[-1] == "回复：通过 1 / 拒绝 1"
+        assert env.adapter._ga_pending.get(1)["join_request_id"] == "JRID-1"
+
+
+def test_flow_auto_approved_reject_hit_warns_owner_without_api_call():
+    with tmpdir() as t:
+        env = Env(Path(t), rejects=REJECTS)
+        env.event("GROUP_JOIN_REQUEST", join_request(auto_approved={"strategy_id": "st_1"},
+                                                     verify_info={"verify_message": REJ_PHONE}))
+        assert env.http.calls == [] and not env.pending_path.exists()
+        [(to, text, _)] = env.c2c
+        assert to == OWNER and "已经拒绝不了，请手动处理（踢出）" in text
+        assert f"命中拒绝名单：{REJ_PHONE}" in text and "申请人 小明" in text
+
+
+def test_flow_auto_approved_without_hit_still_only_logs():
+    with tmpdir() as t:
+        env = Env(Path(t), rejects=REJECTS)
+        env.event("GROUP_JOIN_REQUEST", join_request(auto_approved={"strategy_id": "st_1"}))
+        assert env.http.calls == [] and env.c2c == []
+
+
+def test_config_counts_rejects_and_old_config_without_field_is_fine(caplog):
+    with tmpdir() as t:
+        caplog.set_level(logging.INFO)
+        env = Env(Path(t), rejects=REJECTS)
+        assert env.adapter._ga_config().reject_keywords == REJECTS
+        assert any("keywords=1, rejects=3" in r.getMessage() for r in caplog.records)
+        assert all(r not in r_.getMessage() for r_ in caplog.records for r in REJECTS)
+        env.config_path.write_text(f'owner_openid: "{OWNER}"\ngroups: ["{GROUP}"]\napprove_keywords: ["order_"]\n',
+                                   encoding="utf-8")
+        cfg = env.adapter._ga_config()
+        assert cfg.active and cfg.reject_keywords == ()
 
 
 # ── Owner command parsing ──

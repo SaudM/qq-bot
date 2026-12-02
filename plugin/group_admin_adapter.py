@@ -114,12 +114,18 @@ class GroupAdminQQAdapter(QQAdapter):
             logger.info("[%s] GROUP_JOIN_REQUEST ignored (group not configured): group_openid=%s member_openid=%s",
                         self._log_tag, group_openid, member_openid)
             return
-        decision = ga.decide_join_request(d, cfg.approve_keywords)
+        decision = ga.decide_join_request(d, cfg.approve_keywords, cfg.reject_keywords)
+        reject_index = ga.find_reject(d, cfg.reject_keywords)
         if decision == ga.ALREADY_APPROVED:
             strategy = (d.get("auto_approved") or {}).get("strategy_id", "") if isinstance(
                 d.get("auto_approved"), dict) else ""
             logger.info("[%s] Join request already auto-approved by platform: group_openid=%s member_openid=%s "
                         "strategy_id=%s", self._log_tag, group_openid, member_openid, strategy)
+            if reject_index is not None:
+                await self._ga_warn_auto_approved_reject(cfg, d, reject_index)
+            return
+        if decision == ga.REJECT:
+            await self._ga_auto_reject(cfg, d, reject_index)
             return
         if decision == ga.APPROVE:
             try:
@@ -135,10 +141,50 @@ class GroupAdminQQAdapter(QQAdapter):
         reason = "risk_tips" if str(d.get("risk_tips") or "").strip() else "no keyword match"
         await self._ga_forward_to_owner(cfg, d, reason)
 
-    async def _ga_forward_to_owner(self, cfg: ga.GroupAdminConfig, d: dict, reason: str) -> None:
+    async def _ga_auto_reject(self, cfg: ga.GroupAdminConfig, d: dict, index: int) -> None:
+        """Decline (no blacklist), drop any pending entry, tell the owner. On API failure the request
+        goes to the owner instead, never approved. Logs carry the list position, not the item."""
+        entry = ga.entry_from_event(d)
+        group_openid, member_openid = entry["group_openid"], entry["member_openid"]
+        item = cfg.reject_keywords[index]
+        try:
+            await self._ga_review(group_openid, member_openid, d.get("join_request_id"), "decline",
+                                  reject_reason=ga.AUTO_REJECT_REASON)
+        except Exception as exc:
+            logger.warning("[%s] Auto-reject failed for member_openid=%s (reject list #%d, %s); forwarding to owner",
+                           self._log_tag, member_openid, index + 1, exc)
+            await self._ga_forward_to_owner(cfg, d, f"reject list #{index + 1}, auto-reject failed",
+                                            note_for=lambda n: f"命中拒绝名单：{item}\n命中拒绝名单，自动拒绝失败，请回复 拒绝 {n}")
+            return
+        cleared = self._ga_pending.discard_member(group_openid, member_openid)
+        logger.info("[%s] Join request auto-rejected (reject list #%d): group_openid=%s member_openid=%s%s",
+                    self._log_tag, index + 1, group_openid, member_openid,
+                    f" (pending #{cleared} cleared)" if cleared is not None else "")
+        text = ga.format_reject_notice(entry, item, await self._ga_group_label(group_openid))
+        try:
+            await self._send_c2c_text(cfg.owner_openid, text)
+        except Exception as exc:
+            logger.warning("[%s] Could not notify owner about auto-reject of member_openid=%s: %s",
+                           self._log_tag, member_openid, exc)
+
+    async def _ga_warn_auto_approved_reject(self, cfg: ga.GroupAdminConfig, d: dict, index: int) -> None:
+        entry = ga.entry_from_event(d)
+        logger.warning("[%s] Auto-approved join request hits reject list #%d: group_openid=%s member_openid=%s; "
+                       "owner asked to remove manually", self._log_tag, index + 1, entry["group_openid"],
+                       entry["member_openid"])
+        text = ga.format_auto_approved_reject_notice(entry, cfg.reject_keywords[index],
+                                                     await self._ga_group_label(entry["group_openid"]))
+        try:
+            await self._send_c2c_text(cfg.owner_openid, text)
+        except Exception as exc:
+            logger.warning("[%s] Could not warn owner about member_openid=%s: %s",
+                           self._log_tag, entry["member_openid"], exc)
+
+    async def _ga_forward_to_owner(self, cfg: ga.GroupAdminConfig, d: dict, reason: str, note_for=None) -> None:
         entry = ga.entry_from_event(d)
         number, is_new = self._ga_pending.upsert(entry)
-        text = ga.format_owner_notice(number, entry, await self._ga_group_label(entry["group_openid"]))
+        text = ga.format_owner_notice(number, entry, await self._ga_group_label(entry["group_openid"]),
+                                      note=note_for(number) if note_for else "")
         logger.info("[%s] Join request #%d (%s, %s) forwarded to owner: group_openid=%s member_openid=%s",
                     self._log_tag, number, reason, "new" if is_new else "re-applied, same number",
                     entry["group_openid"], entry["member_openid"])
@@ -199,14 +245,18 @@ class GroupAdminQQAdapter(QQAdapter):
 
     # ── REST helpers ──
 
-    async def _ga_review(self, group_openid: str, member_openid: str, join_request_id: Any, op: str) -> None:
-        """POST /v2/groups/{group}/approval_join_request/{member}; op approve|decline, never blacklists.
-        Uses the adapter's HTTP client and token; any 2xx (body may be ``{}``) is success."""
+    async def _ga_review(self, group_openid: str, member_openid: str, join_request_id: Any, op: str,
+                         reject_reason: str = "") -> None:
+        """POST /v2/groups/{group}/approval_join_request/{member}; op approve|decline, never blacklists
+        (add_to_member_blacklist is never sent). Uses the adapter's HTTP client and token; any 2xx
+        (body may be ``{}``) is success."""
         if not group_openid or not member_openid:
             raise RuntimeError("missing group_openid or member_openid")
         body: dict[str, Any] = {"op": op}
         if join_request_id:
             body["join_request_id"] = str(join_request_id)
+        if reject_reason and op == "decline":
+            body["reject_reason"] = reject_reason
         path = f"/v2/groups/{quote(group_openid, safe='')}/approval_join_request/{quote(member_openid, safe='')}"
         client = self._require_http_client()
         resp = await client.post(f"{API_BASE}{path}", headers=await self._auth_headers(), json=body,

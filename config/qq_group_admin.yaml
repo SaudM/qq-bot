@@ -1,6 +1,7 @@
 # QQ 群管理插件配置（插件 platforms/qqbot 读取）
-# 本文件是模板：owner_openid、groups、approve_keywords 在仓库里留空，容器每次启动时由启动钩子
-# 按 .env 里的 QQBOT_OWNER_OPENID、QQBOT_GROUP_OPENIDS、QQBOT_APPROVE_KEYWORDS 填好，写到 /opt/data/qq_group_admin.yaml。
+# 本文件是模板：owner_openid、groups、approve_keywords、reject_keywords 在仓库里留空，容器每次启动时由启动钩子
+# 按 .env 里的 QQBOT_OWNER_OPENID、QQBOT_GROUP_OPENIDS、QQBOT_APPROVE_KEYWORDS、QQBOT_REJECT_KEYWORDS（选填）
+# 填好，写到 /opt/data/qq_group_admin.yaml。
 # 直接改服务器 /opt/data 里的那份没有用，下次启动会被覆盖；要改欢迎语，改这个模板后重新出包。
 # groups 为空时，入群审批、欢迎、群主「通过 N / 拒绝 N」命令都不起作用，所以启动钩子不允许它为空。
 
@@ -12,6 +13,11 @@ groups: []
 
 # 验证消息或任一问答答案包含其中任一关键词（子串、英文不区分大小写）即自动通过
 approve_keywords: []
+
+# 拒绝名单（选填，可以为空）：验证消息或任一问答答案里出现其中任一项，就自动拒绝（不拉黑），
+# 即使同时填了正确的订单号；拒绝后私聊通知群主。先做 NFKC 归一化（全角转半角）再统一小写；
+# 纯数字项要整段出现（前后不能紧挨数字），数字之间插空格、-、. 拆开写也能认出；其他项按子串匹配。
+reject_keywords: []
 
 # 新人入群欢迎语（开头会自动 @ 新人）
 welcome_text: |
