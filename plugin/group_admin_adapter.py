@@ -4,13 +4,15 @@ Everything else (C2C, group @-messages, buttons, sending) is inherited from the 
 adapter unchanged. Hooks used, none of which copy bundled logic:
 - ``_send_ws_auth``: OR GROUP_MEMBER_EVENT (1<<24) into the Identify intents;
 - ``_dispatch_payload``: after the bundled dispatch, route GROUP_ADD_ROBOT / GROUP_JOIN_REQUEST /
-  GROUP_MEMBER_ADD to the handlers below;
+  GROUP_MEMBER_ADD to the handlers below; on READY / RESUMED, fetch the join requests filed while
+  offline (``join_request_list``) and run them through the same handler;
 - ``_handle_group_message``: log the group_openid of @-messages the group ACL drops;
 - ``_handle_c2c_message``: take the owner's "通过 N" / "拒绝 N" before the agent sees it.
 """
 
 from __future__ import annotations
 
+import asyncio
 import logging
 import re
 from pathlib import Path
@@ -45,6 +47,7 @@ class GroupAdminQQAdapter(QQAdapter):
         self._ga_pending = ga.PendingStore(ga_pending_path or default_pending)
         self._ga_group_names: dict[str, str] = {}
         self._ga_tasks: set = set()
+        self._ga_sync_running = False
         logger.info("[%s] Using user plugin adapter GroupAdminQQAdapter (group review/welcome)", self._log_tag)
         self._ga_config()
 
@@ -64,11 +67,20 @@ class GroupAdminQQAdapter(QQAdapter):
     def _dispatch_payload(self, payload: dict[str, Any]) -> None:
         super()._dispatch_payload(payload)  # seq tracking, READY, messages; ours log "Unhandled" at DEBUG there
         event_type = payload.get("t")
-        if payload.get("op") == 0 and event_type in self._GA_EVENTS:
-            task = self._create_task(self._ga_on_event(event_type, payload.get("d"), payload.get("id")))
-            if task is not None:  # keep a strong ref until done
-                self._ga_tasks.add(task)
-                task.add_done_callback(self._ga_tasks.discard)
+        if payload.get("op") != 0:
+            return
+        if event_type in self._GA_EVENTS:
+            self._ga_spawn(self._ga_on_event(event_type, payload.get("d"), payload.get("id")))
+        elif event_type in ("READY", "RESUMED") and not self._ga_sync_running:
+            # Requests filed while we were offline are not pushed again; fetch them (issue #3).
+            self._ga_sync_running = True
+            self._ga_spawn(self._ga_sync_pending_join_requests())
+
+    def _ga_spawn(self, coro) -> None:
+        task = self._create_task(coro)
+        if task is not None:  # keep a strong ref until done
+            self._ga_tasks.add(task)
+            task.add_done_callback(self._ga_tasks.discard)
 
     async def _ga_on_event(self, event_type: str, d: Any, event_id: Optional[str] = None) -> None:
         if not isinstance(d, dict):
@@ -114,6 +126,11 @@ class GroupAdminQQAdapter(QQAdapter):
             logger.info("[%s] GROUP_JOIN_REQUEST ignored (group not configured): group_openid=%s member_openid=%s",
                         self._log_tag, group_openid, member_openid)
             return
+        key = ga.request_key(d)
+        # The startup sync and a live (or replayed) event can carry the same application; handle it once.
+        if key and self._dedup.is_duplicate(f"group-admin-request:{key}"):
+            logger.debug("[%s] Join request from member_openid=%s already handled", self._log_tag, member_openid)
+            return
         decision = ga.decide_join_request(d, cfg.approve_keywords, cfg.reject_keywords)
         reject_index = ga.find_reject(d, cfg.reject_keywords)
         if decision == ga.ALREADY_APPROVED:
@@ -140,6 +157,65 @@ class GroupAdminQQAdapter(QQAdapter):
                 return
         reason = "risk_tips" if str(d.get("risk_tips") or "").strip() else "no keyword match"
         await self._ga_forward_to_owner(cfg, d, reason)
+
+    _GA_SYNC_PAGE_SIZE = 100  # API maximum
+    _GA_SYNC_MAX_PAGES = 20
+    _GA_SYNC_GROUP_GAP = 0.2  # seconds between groups, to stay clear of rate limits
+
+    async def _ga_sync_pending_join_requests(self) -> None:
+        """After READY / RESUMED: fetch every configured group's unhandled join requests
+        (``GET /v2/groups/{group}/join_request_list``) and run each through the normal decision
+        chain. Applications already pending (same member and apply_at; join_request_id differs per
+        fetch) are skipped, so the owner is not notified again. A failing group is logged and skipped."""
+        try:
+            cfg = self._ga_config()
+            if not cfg.active:
+                return
+            for i, group_openid in enumerate(sorted(cfg.groups)):
+                if i:
+                    await asyncio.sleep(self._GA_SYNC_GROUP_GAP)
+                try:
+                    items = await self._ga_fetch_join_requests(group_openid)
+                except Exception as exc:
+                    logger.warning("[%s] Join request sync failed for group_openid=%s: %s",
+                                   self._log_tag, group_openid, exc)
+                    continue
+                handled = skipped = 0
+                for item in items:
+                    d = {**item, "group_openid": group_openid}  # list items carry no group_openid
+                    number = self._ga_pending.find_request(ga.entry_from_event(d))
+                    if number is not None:  # owner already has it; keep the newest request id
+                        self._ga_pending.refresh_request_id(number, str(d.get("join_request_id") or ""))
+                        skipped += 1
+                        continue
+                    handled += 1
+                    try:
+                        await self._ga_on_join_request(d)
+                    except Exception:
+                        logger.exception("[%s] Synced join request failed: group_openid=%s member_openid=%s",
+                                         self._log_tag, group_openid, d.get("member_openid", ""))
+                logger.info("[%s] Join request sync: group_openid=%s fetched=%d handled=%d already_pending=%d",
+                            self._log_tag, group_openid, len(items), handled, skipped)
+        finally:
+            self._ga_sync_running = False
+
+    async def _ga_fetch_join_requests(self, group_openid: str) -> list:
+        items: list = []
+        cursor = ""
+        for _ in range(self._GA_SYNC_MAX_PAGES):
+            path = f"/v2/groups/{quote(group_openid, safe='')}/join_request_list?limit={self._GA_SYNC_PAGE_SIZE}"
+            if cursor:
+                path += f"&cursor={quote(cursor, safe='')}"
+            data = await self._api_request("GET", path) or {}
+            page = data.get("list") or []
+            items += [item for item in page if isinstance(item, dict)]
+            next_cursor = str(data.get("next_cursor") or "")
+            if not next_cursor or next_cursor == cursor or not page:
+                return items
+            cursor = next_cursor
+        logger.warning("[%s] Join request sync for group_openid=%s stopped after %d pages",
+                       self._log_tag, group_openid, self._GA_SYNC_MAX_PAGES)
+        return items
 
     async def _ga_auto_reject(self, cfg: ga.GroupAdminConfig, d: dict, index: int) -> None:
         """Decline (no blacklist), drop any pending entry, tell the owner. On API failure the request

@@ -112,7 +112,18 @@ class Env:
         async def send_group(group_openid, content, reply_to=None, keyboard=None):
             self.group_sends.append((group_openid, content, reply_to))
 
+        self.api_calls = []
+        self.join_lists = {}  # group_openid -> list of pages (dicts) or an Exception
+
         async def api_request(method, path, body=None, timeout=None):
+            self.api_calls.append((method, path))
+            if "/join_request_list" in path:
+                group = path.split("/")[3]
+                pages = self.join_lists.get(group, [{"list": [], "next_cursor": ""}])
+                if isinstance(pages, Exception):
+                    raise pages
+                cursor = path.split("cursor=")[1] if "cursor=" in path else ""
+                return pages[int(cursor or 0)]
             return {"group_name": "测试群"} if path.endswith("/info") else {}
 
         async def ingest(d, msg_id, content, attachments, timestamp, **kwargs):
@@ -243,7 +254,7 @@ def test_reapplication_keeps_number_and_latest_request_id():
     with tmpdir() as t:
         env = Env(Path(t), keywords=())
         env.event("GROUP_JOIN_REQUEST", join_request(join_request_id="OLD"))
-        env.event("GROUP_JOIN_REQUEST", join_request(join_request_id="NEW"))
+        env.event("GROUP_JOIN_REQUEST", join_request(join_request_id="NEW", apply_at="2026-12-01T18:00:00+08:00"))
         env.event("GROUP_JOIN_REQUEST", join_request(member_openid="SOMEONE2", join_request_id="X"))
         assert env.adapter._ga_pending.numbers() == [1, 2]
         assert env.adapter._ga_pending.get(1)["join_request_id"] == "NEW"
@@ -325,7 +336,8 @@ def test_flow_reject_declines_without_blacklist_notifies_owner_and_clears_pendin
         assert env.adapter._ga_pending.numbers() == [1]
         env.c2c.clear()
         caplog.set_level(logging.INFO)
-        env.event("GROUP_JOIN_REQUEST", join_request(join_request_id="JRID-2", verify_info={
+        env.event("GROUP_JOIN_REQUEST", join_request(join_request_id="JRID-2", apply_at="2026-12-01T18:00:00+08:00",
+                                                     verify_info={
             "verify_message": f"订单 ORDER_1，QQ {REJ_QQ[:4]} {REJ_QQ[4:]}"}))
         [call] = env.http.calls
         assert call["url"].endswith(f"/v2/groups/{GROUP}/approval_join_request/{MEMBER}")
@@ -553,6 +565,134 @@ def test_dispatch_routes_group_member_events_and_keeps_seq():
         asyncio.run(run())
         assert env.adapter._last_seq == 42
         assert len(env.group_sends) == 1
+
+
+# ── Startup sync of join requests filed while offline (issue #3) ──
+
+def _listed(**overrides):
+    """A join_request_list item: like the event, but without group_openid."""
+    d = join_request(**overrides)
+    d.pop("group_openid")
+    return d
+
+
+def _sync(env):
+    asyncio.run(env.adapter._ga_sync_pending_join_requests())
+
+
+def test_sync_runs_decision_chain_for_each_listed_request():
+    with tmpdir() as t:
+        env = Env(Path(t), rejects=REJECTS)
+        env.join_lists[GROUP] = [{"list": [
+            _listed(member_openid="M_OK", join_request_id="J1"),
+            _listed(member_openid="M_REJ", join_request_id="J2", verify_info={"verify_message": REJ_MAIL}),
+            _listed(member_openid="M_ASK", join_request_id="J3", verify_info={"verify_message": "你好"}),
+        ], "next_cursor": ""}]
+        _sync(env)
+        ops = {c["url"].rsplit("/", 1)[1]: c["json"]["op"] for c in env.http.calls}
+        assert ops == {"M_OK": "approve", "M_REJ": "decline"}
+        assert env.adapter._ga_pending.find(GROUP, "M_ASK") == 1
+        assert len(env.c2c) == 2  # reject notice + manual-review notice
+        assert ("GET", f"/v2/groups/{GROUP}/join_request_list?limit=100") in env.api_calls
+
+
+def test_sync_skips_request_already_pending_even_after_restart():
+    with tmpdir() as t:
+        env = Env(Path(t), keywords=())
+        env.event("GROUP_JOIN_REQUEST", join_request())
+        assert len(env.c2c) == 1
+        restarted = Env(Path(t), write=False)  # new process, same files, fresh in-memory dedup
+        # QQ returns a fresh join_request_id on every fetch of the same application.
+        restarted.join_lists[GROUP] = [{"list": [_listed(join_request_id="JRID-2")], "next_cursor": ""}]
+        _sync(restarted)
+        assert restarted.c2c == [] and restarted.http.calls == []
+        assert restarted.adapter._ga_pending.numbers() == [1]
+        assert restarted.adapter._ga_pending.get(1)["join_request_id"] == "JRID-2"
+
+
+def test_sync_reapplication_with_new_request_id_updates_pending():
+    with tmpdir() as t:
+        env = Env(Path(t), keywords=())
+        env.event("GROUP_JOIN_REQUEST", join_request(join_request_id="OLD"))
+        env.join_lists[GROUP] = [{"list": [_listed(join_request_id="NEW", apply_at="2026-12-01T18:00:00+08:00")],
+                                  "next_cursor": ""}]
+        _sync(env)
+        assert env.adapter._ga_pending.get(1)["join_request_id"] == "NEW"
+        assert len(env.c2c) == 2
+
+
+def test_same_application_twice_is_handled_once_and_one_without_apply_at_is_not_deduped():
+    with tmpdir() as t:
+        env = Env(Path(t), keywords=())
+        env.event("GROUP_JOIN_REQUEST", join_request(join_request_id="A"))
+        env.event("GROUP_JOIN_REQUEST", join_request(join_request_id="B"))  # same apply_at: same application
+        assert len(env.c2c) == 1
+        env.event("GROUP_JOIN_REQUEST", join_request(join_request_id="C", apply_at=""))
+        env.event("GROUP_JOIN_REQUEST", join_request(join_request_id="D", apply_at=""))
+        assert len(env.c2c) == 3
+
+
+def test_sync_and_live_event_for_same_request_handled_once():
+    with tmpdir() as t:
+        env = Env(Path(t))
+        env.join_lists[GROUP] = [{"list": [_listed()], "next_cursor": ""}]
+        _sync(env)
+        env.event("GROUP_JOIN_REQUEST", join_request(join_request_id="OTHER-ID"))  # replayed, new ids
+        assert len(env.http.calls) == 1
+
+
+def test_sync_follows_cursor_pages():
+    with tmpdir() as t:
+        env = Env(Path(t))
+        env.join_lists[GROUP] = [
+            {"list": [_listed(member_openid="A", join_request_id="JA")], "next_cursor": "1"},
+            {"list": [_listed(member_openid="B", join_request_id="JB")], "next_cursor": ""},
+        ]
+        _sync(env)
+        assert sorted(c["url"].rsplit("/", 1)[1] for c in env.http.calls) == ["A", "B"]
+
+
+def test_sync_failure_in_one_group_does_not_block_the_next(caplog):
+    with tmpdir() as t:
+        env = Env(Path(t), groups=(GROUP, OTHER_GROUP))
+        env.join_lists[GROUP] = RuntimeError("QQ Bot API error [403]")
+        env.join_lists[OTHER_GROUP] = [{"list": [_listed(member_openid="B")], "next_cursor": ""}]
+        with caplog.at_level(logging.WARNING):
+            _sync(env)
+        assert [c["url"].split("/")[5] for c in env.http.calls] == [OTHER_GROUP]
+        assert "Join request sync failed" in caplog.text and env.adapter._ga_sync_running is False
+
+
+def test_sync_inactive_config_makes_no_calls():
+    with tmpdir() as t:
+        env = Env(Path(t), groups=())
+        _sync(env)
+        assert env.api_calls == [] and env.http.calls == []
+
+
+def test_ready_and_resumed_trigger_one_sync_at_a_time():
+    with tmpdir() as t:
+        env = Env(Path(t))
+        started = []
+
+        async def fake_sync():
+            started.append(1)
+            await asyncio.sleep(0)
+            env.adapter._ga_sync_running = False
+
+        env.adapter._ga_sync_pending_join_requests = fake_sync
+
+        async def run():
+            env.adapter._dispatch_payload({"op": 0, "t": "READY", "s": 1, "d": {"session_id": "S"}})
+            env.adapter._dispatch_payload({"op": 0, "t": "RESUMED", "s": 2, "d": {}})  # sync still running
+            for _ in range(5):
+                await asyncio.sleep(0)
+            env.adapter._dispatch_payload({"op": 0, "t": "RESUMED", "s": 3, "d": {}})
+            for _ in range(5):
+                await asyncio.sleep(0)
+
+        asyncio.run(run())
+        assert len(started) == 2 and env.adapter._session_id == "S"
 
 
 def test_register_swaps_adapter_and_keeps_bundled_registration():

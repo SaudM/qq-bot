@@ -253,6 +253,15 @@ def format_owner_notice(number: int, entry: dict, group_label: str, note: str = 
     return "\n".join(lines)
 
 
+def request_key(event: dict) -> str:
+    """Identity of one application across the live event and join_request_list (join_request_id
+    changes per fetch). Empty when apply_at is missing, i.e. not identifiable."""
+    apply_at = str(event.get("apply_at") or "")
+    if not apply_at:
+        return ""
+    return f"{event.get('group_openid') or ''}:{event.get('member_openid') or ''}:{apply_at}"
+
+
 def entry_from_event(event: dict) -> dict:
     """The fields of a GROUP_JOIN_REQUEST worth keeping for a later manual decision."""
     info = _verify_info(event)
@@ -314,6 +323,23 @@ class PendingStore:
             if entry.get("group_openid") == group_openid and entry.get("member_openid") == member_openid:
                 return int(key)
         return None
+
+    def find_request(self, entry: dict) -> Optional[int]:
+        """Number of the pending entry for this very application (same group, member and apply_at),
+        or None. join_request_id cannot be compared: QQ hands out a different one every time the
+        same application is fetched from join_request_list."""
+        apply_at = str(entry.get("apply_at") or "")
+        number = self.find(entry.get("group_openid", ""), entry.get("member_openid", ""))
+        if number is None or not apply_at or str(self.get(number).get("apply_at") or "") != apply_at:
+            return None
+        return number
+
+    def refresh_request_id(self, number: int, join_request_id: str) -> None:
+        """Store the latest join_request_id for an entry without touching anything else."""
+        entry = self._load()["pending"].get(str(number))
+        if entry is not None and join_request_id and entry.get("join_request_id") != join_request_id:
+            entry["join_request_id"] = str(join_request_id)
+            self._save()
 
     def upsert(self, entry: dict) -> tuple:
         """Store *entry*; returns ``(number, is_new)``."""
