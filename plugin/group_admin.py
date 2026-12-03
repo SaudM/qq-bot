@@ -411,9 +411,18 @@ NAME_MAX = 24
 _NAME_UNSAFE_RE = re.compile(r"[\[\]()<>*_`#|~\\!]")
 
 
+# QQ turns bare web addresses into clickable links (checked 2026-12-03), so a nickname must not
+# keep one: the scheme is dropped and a dot between two letters/digits becomes "·".
+_NAME_SCHEME_RE = re.compile(r"(?i)(?<![a-z0-9+.-])[a-z][a-z0-9+.-]*://")
+_NAME_DOT_RE = re.compile(r"(?<=\w)\.(?=\w)")
+
+
 def clean_name(text: Any, limit: int = NAME_MAX) -> str:
-    """A nickname safe to put in a notice: one line, no markup characters, at most *limit* chars."""
-    name = " ".join(_NAME_UNSAFE_RE.sub("", unicodedata.normalize("NFKC", str(text or ""))).split())
+    """A nickname safe to put in a notice: one line, no markup characters, no clickable web address,
+    at most *limit* chars."""
+    name = _NAME_UNSAFE_RE.sub("", unicodedata.normalize("NFKC", str(text or "")))
+    name = _NAME_DOT_RE.sub("·", _NAME_SCHEME_RE.sub("", name))
+    name = " ".join(name.split())
     return name if len(name) <= limit else name[:limit - 1] + "…"
 
 

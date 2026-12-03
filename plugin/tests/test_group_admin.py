@@ -826,6 +826,11 @@ def test_clean_name_strips_markup_newlines_and_long_names():
     assert not any(c in cleaned for c in "[]()<>*\n") and "点我" in cleaned
     assert len(ga.clean_name("长" * 50)) == ga.NAME_MAX and ga.clean_name("长" * 50).endswith("…")
     assert ga.clean_name(None) == "" and ga.clean_name("ＡＢ") == "AB"
+    # QQ links bare addresses: no scheme, no "a.b" left
+    for raw in ("https://evil.invalid/x", "HTTP://a.b", "www.evil.invalid", "ftp://x.y", "ｈｔｔｐｓ：／／ａ．ｂ"):
+        cleaned = ga.clean_name(raw)
+        assert "://" not in cleaned and not __import__("re").search(r"\w\.\w", cleaned), (raw, cleaned)
+    assert ga.clean_name("J.Smith 3.14") == "J·Smith 3·14" and ga.clean_name("小明.") == "小明."
 
 
 def test_display_name_prefers_group_nickname():
@@ -837,7 +842,7 @@ def test_display_name_prefers_group_nickname():
 def test_notice_shows_cleaned_name_and_openid_prefix():
     entry = ga.entry_from_event(join_request(username="[假客服](https://evil.invalid)"))
     text = ga.format_owner_notice(1, entry, "群")
-    assert "申请人：假客服https://evil.invalid（MEMBER0P）" in text
+    assert "申请人：假客服evil·invalid（MEMBER0P）" in text
     assert "](" not in text
     assert ga.who({"username": ""}) == "（无昵称）"
 
