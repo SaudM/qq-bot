@@ -24,10 +24,7 @@ from urllib.parse import quote
 
 from plugins.platforms.qqbot.adapter import QQAdapter
 from plugins.platforms.qqbot.constants import API_BASE, DEFAULT_API_TIMEOUT
-from plugins.platforms.qqbot.keyboards import (
-    InlineKeyboard, KeyboardButton, KeyboardButtonAction, KeyboardButtonRenderData, KeyboardContent,
-    KeyboardRow, parse_interaction_event,
-)
+from plugins.platforms.qqbot.keyboards import parse_interaction_event
 
 from . import group_admin as ga
 
@@ -337,7 +334,7 @@ class GroupAdminQQAdapter(QQAdapter):
                     self._log_tag, number, reason, "new" if is_new else "re-applied, same number",
                     entry["group_openid"], entry["member_openid"])
         try:
-            await self._send_c2c_text(cfg.owner_openid, text, keyboard=self._ga_review_keyboard(number))
+            await self._send_c2c_text(cfg.owner_openid, text, keyboard=self._ga_review_keyboard(number, cfg.owner_openid))
             return
         except Exception as exc:  # e.g. custom buttons not enabled for this bot
             logger.warning("[%s] Join request #%d notice with buttons failed (%s); sending plain text",
@@ -348,15 +345,18 @@ class GroupAdminQQAdapter(QQAdapter):
             logger.warning("[%s] Could not notify owner about join request #%d: %s", self._log_tag, number, exc)
 
     @staticmethod
-    def _ga_review_keyboard(number: int) -> InlineKeyboard:
-        """[✅ 通过] [❌ 拒绝]: callback buttons in one group (a click greys the other), one click each."""
-        def button(op: str, label: str, visited: str, style: int) -> KeyboardButton:
-            return KeyboardButton(
-                id=op, group_id=f"ga-{number}", render_data=KeyboardButtonRenderData(label, visited, style),
-                action=KeyboardButtonAction(type=1, data=ga.button_data(op, number)))
-        row = KeyboardRow(buttons=[button("approve", "✅ 通过", "已通过", 1),
-                                   button("decline", "❌ 拒绝", "已拒绝", 0)])
-        return InlineKeyboard(content=KeyboardContent(rows=[row]))
+    def _ga_review_keyboard(number: int, owner_openid: str) -> "_Keyboard":
+        """[✅ 通过] [❌ 拒绝]: callback buttons in one group (a click greys the other), one click each.
+        ``permission.type = 0`` with the owner in ``specify_user_ids``: QQ itself lets only the owner
+        click (issue #2); the click handler checks the operator again."""
+        def button(op: str, label: str, visited: str, style: int) -> dict:
+            return {"id": op, "group_id": f"ga-{number}",
+                    "render_data": {"label": label, "visited_label": visited, "style": style},
+                    "action": {"type": 1, "data": ga.button_data(op, number), "click_limit": 1,
+                               "permission": {"type": 0, "specify_user_ids": [owner_openid]},
+                               "unsupport_tips": f"请回复：通过 {number} / 拒绝 {number}"}}
+        return _Keyboard({"content": {"rows": [{"buttons": [button("approve", "✅ 通过", "已通过", 1),
+                                                            button("decline", "❌ 拒绝", "已拒绝", 0)]}]}})
 
     async def _ga_on_member_add(self, d: dict) -> None:
         group_openid = str(d.get("group_openid") or "")
