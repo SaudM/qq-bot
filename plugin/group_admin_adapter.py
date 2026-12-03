@@ -136,6 +136,54 @@ class GroupAdminQQAdapter(QQAdapter):
                 return
         await super()._handle_c2c_message(d, msg_id, content, author, timestamp)
 
+    _GA_FOLLOWUPS_KEY = "_ga_followups"
+
+    async def send_final_ledgered(self, event, session_key, text_content, metadata, *, reply_to,
+                                  is_ephemeral_response=False):
+        """Final agent answers only: pick "猜你想问" prompts (issue #9) and hand them to ``send``
+        through *metadata*. Slash-command replies (the question starts with "/"), ephemeral
+        replies, and everything sent outside this path (review notices, welcome, system notices)
+        get none. The answer text itself is never changed."""
+        try:
+            prompts = self._ga_followup_prompts(getattr(event, "text", "") or "", text_content,
+                                                is_ephemeral_response)
+            if prompts:
+                metadata = {**(metadata or {}), self._GA_FOLLOWUPS_KEY: prompts}
+        except Exception:
+            logger.exception("[%s] Follow-up suggestions failed; sending the answer without them", self._log_tag)
+        return await super().send_final_ledgered(event, session_key, text_content, metadata, reply_to=reply_to,
+                                                 is_ephemeral_response=is_ephemeral_response)
+
+    def _ga_followup_prompts(self, question: str, answer: str, ephemeral: bool) -> list:
+        if ephemeral or not answer or not answer.strip() or question.lstrip().startswith("/"):
+            return []
+        rules = self._ga_config().followups
+        return ga.pick_followup_prompts(question, answer, rules) if rules else []
+
+    async def send(self, chat_id: str, content: str, reply_to: Optional[str] = None,
+                   metadata: Optional[dict[str, Any]] = None):
+        prompts = (metadata or {}).get(self._GA_FOLLOWUPS_KEY) if isinstance(metadata, dict) else None
+        keyboard = ga.followup_keyboard(prompts) if prompts else {}
+        chat_type = self._guess_chat_type(chat_id)
+        if not keyboard or chat_type not in ("group", "c2c") or not content or not content.strip():
+            return await super().send(chat_id, content, reply_to=reply_to, metadata=metadata)
+        if not await self._ensure_connected():
+            return self._NOT_CONNECTED
+        chunks = self.truncate_message(self.format_message(content), self.MAX_MESSAGE_LENGTH)
+        result = None
+        for chunk in chunks[:-1]:  # same as the bundled send(); the buttons go on the last chunk
+            result = await self._send_chunk(chat_id, chunk, reply_to)
+            if not result.success:
+                return result
+            reply_to = None
+        sender = self._text_sender(chat_type, keyboard_ok=True)
+        try:
+            return await sender(chat_id, chunks[-1], reply_to, keyboard=_Keyboard(keyboard))
+        except Exception as exc:  # e.g. buttons not allowed here: never lose the answer for them
+            logger.warning("[%s] Answer with follow-up buttons to %s failed (%s); sending without buttons",
+                           self._log_tag, chat_id, exc)
+        return await self._send_chunk(chat_id, chunks[-1], reply_to)
+
     # ── Event handlers ──
 
     async def _ga_on_add_robot(self, d: dict) -> None:

@@ -286,6 +286,7 @@ def test_group_admin_filled(rendered):
     assert out["reject_keywords"] == []  # QQBOT_REJECT_KEYWORDS not set: empty list, not an error
     assert out["welcome_text"] == tpl["welcome_text"]
     assert out["welcome_buttons"] == tpl["welcome_buttons"]  # kept as written (issue #4)
+    assert out["followups"] == tpl["followups"]  # kept as written (issue #9)
     assert set(out) == set(tpl)
 
 
@@ -349,6 +350,8 @@ def test_plugin_parses_rendered_group_admin(rendered, tmp_path):
     rows = cfg.welcome_buttons  # the shipped buttons pass the plugin's validation
     assert len(rows) == 2 and all(len(r) == 3 for r in rows)
     assert all(b.url.startswith("https://docs.lmuai.ai/") for b in rows[0]) and all(b.command for b in rows[1])
+    assert len(cfg.followups) == len(template("qq_group_admin.yaml")["followups"])  # every shipped rule is valid
+    assert all(1 <= len(rule.prompts) <= 3 for rule in cfg.followups)
 
 
 # ── input parsing ──

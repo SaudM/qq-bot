@@ -44,6 +44,14 @@ class WelcomeButton:
 
 
 @dataclass(frozen=True)
+class FollowupRule:
+    """When the question (or, if no rule matches the question, the answer) contains any keyword,
+    offer *prompts* as clickable follow-up questions."""
+    keywords: tuple
+    prompts: tuple
+
+
+@dataclass(frozen=True)
 class GroupAdminConfig:
     owner_openid: str = ""
     groups: frozenset = frozenset()
@@ -51,6 +59,7 @@ class GroupAdminConfig:
     reject_keywords: tuple = ()
     welcome_text: str = ""
     welcome_buttons: tuple = ()  # rows (tuples) of WelcomeButton
+    followups: tuple = ()  # FollowupRule, in match order
 
     @property
     def active(self) -> bool:
@@ -136,6 +145,81 @@ def welcome_keyboard(rows) -> dict:
     return {"content": {"rows": content_rows}}
 
 
+# ── "猜你想问" follow-up buttons under answers (issue #9) ──
+
+MAX_FOLLOWUPS = 3
+MAX_FOLLOWUP_LABEL = 16  # longer prompts are shortened on the button; the full text is still sent
+_NOT_WORD_RE = re.compile(r"[\W_]+")
+
+
+def _clean_prompt(text: str) -> str:
+    return " ".join(str(text).split())
+
+
+def parse_followups(raw: Any) -> tuple:
+    """``followups``: a list of ``{keywords: [...], prompts: [...]}``. Raises ValueError on a wrong shape."""
+    if raw is None:
+        return ()
+    if not isinstance(raw, list):
+        raise ValueError("followups must be a list of rules")
+    rules = []
+    for n, item in enumerate(raw, 1):
+        if not isinstance(item, dict):
+            raise ValueError(f"followups rule {n} must be a mapping with keywords and prompts")
+        keywords = tuple(k.lower() for k in _str_list(item.get("keywords"), f"followups rule {n} keywords"))
+        prompts = tuple(p for p in (_clean_prompt(x) for x in _str_list(item.get("prompts"),
+                                                                         f"followups rule {n} prompts")) if p)
+        if not keywords or not prompts:
+            raise ValueError(f"followups rule {n} needs at least one keyword and one prompt")
+        rules.append(FollowupRule(keywords=keywords, prompts=prompts))
+    return tuple(rules)
+
+
+def _norm(text: str) -> str:
+    return _NOT_WORD_RE.sub("", unicodedata.normalize("NFKC", str(text or "")).lower())
+
+
+def pick_followup_prompts(question: str, answer: str, rules, limit: int = MAX_FOLLOWUPS) -> list:
+    """Prompts of every rule whose keywords occur in *question* (rule order); if none does, of every
+    rule matching *answer*. Drops prompts that repeat the question and duplicates; at most *limit*."""
+    def matching(text: str) -> list:
+        folded = unicodedata.normalize("NFKC", str(text or "")).lower()
+        return [rule for rule in rules or () if any(k in folded for k in rule.keywords)]
+
+    matched = matching(question) or matching(answer)
+    asked = _norm(question)
+    picked, seen = [], set()
+    for rule in matched:
+        for prompt in rule.prompts:
+            key = _norm(prompt)
+            if not key or key in seen:
+                continue
+            if asked and (key == asked or key in asked or (len(asked) >= 6 and asked in key)):
+                continue
+            seen.add(key)
+            picked.append(prompt)
+            if len(picked) >= limit:
+                return picked
+    return picked
+
+
+def followup_keyboard(prompts) -> dict:
+    """Command buttons (action type 2, ``enter``), one per row: a click sends the prompt as an
+    @-message to the bot, like the welcome buttons. Group messages reject the inline
+    <qqbot-cmd-enter> tag ("群消息不支持qqbot-cmd-enter"), so the suggestions are buttons."""
+    buttons = []
+    for n, prompt in enumerate(p for p in (_clean_prompt(x) for x in prompts) if p):
+        label = prompt if len(prompt) <= MAX_FOLLOWUP_LABEL else prompt[:MAX_FOLLOWUP_LABEL - 1] + "…"
+        buttons.append({
+            "id": f"followup-{n}",
+            "render_data": {"label": label, "visited_label": label, "style": 0},
+            "action": {"type": 2, "permission": {"type": 2}, "data": prompt, "enter": True,
+                       "unsupport_tips": "当前 QQ 版本不支持此按钮，请升级 QQ"},
+        })
+    # One button per row: three side by side cut Chinese labels to a few characters.
+    return {"content": {"rows": [{"buttons": [b]} for b in buttons]}} if buttons else {}
+
+
 def parse_config(data: Any) -> GroupAdminConfig:
     """Build a config from the parsed YAML mapping; raises ValueError on a wrong shape. A bad
     ``welcome_buttons`` only drops the buttons (logged), so review and welcome keep working."""
@@ -151,8 +235,14 @@ def parse_config(data: Any) -> GroupAdminConfig:
     except ValueError as exc:
         logger.warning("QQ group admin: welcome_buttons ignored, welcome goes out without buttons: %s", exc)
         welcome_buttons = ()
+    try:
+        followups = parse_followups(data.get("followups"))
+    except ValueError as exc:
+        logger.warning("QQ group admin: followups ignored, answers go out without them: %s", exc)
+        followups = ()
     return GroupAdminConfig(
         welcome_buttons=welcome_buttons,
+        followups=followups,
         owner_openid=str(data.get("owner_openid") or "").strip(),
         groups=frozenset(_str_list(data.get("groups"), "groups")),
         approve_keywords=tuple(_str_list(data.get("approve_keywords"), "approve_keywords")),
@@ -188,9 +278,9 @@ class ConfigFile:
                 self._config = parse_config(fast_safe_load(fh))
             logger.info(
                 "QQ group admin: config loaded from %s (active=%s, groups=%d, keywords=%d, rejects=%d, "
-                "welcome_button_rows=%d)",
+                "welcome_button_rows=%d, followup_rules=%d)",
                 self.path, self._config.active, len(self._config.groups), len(self._config.approve_keywords),
-                len(self._config.reject_keywords), len(self._config.welcome_buttons))
+                len(self._config.reject_keywords), len(self._config.welcome_buttons), len(self._config.followups))
         except Exception as exc:
             logger.warning("QQ group admin: invalid config %s (%s); review/welcome inactive", self.path, exc)
             self._config = EMPTY_CONFIG

@@ -36,6 +36,7 @@ ga = sys.modules[f"{_PKG}.group_admin"]
 gaa = sys.modules[f"{_PKG}.group_admin_adapter"]
 
 from gateway.config import PlatformConfig  # noqa: E402
+from gateway.platforms.base import SendResult  # noqa: E402
 
 OWNER = "OWNER0PENID0000000000000000000001"
 OTHER_USER = "STRANGER000000000000000000000002"
@@ -128,6 +129,7 @@ class Env:
                 raise self.group_keyboard_error
             self.group_sends.append((group_openid, content, reply_to))
             self.group_keyboards.append(keyboard.to_dict() if keyboard is not None else None)
+            return SendResult(success=True, message_id=f"sent-{len(self.group_sends)}")
 
         self.api_calls = []
         self.join_lists = {}  # group_openid -> list of pages (dicts) or an Exception
@@ -676,6 +678,155 @@ def test_invalid_welcome_buttons_only_drop_the_buttons(caplog):
         assert env.group_keyboards == [None] and len(env.group_sends) == 1
         assert "row 1 button 1 url must be an https:// link" in caplog.text
         assert env.adapter._ga_config().active  # review keeps working
+
+
+# ── "猜你想问" follow-up buttons (issue #9) ──
+
+RULES = ga.parse_followups([
+    {"keywords": ["开通", "注册"], "prompts": ["Base URL 怎么填", "Claude Code 怎么接", "Codex 怎么接"]},
+    {"keywords": ["401", "报错"], "prompts": ["报 401 是什么意思", "报 429 是什么意思", "排查报错要准备什么",
+                                            "Claude Code 怎么接"]},
+])
+
+FOLLOWUPS_YAML = """followups:
+  - keywords: ["开通"]
+    prompts: ["Base URL 怎么填", "报 stream disconnected before completion 怎么办"]
+"""
+
+
+def test_pick_followups_by_question_then_answer():
+    assert ga.pick_followup_prompts("怎么开通？", "", RULES) == ["Base URL 怎么填", "Claude Code 怎么接", "Codex 怎么接"]
+    assert ga.pick_followup_prompts("你好", "先看报错信息", RULES)[:1] == ["报 401 是什么意思"]
+    assert ga.pick_followup_prompts("你是谁", "我是灵眸小助手", RULES) == []
+    assert ga.pick_followup_prompts("开通", "报错", []) == []
+
+
+def test_pick_followups_dedups_and_caps_at_three():
+    assert ga.pick_followup_prompts("开通后报 401", "", RULES) == ["Base URL 怎么填", "Claude Code 怎么接", "Codex 怎么接"]
+    assert ga.pick_followup_prompts("报 401 是什么意思？", "", RULES)[0] == "报 429 是什么意思"  # repeats the question
+    assert "Claude Code 怎么接" not in ga.pick_followup_prompts("Claude Code 怎么接 开通", "", RULES)
+
+
+def test_followup_keyboard_shape_and_long_labels():
+    kb = ga.followup_keyboard(["Base URL 怎么填", "报 stream disconnected before completion 怎么办", "  "])
+    [[a], [b]] = [row["buttons"] for row in kb["content"]["rows"]]  # one button per row
+    assert a["render_data"]["label"] == "Base URL 怎么填"
+    assert a["action"] == {"type": 2, "permission": {"type": 2}, "data": "Base URL 怎么填", "enter": True,
+                           "unsupport_tips": "当前 QQ 版本不支持此按钮，请升级 QQ"}
+    assert len(b["render_data"]["label"]) == ga.MAX_FOLLOWUP_LABEL and b["render_data"]["label"].endswith("…")
+    assert b["action"]["data"] == "报 stream disconnected before completion 怎么办"  # full text is sent
+    assert a["id"] != b["id"] and ga.followup_keyboard([]) == {}
+
+
+def test_followups_validation():
+    for bad in ({"a": 1}, [1], [{"keywords": [], "prompts": ["x"]}], [{"keywords": ["x"], "prompts": ["  "]}],
+                [{"keywords": "x", "prompts": ["y"]}]):
+        try:
+            ga.parse_followups(bad)
+        except ValueError:
+            continue
+        raise AssertionError(f"accepted: {bad}")
+    assert ga.parse_followups(None) == ()
+
+
+def _final(env, question, answer, ephemeral=False):
+    """Run the adapter's final-answer path; the bundled ledger bracket is replaced by a direct send()."""
+    async def base_final(self, event, session_key, text_content, metadata, *, reply_to, is_ephemeral_response=False):
+        return await self.send(event.source, text_content, reply_to=reply_to, metadata=metadata), self
+
+    original = gaa.QQAdapter.send_final_ledgered
+    gaa.QQAdapter.send_final_ledgered = base_final
+    env.adapter._chat_type_map[GROUP] = "group"
+    try:
+        from gateway.platforms.base import MessageEvent
+
+        async def connected():
+            return True
+
+        env.adapter._ensure_connected = connected
+        event = MessageEvent(text=question, source=GROUP)
+        asyncio.run(env.adapter.send_final_ledgered(event, "sk", answer, {}, reply_to="m1",
+                                                    is_ephemeral_response=ephemeral))
+    finally:
+        gaa.QQAdapter.send_final_ledgered = original
+    return env.group_sends, env.group_keyboards
+
+
+def test_final_answer_gets_followup_buttons_and_unchanged_text():
+    with tmpdir() as t:
+        env = _buttons_env(t, extra=FOLLOWUPS_YAML)
+        sends, kbs = _final(env, "怎么开通", "先注册账号。")
+        assert sends == [(GROUP, "先注册账号。", "m1")]
+        assert [b["action"]["data"] for r in kbs[0]["content"]["rows"] for b in r["buttons"]] == [
+            "Base URL 怎么填", "报 stream disconnected before completion 怎么办"]
+
+
+def test_followup_buttons_go_on_the_last_chunk_only():
+    with tmpdir() as t:
+        env = _buttons_env(t, extra=FOLLOWUPS_YAML)
+        env.adapter.MAX_MESSAGE_LENGTH = 20
+        sends, kbs = _final(env, "怎么开通", "第一段内容比较长。\n\n" * 4)
+        assert len(sends) > 1 and kbs[-1] is not None and all(k is None for k in kbs[:-1])
+        assert sends[0][2] == "m1" and all(r is None for _, _, r in sends[1:])
+
+
+def test_no_followup_buttons_for_commands_ephemeral_no_match_or_no_config():
+    for question, answer, ephemeral in (("/help 开通", "命令列表", False), ("怎么开通", "答案", True),
+                                        ("你是谁", "我是小助手", False)):
+        with tmpdir() as t:
+            env = _buttons_env(t, extra=FOLLOWUPS_YAML)
+            sends, kbs = _final(env, question, answer, ephemeral)
+            assert kbs == [None] and sends[0][1] == answer, question
+    with tmpdir() as t:
+        sends, kbs = _final(Env(Path(t)), "怎么开通", "答案")
+        assert kbs == [None]
+
+
+def test_followup_buttons_refused_falls_back_to_plain_answer(caplog):
+    with tmpdir() as t:
+        env = _buttons_env(t, extra=FOLLOWUPS_YAML)
+        env.group_keyboard_error = RuntimeError("QQ Bot API error [400] 不支持")
+        with caplog.at_level(logging.WARNING):
+            sends, kbs = _final(env, "怎么开通", "答案")
+        assert sends == [(GROUP, "答案", "m1")] and kbs == [None]
+        assert "sending without buttons" in caplog.text
+
+
+def test_followup_selection_failure_still_sends_answer(caplog):
+    with tmpdir() as t:
+        env = _buttons_env(t, extra=FOLLOWUPS_YAML)
+
+        def broken(*args, **kwargs):
+            raise RuntimeError("boom")
+
+        env.adapter._ga_followup_prompts = broken
+        with caplog.at_level(logging.ERROR):
+            sends, kbs = _final(env, "怎么开通", "答案")
+        assert sends == [(GROUP, "答案", "m1")] and kbs == [None]
+        assert "Follow-up suggestions failed" in caplog.text
+
+
+def test_plain_send_without_followups_is_the_bundled_send():
+    with tmpdir() as t:
+        env = _buttons_env(t, extra=FOLLOWUPS_YAML)
+        env.adapter._chat_type_map[GROUP] = "group"
+
+        async def connected():
+            return True
+
+        env.adapter._ensure_connected = connected
+        asyncio.run(env.adapter.send(GROUP, "gateway.startup.online"))  # system notice: no metadata
+        assert env.group_keyboards == [None]
+
+
+def test_review_notice_and_welcome_never_get_followups():
+    with tmpdir() as t:
+        env = _buttons_env(t, extra=FOLLOWUPS_YAML, keywords=())
+        env.event("GROUP_JOIN_REQUEST", join_request(verify_info={"verify_message": "开通"}))
+        env.event("GROUP_MEMBER_ADD", {"group_openid": GROUP, "member_openid": MEMBER})
+        all_keyboards = env.group_keyboards + [k.to_dict() for k in env.keyboards if k is not None]
+        assert len(env.c2c) == 1 and len(env.group_sends) == 1
+        assert not any("followup-" in str(k) for k in all_keyboards)
 
 
 # ── Review buttons on the owner notice (issue #2) ──
