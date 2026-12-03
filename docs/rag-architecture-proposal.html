@@ -1,0 +1,740 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>QQBot 知识库与 RAG 架构演进方案（qqbot-agent × LMU）</title>
+  <style>
+    :root {
+      --bg: #f6f8fc;
+      --surface: #ffffff;
+      --surface-soft: #f1f5f9;
+      --border: #e2e8f0;
+      --text: #0f172a;
+      --text-muted: #475569;
+      --primary: #2563eb;
+      --primary-soft: #eff6ff;
+      --success: #059669;
+      --success-soft: #ecfdf5;
+      --warning: #d97706;
+      --warning-soft: #fffbeb;
+      --danger: #dc2626;
+      --danger-soft: #fef2f2;
+      --purple: #7c3aed;
+      --purple-soft: #f5f3ff;
+      --shadow: 0 4px 20px rgba(15, 23, 42, 0.06);
+      --radius: 14px;
+    }
+
+    * { box-sizing: border-box; margin: 0; padding: 0; }
+    body {
+      font-family: -apple-system, BlinkMacSystemFont, "PingFang SC", "Hiragino Sans GB", "Microsoft YaHei", "Segoe UI", Roboto, sans-serif;
+      background: var(--bg);
+      color: var(--text);
+      line-height: 1.65;
+      padding-bottom: 64px;
+    }
+
+    .hero {
+      background: linear-gradient(135deg, #0f172a 0%, #1e3a8a 55%, #2563eb 100%);
+      color: #fff;
+      padding: 44px 24px 52px;
+      border-bottom: 1px solid rgba(255,255,255,0.1);
+    }
+    .container { max-width: 1180px; margin: 0 auto; padding: 0 20px; }
+    .hero-badge {
+      display: inline-flex;
+      align-items: center;
+      gap: 8px;
+      background: rgba(255,255,255,0.14);
+      border: 1px solid rgba(255,255,255,0.22);
+      padding: 5px 14px;
+      border-radius: 999px;
+      font-size: 13px;
+      margin-bottom: 16px;
+      backdrop-filter: blur(6px);
+    }
+    .hero h1 { font-size: 32px; font-weight: 700; letter-spacing: -0.02em; margin-bottom: 10px; }
+    .hero p { color: rgba(255,255,255,0.85); max-width: 820px; font-size: 15.5px; }
+
+    .nav-bar {
+      position: sticky;
+      top: 0;
+      z-index: 20;
+      background: rgba(255,255,255,0.92);
+      backdrop-filter: blur(10px);
+      border-bottom: 1px solid var(--border);
+    }
+    .nav-inner {
+      display: flex;
+      gap: 8px;
+      overflow-x: auto;
+      padding: 12px 20px;
+      max-width: 1180px;
+      margin: 0 auto;
+    }
+    .nav-btn {
+      white-space: nowrap;
+      border: 1px solid var(--border);
+      background: #fff;
+      color: var(--text-muted);
+      padding: 7px 14px;
+      border-radius: 999px;
+      font-size: 13.5px;
+      font-weight: 500;
+      cursor: pointer;
+      text-decoration: none;
+      transition: all 0.15s;
+    }
+    .nav-btn:hover { border-color: var(--primary); color: var(--primary); background: var(--primary-soft); }
+
+    section { margin-top: 32px; scroll-margin-top: 72px; }
+    .section-title {
+      display: flex;
+      align-items: center;
+      gap: 10px;
+      font-size: 21px;
+      font-weight: 700;
+      margin-bottom: 16px;
+    }
+    .section-title .num {
+      display: inline-flex;
+      align-items: center;
+      justify-content: center;
+      width: 28px;
+      height: 28px;
+      border-radius: 8px;
+      background: var(--primary);
+      color: #fff;
+      font-size: 14px;
+    }
+
+    .card {
+      background: var(--surface);
+      border: 1px solid var(--border);
+      border-radius: var(--radius);
+      padding: 24px;
+      box-shadow: var(--shadow);
+    }
+
+    /* Executive verdict banner */
+    .verdict {
+      background: linear-gradient(135deg, #ecfdf5 0%, #eff6ff 100%);
+      border: 2px solid #10b981;
+      border-radius: var(--radius);
+      padding: 24px 28px;
+      box-shadow: var(--shadow);
+    }
+    .verdict-header {
+      display: flex;
+      flex-wrap: wrap;
+      align-items: center;
+      justify-content: space-between;
+      gap: 12px;
+      margin-bottom: 14px;
+    }
+    .verdict-tag {
+      display: inline-flex;
+      align-items: center;
+      gap: 6px;
+      background: var(--success);
+      color: #fff;
+      font-weight: 700;
+      font-size: 13px;
+      padding: 4px 12px;
+      border-radius: 999px;
+    }
+    .verdict h2 { font-size: 22px; color: #064e3b; }
+    .verdict-grid {
+      display: grid;
+      grid-template-columns: repeat(auto-fit, minmax(240px, 1fr));
+      gap: 14px;
+      margin-top: 16px;
+    }
+    .verdict-item {
+      background: rgba(255,255,255,0.86);
+      border: 1px solid rgba(16, 185, 129, 0.25);
+      border-radius: 10px;
+      padding: 14px 16px;
+    }
+    .verdict-item strong { display: block; color: #0f172a; margin-bottom: 4px; font-size: 14.5px; }
+    .verdict-item span { font-size: 13.5px; color: var(--text-muted); }
+
+    /* Two-column codebase inventory */
+    .grid-2 { display: grid; grid-template-columns: repeat(auto-fit, minmax(340px, 1fr)); gap: 18px; }
+    .grid-3 { display: grid; grid-template-columns: repeat(auto-fit, minmax(300px, 1fr)); gap: 18px; }
+
+    .repo-card h3 { font-size: 17px; margin-bottom: 6px; display: flex; align-items: center; justify-content: space-between; }
+    .repo-path {
+      font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
+      font-size: 12px;
+      color: var(--text-muted);
+      background: var(--surface-soft);
+      padding: 3px 8px;
+      border-radius: 6px;
+      display: inline-block;
+      margin-bottom: 12px;
+    }
+    .pill {
+      display: inline-block;
+      padding: 2px 9px;
+      border-radius: 999px;
+      font-size: 12px;
+      font-weight: 600;
+    }
+    .pill-blue { background: var(--primary-soft); color: var(--primary); }
+    .pill-green { background: var(--success-soft); color: var(--success); }
+    .pill-amber { background: var(--warning-soft); color: var(--warning); }
+    .pill-red { background: var(--danger-soft); color: var(--danger); }
+    .pill-purple { background: var(--purple-soft); color: var(--purple); }
+
+    .checklist { list-style: none; display: flex; flex-direction: column; gap: 8px; font-size: 14px; }
+    .checklist li { padding-left: 22px; position: relative; color: var(--text-muted); }
+    .checklist li::before { position: absolute; left: 0; top: 0; font-weight: 700; }
+    .checklist li.ok::before { content: "✓"; color: var(--success); }
+    .checklist li.gap::before { content: "!"; color: var(--warning); }
+    .checklist li.no::before { content: "✕"; color: var(--danger); }
+    .checklist code {
+      font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
+      font-size: 12.5px;
+      background: var(--surface-soft);
+      padding: 1px 5px;
+      border-radius: 4px;
+      color: #0f172a;
+    }
+
+    /* Interactive option selector */
+    .option-tabs { display: flex; gap: 10px; flex-wrap: wrap; margin-bottom: 18px; }
+    .option-tab {
+      flex: 1;
+      min-width: 220px;
+      border: 2px solid var(--border);
+      background: #fff;
+      border-radius: 12px;
+      padding: 14px 16px;
+      text-align: left;
+      cursor: pointer;
+      transition: all 0.15s;
+    }
+    .option-tab:hover { border-color: #93c5fd; }
+    .option-tab.active { border-color: var(--primary); background: var(--primary-soft); }
+    .option-tab.recommended.active { border-color: var(--success); background: var(--success-soft); }
+    .option-tab .t-title { font-weight: 700; font-size: 15px; display: flex; align-items: center; justify-content: space-between; margin-bottom: 4px; }
+    .option-tab .t-sub { font-size: 12.5px; color: var(--text-muted); }
+
+    .option-panel { display: none; }
+    .option-panel.active { display: block; }
+
+    /* Comparison table */
+    .table-wrap { overflow-x: auto; }
+    table { width: 100%; border-collapse: collapse; font-size: 14px; }
+    th, td { padding: 12px 14px; border-bottom: 1px solid var(--border); text-align: left; vertical-align: top; }
+    th { background: var(--surface-soft); font-weight: 700; color: var(--text); white-space: nowrap; }
+    tr:last-child td { border-bottom: none; }
+    .col-rec { background: rgba(16, 185, 129, 0.06); }
+    th.col-rec { background: #d1fae5; color: #065f46; }
+
+    /* Architecture diagram */
+    .arch-box {
+      background: #0f172a;
+      color: #e2e8f0;
+      border-radius: var(--radius);
+      padding: 24px;
+      overflow-x: auto;
+    }
+    .arch-lane {
+      border: 1px dashed rgba(148, 163, 184, 0.35);
+      border-radius: 12px;
+      padding: 16px;
+      margin-bottom: 16px;
+    }
+    .arch-lane:last-child { margin-bottom: 0; }
+    .lane-label {
+      font-size: 12px;
+      font-weight: 700;
+      text-transform: uppercase;
+      letter-spacing: 0.06em;
+      color: #93c5fd;
+      margin-bottom: 12px;
+      display: flex;
+      align-items: center;
+      gap: 8px;
+    }
+    .flow-row {
+      display: flex;
+      align-items: stretch;
+      gap: 10px;
+      flex-wrap: wrap;
+    }
+    .node {
+      flex: 1;
+      min-width: 170px;
+      background: #1e293b;
+      border: 1px solid #334155;
+      border-radius: 10px;
+      padding: 12px 14px;
+    }
+    .node.accent-blue { border-color: #3b82f6; background: rgba(37, 99, 235, 0.16); }
+    .node.accent-green { border-color: #10b981; background: rgba(16, 185, 129, 0.14); }
+    .node.accent-amber { border-color: #f59e0b; background: rgba(245, 158, 11, 0.14); }
+    .node.accent-purple { border-color: #a855f7; background: rgba(168, 85, 247, 0.15); }
+    .node-title { font-weight: 700; font-size: 13.5px; color: #fff; margin-bottom: 4px; }
+    .node-desc { font-size: 12px; color: #cbd5e1; }
+    .arrow {
+      display: flex;
+      align-items: center;
+      justify-content: center;
+      color: #60a5fa;
+      font-size: 18px;
+      font-weight: 700;
+      padding: 0 2px;
+    }
+
+    /* Pitfalls */
+    .pitfall-card {
+      border-left: 4px solid var(--warning);
+      background: var(--warning-soft);
+      border-radius: 10px;
+      padding: 14px 16px;
+      margin-bottom: 12px;
+    }
+    .pitfall-card:last-child { margin-bottom: 0; }
+    .pitfall-card h4 { font-size: 14.5px; color: #92400e; margin-bottom: 4px; }
+    .pitfall-card p { font-size: 13.5px; color: #78350f; }
+    .pitfall-card code {
+      font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
+      background: rgba(255,255,255,0.7);
+      padding: 1px 5px;
+      border-radius: 4px;
+      font-size: 12px;
+    }
+
+    /* Roadmap phases */
+    .phase-card {
+      border: 1px solid var(--border);
+      border-radius: 12px;
+      padding: 18px;
+      background: #fff;
+      display: flex;
+      flex-direction: column;
+      gap: 10px;
+    }
+    .phase-head { display: flex; justify-content: space-between; align-items: center; gap: 8px; }
+    .phase-head h3 { font-size: 16px; }
+    .code-snippet {
+      background: #0f172a;
+      color: #e2e8f0;
+      border-radius: 10px;
+      padding: 14px 16px;
+      font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
+      font-size: 12.5px;
+      overflow-x: auto;
+      line-height: 1.55;
+      margin-top: 10px;
+    }
+
+    footer {
+      margin-top: 40px;
+      text-align: center;
+      color: var(--text-muted);
+      font-size: 13px;
+    }
+  </style>
+</head>
+<body>
+
+<header class="hero">
+  <div class="container">
+    <div class="hero-badge">架构评审与落地方案 · 基于 qqbot-agent &amp; LMU 源码实查</div>
+    <h1>QQBot 知识库检索、在线文档导入与向量重排序方案</h1>
+    <p>对比「直连 LMU 对话 API」「qqbot-agent 独立自建 RAG」「解耦协同架构（推荐）」三套方案，明确职责边界、规避源码级踩坑，并给出可直接拆分给实习生的分阶段 Issue 清单。</p>
+  </div>
+</header>
+
+<nav class="nav-bar">
+  <div class="nav-inner">
+    <a class="nav-btn" href="#verdict">核心推荐结论</a>
+    <a class="nav-btn" href="#inventory">双项目源码盘点</a>
+    <a class="nav-btn" href="#compare">三套方案对比</a>
+    <a class="nav-btn" href="#architecture">推荐架构与数据流</a>
+    <a class="nav-btn" href="#pitfalls">源码级踩坑预警</a>
+    <a class="nav-btn" href="#roadmap">分阶段实施与 Issue 拆分</a>
+  </div>
+</nav>
+
+<main class="container">
+
+  <!-- 1. Executive Verdict -->
+  <section id="verdict">
+    <div class="verdict">
+      <div class="verdict-header">
+        <div>
+          <span class="verdict-tag">🏆 强烈推荐：方案 C（解耦协同架构）</span>
+          <h2 style="margin-top: 8px;">不要在 qqbot-agent 里重复造 RAG 轮子，也不要把 qqbot 变成 LMU 对话转发壳</h2>
+        </div>
+      </div>
+      <p style="font-size: 15px; color: #065f46;">
+        最优解是 <strong>「核心护栏留本地 + 长尾检索调 LMU KB API + 在 LMU 中台补齐在线文档同步与混合检索/Rerank」</strong>：
+        既完整复用了 LMU 现成的 Web 管理控制台、pgvector 向量库和数据管理接口，又守住了 <code>qqbot-agent</code> 单容器、零 DB、毫秒降级、98% Prompt Cache 命中的高可用架构，同时升级后的检索能力还能反哺整个 <code>ai.lmuai.com</code> 平台。
+      </p>
+      <div class="verdict-grid">
+        <div class="verdict-item">
+          <strong>1. 零重复基建（省 3 周+）</strong>
+          <span>直接复用 LMU 的 PostgreSQL + pgvector、Embedding 队列、Web 后台与 <code>/api/openapi/kb/*</code> 接口，不往 <code>qqbot-agent</code> 引入数据库。</span>
+        </div>
+        <div class="verdict-item">
+          <strong>2. 故障隔离、永不宕机</strong>
+          <span><code>qqbot-agent</code> 仅以 2 秒超时只读调用 LMU 检索接口；即使 LMU 维护或波动，自动降级为本地核心 FAQ 作答，群客服不断线。</span>
+        </div>
+        <div class="verdict-item">
+          <strong>3. 精准词 + 语义双召回</strong>
+          <span>在 LMU 侧把现有纯向量升级为「pgvector + 全文 BM25 + RRF + Rerank」，彻底解决 <code>401</code>、<code>sk-</code>、环境变量名漏召回问题。</span>
+        </div>
+        <div class="verdict-item">
+          <strong>4. 实习生清晰双线并行</strong>
+          <span>A 线在 <code>qqbot-agent</code> 接检索客户端与降级逻辑（2~3 天）；B 线在 <code>LMU</code> 做在线文档爬虫同步与 Hybrid+Rerank（5~7 天）。</span>
+        </div>
+      </div>
+    </div>
+  </section>
+
+  <!-- 2. Inventory -->
+  <section id="inventory">
+    <h2 class="section-title"><span class="num">1</span>双仓库现状源码级盘点</h2>
+    <div class="grid-2">
+      <div class="card repo-card">
+        <h3>qqbot-agent（QQ 群客服与群管前哨） <span class="pill pill-blue">Python / Hermes</span></h3>
+        <div class="repo-path">qqbot-agent 仓库</div>
+        <ul class="checklist">
+          <li class="ok">极简部署：单 Docker 容器、零入站端口、仅挂本地 <code>./data</code>（SQLite 会话），不依赖外部 DB。</li>
+          <li class="ok">低延迟高缓存：<code>config/knowledge.md</code> 直塞 System Prompt，<code>deepseek-flash</code> 实测 1.2s、98% Prompt Cache 命中。</li>
+          <li class="ok">安全边界强：关闭 QQ 平台全部通用 Agent 工具（<code>platform_toolsets.qqbot: []</code>），零 Prompt 越权风险。</li>
+          <li class="gap">知识容量受限：静态 Markdown 上限 6000 汉字，无法承载海量完整文档与长篇教程正文。</li>
+          <li class="no">无管理后台与在线同步：无 Web UI，改文档需改 Git 并重新构建发布镜像。</li>
+        </ul>
+      </div>
+
+      <div class="card repo-card">
+        <h3>LMU（AI 知识中台 · ai.lmuai.com） <span class="pill pill-purple">Next.js / MongoDB / pgvector</span></h3>
+        <div class="repo-path">LMU 仓库（ai.lmuai.com）</div>
+        <ul class="checklist">
+          <li class="ok">完整 Web 控制台：已有知识库创建、文件上传、QA 管理、检索测试、应用配置 UI，非技术运营可直接用。</li>
+          <li class="ok">现成向量底座：PostgreSQL + <code>pgvector</code>（<code>kb_embeddings</code> 表）+ 异步 Embedding 队列 + MD5 去重。</li>
+          <li class="ok">现成 OpenAPI：<code>/api/openapi/kb/searchTest</code>（单库检索）、<code>appKbSearch</code>（多库检索）、<code>pushData</code> / <code>updateData</code> / <code>delDataById</code>、<code>v1/chat/completions</code>。</li>
+          <li class="ok">现成网页抓取依赖：已内置 <code>cheerio</code>、<code>@mozilla/readability</code>、<code>fetchWebContent</code>，非常适合扩展在线文档同步。</li>
+          <li class="gap">检索仅纯向量：<code>appKbSearch.ts</code> / <code>searchTest.ts</code> 当前只有 <code>embedding &lt;=&gt; $1</code>，<strong>尚无 BM25 混合检索与 Rerank 重排序</strong>。</li>
+          <li class="gap">在线文档站同步缺失：缺少面向 <code>docs.lmuai.ai</code> 的 Sitemap/递归抓取、Markdown 标题切片与定时增量更新任务。</li>
+        </ul>
+      </div>
+    </div>
+  </section>
+
+  <!-- 3. Three Options Comparison -->
+  <section id="compare">
+    <h2 class="section-title"><span class="num">2</span>三套候选方案交互式对比</h2>
+    <div class="card">
+      <div class="option-tabs">
+        <button class="option-tab recommended active" onclick="selectOption('c', this)">
+          <div class="t-title">方案 C：解耦协同（检索 API + LMU 中台升级） <span class="pill pill-green">推荐</span></div>
+          <div class="t-sub">qqbot 只调 LMU 检索 API；文档导入/向量/Rerank 沉淀在 LMU</div>
+        </button>
+        <button class="option-tab" onclick="selectOption('a', this)">
+          <div class="t-title">方案 A：直连 LMU 对话 API <span class="pill pill-amber">次选/过渡</span></div>
+          <div class="t-sub">把 LLM_BASE_URL 直接指向 LMU v1/chat/completions</div>
+        </button>
+        <button class="option-tab" onclick="selectOption('b', this)">
+          <div class="t-title">方案 B：qqbot-agent 独立自建 RAG <span class="pill pill-red">不推荐</span></div>
+          <div class="t-sub">在 qqbot-agent 内另起向量库、爬虫、Rerank 与管理后台</div>
+        </button>
+      </div>
+
+      <div id="panel-c" class="option-panel active">
+        <div class="grid-2">
+          <div>
+            <h4 style="margin-bottom:8px; color: var(--success);">核心优势</h4>
+            <ul class="checklist">
+              <li class="ok"><strong>各司其职</strong>：<code>qqbot-agent</code> 专注 QQ 群管、防骗护栏、按钮交互与人设控制；<code>LMU</code> 专注文档导入、切片、向量化、混合检索与 Rerank。</li>
+              <li class="ok"><strong>高可用降级</strong>：LMU 检索接口设 2s 超时；超时或异常时无缝退回本地精简核心 FAQ，绝不影响群内基础客服与入群审批。</li>
+              <li class="ok"><strong>一鱼两吃</strong>：在 LMU 补齐的「在线文档自动导入 + Hybrid Search + Rerank」同时让 Web 端 <code>ai.lmuai.com</code> 全部应用受益。</li>
+              <li class="ok"><strong>交付最快</strong>：Phase 1 只需 2~3 天即可让 QQBot 用上 LMU 现有向量检索；随后并行做在线文档同步和 Rerank 提准。</li>
+            </ul>
+          </div>
+          <div>
+            <h4 style="margin-bottom:8px; color: var(--primary);">关键落地要点</h4>
+            <ul class="checklist">
+              <li class="ok"><code>qqbot-agent</code> 保留精简核心 FAQ（约 1500 字：身份、官方网址、退款/发票红线），动态追加 LMU 召回的 Top-5 切片（含 <code>source</code> 链接）。</li>
+              <li class="ok">通过环境变量注入 <code>LMU_KB_API_URL</code>、<code>LMU_KB_API_KEY</code>、<code>LMU_KB_IDS</code>（选填，不填自动回退静态模式，100% 向后兼容）。</li>
+              <li class="ok">LMU 新增 <code>POST /api/openapi/kb/hybridSearch</code>（pgvector + tsvector/BM25 + RRF + 可选 Rerank API），保持 <code>searchTest</code> 向后兼容。</li>
+            </ul>
+          </div>
+        </div>
+      </div>
+
+      <div id="panel-a" class="option-panel">
+        <div class="grid-2">
+          <div>
+            <h4 style="margin-bottom:8px; color: var(--success);">优点</h4>
+            <ul class="checklist">
+              <li class="ok">改动极小，几乎只改环境变量与少量鉴权格式即可跑通。</li>
+              <li class="ok">直接拥有 LMU 后台可视化调参（人设、温度、相似度、关联知识库）。</li>
+            </ul>
+          </div>
+          <div>
+            <h4 style="margin-bottom:8px; color: var(--danger);">硬伤与风险</h4>
+            <ul class="checklist">
+              <li class="no"><strong>双人设与双历史冲突</strong>：Hermes Gateway 和 LMU <code>completions.ts</code> 都会拼接各自的 <code>systemPrompt</code> 与聊天历史，容易互相覆盖或 Token 翻倍。</li>
+              <li class="no"><strong>源码级陷阱</strong>：LMU <code>completions.ts:176</code> 在使用 custom 模型时会<strong>直接跳过知识库检索</strong>；且不支持精细控制 QQ 群专有规则（如强制链接格式、防套话兜底）。</li>
+              <li class="no"><strong>强单点依赖</strong>：LMU 主对话链路升级或抖动时，QQ 机器人整机无回复，无法降级。</li>
+            </ul>
+          </div>
+        </div>
+      </div>
+
+      <div id="panel-b" class="option-panel">
+        <div class="grid-2">
+          <div>
+            <h4 style="margin-bottom:8px; color: var(--success);">优点</h4>
+            <ul class="checklist">
+              <li class="ok">完全自包含，不依赖 LMU 服务，可针对 QQ 客服做任意定制。</li>
+            </ul>
+          </div>
+          <div>
+            <h4 style="margin-bottom:8px; color: var(--danger);">为什么不推荐</h4>
+            <ul class="checklist">
+              <li class="no"><strong>严重重复造轮子</strong>：你们已经有成熟的 LMU（MongoDB + pgvector + Embedding 队列 + Web UI），在 <code>qqbot-agent</code> 重写一套向量库 + 文档管理后台，投入产出比极低。</li>
+              <li class="no"><strong>破坏极简部署</strong>：<code>qqbot-agent</code> 需要新增向量数据库容器、定时爬虫进程、Web 管理端口/HTTPS/鉴权，运维复杂度翻 5 倍。</li>
+              <li class="no"><strong>运营割裂</strong>：同一份官方文档要在 LMU 和 QQBot 两套后台里各自维护一份，极易数据不一致。</li>
+            </ul>
+          </div>
+        </div>
+      </div>
+
+      <div class="table-wrap" style="margin-top: 22px;">
+        <table>
+          <thead>
+            <tr>
+              <th>评估维度</th>
+              <th>方案 A：直连 LMU 对话 API</th>
+              <th>方案 B：qqbot-agent 独立自建 RAG</th>
+              <th class="col-rec">方案 C：解耦协同（推荐 🏆）</th>
+            </tr>
+          </thead>
+          <tbody>
+            <tr>
+              <td><strong>研发周期（实习生）</strong></td>
+              <td>1~2 天（仅调通，不含优化）</td>
+              <td>3~4 周（含向量库/后台/爬虫/重排）</td>
+              <td class="col-rec"><strong>2~3 天首版上线，1~2 周全量闭环</strong></td>
+            </tr>
+            <tr>
+              <td><strong>检索精度（精准报错码/参数名）</strong></td>
+              <td>中（LMU 现为纯向量，易漏 401/sk-）</td>
+              <td>高（需从零搭建并调优）</td>
+              <td class="col-rec"><strong>高（LMU 统一升级 Hybrid + Rerank）</strong></td>
+            </tr>
+            <tr>
+              <td><strong>在线文档导入与后台管理</strong></td>
+              <td>复用 LMU UI（仍需补在线爬取）</td>
+              <td>需从零开发 Web 后台 + 鉴权</td>
+              <td class="col-rec"><strong>直接复用 LMU UI + 补全自动同步</strong></td>
+            </tr>
+            <tr>
+              <td><strong>部署与运维复杂度</strong></td>
+              <td>低（单容器，但强绑定 LMU 在线）</td>
+              <td>高（多容器、向量库备份、暴露端口）</td>
+              <td class="col-rec"><strong>低（qqbot 维持单容器零端口）</strong></td>
+            </tr>
+            <tr>
+              <td><strong>故障容灾与延迟</strong></td>
+              <td>差（LMU 挂则 QQBot 全挂）</td>
+              <td>中（本地维护全部组件）</td>
+              <td class="col-rec"><strong>优（2s 超时无缝降级本地核心 FAQ）</strong></td>
+            </tr>
+            <tr>
+              <td><strong>平台复用价值</strong></td>
+              <td>中</td>
+              <td>低（只服务 QQBot 孤岛）</td>
+              <td class="col-rec"><strong>最高（LMU 网页与所有 API 共享升级红利）</strong></td>
+            </tr>
+          </tbody>
+        </table>
+      </div>
+    </div>
+  </section>
+
+  <!-- 4. Recommended Architecture -->
+  <section id="architecture">
+    <h2 class="section-title"><span class="num">3</span>推荐方案 C：端到端架构与数据流设计</h2>
+    <div class="arch-box">
+      <div class="arch-lane">
+        <div class="lane-label"><span>●</span> 离线数据管道（LMU 侧：在线文档自动同步 + 切片向量化）</div>
+        <div class="flow-row">
+          <div class="node accent-blue">
+            <div class="node-title">1. 在线文档源</div>
+            <div class="node-desc">docs.lmuai.ai / .com<br/>Sitemap.xml 或 URL 列表</div>
+          </div>
+          <div class="arrow">→</div>
+          <div class="node accent-purple">
+            <div class="node-title">2. 采集清洗与结构化切片</div>
+            <div class="node-desc">cheerio + readability 去噪<br/>按 H2/H3 标题切片（保留页面 URL 作 source）</div>
+          </div>
+          <div class="arrow">→</div>
+          <div class="node accent-amber">
+            <div class="node-title">3. 增量 Diff 同步</div>
+            <div class="node-desc">按 source URL + 内容哈希比对<br/>仅增删改变动章节，避免重复算 Embedding</div>
+          </div>
+          <div class="arrow">→</div>
+          <div class="node accent-green">
+            <div class="node-title">4. LMU 知识库落库</div>
+            <div class="node-desc">POST /api/openapi/kb/pushData<br/>PostgreSQL pgvector + 全文索引 (tsvector)</div>
+          </div>
+        </div>
+      </div>
+
+      <div class="arch-lane">
+        <div class="lane-label"><span>●</span> 在线检索与回复链路（qqbot-agent × LMU 协同，毫秒降级）</div>
+        <div class="flow-row">
+          <div class="node accent-blue">
+            <div class="node-title">1. QQ 群 @ 提问</div>
+            <div class="node-desc">GroupAdminQQAdapter<br/>白名单群放行、剥离 @、拦截简单寒暄</div>
+          </div>
+          <div class="arrow">→</div>
+          <div class="node accent-purple">
+            <div class="node-title">2. 调 LMU 混合检索 API</div>
+            <div class="node-desc">POST /api/openapi/kb/hybridSearch<br/>pgvector Top20 + BM25 Top20 → RRF → Rerank Top5（2s 超时）</div>
+          </div>
+          <div class="arrow">→</div>
+          <div class="node accent-amber">
+            <div class="node-title">3. 上下文组装 + 降级保护</div>
+            <div class="node-desc">固定前缀：人设 + 精简核心 FAQ（高缓存命中）<br/>动态注入：LMU Top5 切片 + 来源 URL（超时则降级）</div>
+          </div>
+          <div class="arrow">→</div>
+          <div class="node accent-green">
+            <div class="node-title">4. deepseek-flash 生成</div>
+            <div class="node-desc">严格按上下文作答 + 附来源链接<br/>群内引用回复 + 追问按钮</div>
+          </div>
+        </div>
+      </div>
+    </div>
+
+    <div class="card" style="margin-top: 16px;">
+      <h3 style="font-size: 16px; margin-bottom: 10px;">推荐接口契约：LMU 新增 <code>POST /api/openapi/kb/hybridSearch</code></h3>
+      <p style="font-size: 13.5px; color: var(--text-muted);">
+        保持与现有 <code>/api/openapi/kb/searchTest</code> 鉴权一致（<code>Authorization: Bearer lmu-&lt;key&gt;</code>），支持多知识库 ID、混合召回与可选重排，直接返回带 <code>source</code> 链接和相关性分数的干净片段：
+      </p>
+      <div class="code-snippet">// Request
+POST https://ai.lmuai.com/api/openapi/kb/hybridSearch
+Authorization: Bearer ${LMU_KB_API_KEY}
+{
+  "kbIds": ["&lt;docs_kb_id&gt;", "&lt;faq_kb_id&gt;"],
+  "query": "Codex CLI 报 401 API_KEY_REQUIRED 怎么解决",
+  "topK": 5,
+  "minScore": 0.45,
+  "useRerank": true
+}
+
+// Response
+{
+  "code": 200,
+  "data": {
+    "mode": "hybrid+rerank",
+    "latencyMs": 310,
+    "results": [
+      {
+        "id": "...",
+        "question": "报 401 API_KEY_REQUIRED 怎么解决？",
+        "answer": "删掉 config.toml 里的 requires_openai_auth = true，改在 http_headers 里写 Authorization...",
+        "source": "https://docs.lmuai.ai/cn/docs/guide/faq",
+        "vectorScore": 0.84,
+        "bm25Score": 0.91,
+        "rerankScore": 0.96
+      }
+    ]
+  }
+}</div>
+    </div>
+  </section>
+
+  <!-- 5. Source-level pitfalls -->
+  <section id="pitfalls">
+    <h2 class="section-title"><span class="num">4</span>源码级踩坑预警（实查 LMU 与 qqbot-agent 代码得出）</h2>
+    <div class="card">
+      <div class="pitfall-card">
+        <h4>坑点 1：LMU <code>completions.ts:176</code> 在自定义模型下会跳过知识库检索</h4>
+        <p>实查 <code>LMU/src/pages/api/openapi/v1/chat/completions.ts</code> 第 176 行：<code>if (model.chat.relatedKbs?.length &gt; 0 &amp;&amp; resolved.source !== 'custom')</code>。如果用方案 A 且助手绑定了自定义模型，知识库根本不会触发；而方案 C 直接调用独立的 KB 检索 API，彻底规避此限制，且 qqbot 仍可自由切换任意高性价比模型（如 <code>deepseek-flash</code>）。</p>
+      </div>
+      <div class="pitfall-card">
+        <h4>坑点 2：LMU 现有 <code>searchTest.ts</code> / <code>appKbSearch.ts</code> 是纯向量检索，精准技术词易漏召回</h4>
+        <p>实查 SQL：<code>order by embedding &lt;=&gt; $1 limit 12</code>。对于「<code>401</code>」「<code>ANTHROPIC_BASE_URL</code>」「<code>cc-switch</code>」「<code>503 No available accounts</code>」这类精确字符串，纯向量召回常排不进前 5。在 PostgreSQL 同库增加 <code>tsvector</code> / trigram 全文检索 + RRF 融合 + Rerank 模型重排，无需引入 Elasticsearch，成本最低且提准最明显。</p>
+      </div>
+      <div class="pitfall-card">
+        <h4>坑点 3：不要在 <code>qqbot-agent</code> 里破坏 Prompt Cache 前缀命中率</h4>
+        <p>实测目前 <code>qqbot-agent</code> 的 Prompt Cache 命中率高达 <strong>98%</strong>（1.2s 回复）。接入动态 RAG 片段时，<strong>切忌把每次变化的检索结果插到 System Prompt 开头</strong>（否则每轮都会击穿缓存导致成本涨 5~10 倍），必须把动态检索片段拼在 <strong>User 消息之前 / System Prompt 最末尾</strong>，保住前面固定人设与核心规则的高缓存命中！</p>
+      </div>
+      <div class="pitfall-card">
+        <h4>坑点 4：在线文档增量同步必须支持「按来源 URL 替换旧切片」</h4>
+        <p>实查 LMU <code>pushData.ts:125</code>，目前去重逻辑是 <code>md5(question) AND md5(answer)</code>。当官方文档某段修改了 1 个字后重新导入，旧切片不会自动删除，会导致「新旧两份答案同时被召回、模型自相矛盾」！因此增量同步必须按 <code>source</code>（页面 URL）先清理该页过期切片，再写入新切片。</p>
+      </div>
+    </div>
+  </section>
+
+  <!-- 6. Roadmap & Intern Issue Split -->
+  <section id="roadmap">
+    <h2 class="section-title"><span class="num">5</span>分阶段落地计划与实习生 Issue 拆分建议</h2>
+    <div class="grid-3">
+      <div class="phase-card">
+        <div class="phase-head">
+          <h3>Phase 1：最小闭环打通</h3>
+          <span class="pill pill-green">2~3 天 · P0</span>
+        </div>
+        <p style="font-size: 13.5px; color: var(--text-muted);">不改 LMU 一行代码，先把链路跑通并验证效果。</p>
+        <ul class="checklist">
+          <li class="ok"><strong>[qqbot-agent Issue]</strong> 新增只读检索客户端 <code>plugin/kb_retriever.py</code>，通过 <code>LMU_KB_API_URL / KEY / IDS</code> 环境变量调用现有 <code>/api/openapi/kb/searchTest</code>。</li>
+          <li class="ok"><strong>[qqbot-agent Issue]</strong> 支持 2 秒超时降级、相关性阈值过滤、检索结果追加至上下文末尾（不破坏 Prompt Cache）。</li>
+          <li class="ok"><strong>[运营准备]</strong> 在 <code>ai.lmuai.com</code> 后台建好「灵眸官方文档库」，先导入现有文档验证召回效果。</li>
+        </ul>
+      </div>
+
+      <div class="phase-card">
+        <div class="phase-head">
+          <h3>Phase 2：在线文档自动导入</h3>
+          <span class="pill pill-blue">3~5 天 · P1</span>
+        </div>
+        <p style="font-size: 13.5px; color: var(--text-muted);">解决「文档更新了知识库不知道」的核心痛点。</p>
+        <ul class="checklist">
+          <li class="ok"><strong>[LMU Issue]</strong> 新增「在线文档站导入」API 与后台入口：支持输入 Sitemap / URL 列表，复用 <code>cheerio + readability</code> 提取正文。</li>
+          <li class="ok"><strong>[LMU Issue]</strong> 实现按 Markdown H2/H3 标题语义切片，保留完整 <code>source</code> URL 锚点。</li>
+          <li class="ok"><strong>[LMU Issue]</strong> 支持按 <code>source</code> 维度清理过期切片 + 定时增量同步（仅重算变更页面）。</li>
+        </ul>
+      </div>
+
+      <div class="phase-card">
+        <div class="phase-head">
+          <h3>Phase 3：混合检索 + Rerank</h3>
+          <span class="pill pill-purple">3~5 天 · P1</span>
+        </div>
+        <p style="font-size: 13.5px; color: var(--text-muted);">攻克错误码、参数名与长文档召回精度瓶颈。</p>
+        <ul class="checklist">
+          <li class="ok"><strong>[LMU Issue]</strong> 在 PostgreSQL <code>kb_embeddings</code> 上补建全文/trigram 检索索引，实现 <code>/api/openapi/kb/hybridSearch</code>（向量 + 关键词 RRF 融合）。</li>
+          <li class="ok"><strong>[LMU Issue]</strong> 接入 Rerank 模型（如 BGE-Reranker / Jina / 平台中转 Rerank API）做精排，支持超时跳过降级。</li>
+          <li class="ok"><strong>[双侧联调]</strong> 建 30~50 条真实群聊问答评测集（含 401/429/配置/退款/越界拒答），对比升级前后 Top-3 命中率。</li>
+        </ul>
+      </div>
+    </div>
+  </section>
+
+  <footer>
+    方案生成基于 <code>qqbot-agent</code> 与 <code>LMU</code> 实际源码 · 建议审阅后按 Phase 1 → Phase 2 → Phase 3 拆分为双仓库 Issue 推进落地
+  </footer>
+</main>
+
+<script>
+  function selectOption(id, btn) {
+    document.querySelectorAll('.option-tab').forEach(b => b.classList.remove('active'));
+    document.querySelectorAll('.option-panel').forEach(p => p.classList.remove('active'));
+    btn.classList.add('active');
+    document.getElementById('panel-' + id).classList.add('active');
+  }
+</script>
+</body>
+</html>
