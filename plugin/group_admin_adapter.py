@@ -68,6 +68,8 @@ class GroupAdminQQAdapter(QQAdapter):
         self._ga_tasks: set = set()
         self._ga_sync_running = False
         self._ga_quote_ok = True  # False after QQ refused a quoted reply once
+        self._ga_names: dict = {}  # (group, member) -> (expiry, nickname or ""), see _ga_nickname
+        self._ga_name_lookup_warned = False
         logger.info("[%s] Using user plugin adapter GroupAdminQQAdapter (group review/welcome)", self._log_tag)
         self._ga_config()
 
@@ -320,7 +322,7 @@ class GroupAdminQQAdapter(QQAdapter):
     async def _ga_auto_reject(self, cfg: ga.GroupAdminConfig, d: dict, index: int) -> None:
         """Decline (no blacklist), drop any pending entry, tell the owner. On API failure the request
         goes to the owner instead, never approved. Logs carry the list position, not the item."""
-        entry = ga.entry_from_event(d)
+        entry = await self._ga_entry(d)
         group_openid, member_openid = entry["group_openid"], entry["member_openid"]
         item = cfg.reject_keywords[index]
         try:
@@ -344,7 +346,7 @@ class GroupAdminQQAdapter(QQAdapter):
                            self._log_tag, member_openid, exc)
 
     async def _ga_warn_auto_approved_reject(self, cfg: ga.GroupAdminConfig, d: dict, index: int) -> None:
-        entry = ga.entry_from_event(d)
+        entry = await self._ga_entry(d)
         logger.warning("[%s] Auto-approved join request hits reject list #%d: group_openid=%s member_openid=%s; "
                        "owner asked to remove manually", self._log_tag, index + 1, entry["group_openid"],
                        entry["member_openid"])
@@ -357,7 +359,7 @@ class GroupAdminQQAdapter(QQAdapter):
                            self._log_tag, entry["member_openid"], exc)
 
     async def _ga_forward_to_owner(self, cfg: ga.GroupAdminConfig, d: dict, reason: str, note_for=None) -> None:
-        entry = ga.entry_from_event(d)
+        entry = await self._ga_entry(d)
         number, is_new = self._ga_pending.upsert(entry)
         text = ga.format_owner_notice(number, entry, await self._ga_group_label(entry["group_openid"]),
                                       note=note_for(number) if note_for else "")
@@ -526,6 +528,41 @@ class GroupAdminQQAdapter(QQAdapter):
             except Exception:
                 detail = (resp.text or "")[:200]
             raise RuntimeError(f"HTTP {resp.status_code}: {detail}")
+
+    _GA_NAME_TTL = 1800  # seconds a looked-up nickname is kept
+    _GA_NAME_MISS_TTL = 300  # seconds a failed lookup is remembered, so QQ is not asked again and again
+    _GA_NAME_CACHE_MAX = 1000
+
+    async def _ga_entry(self, d: dict) -> dict:
+        """``entry_from_event`` plus, when the event carries no nickname, one looked-up nickname."""
+        entry = ga.entry_from_event(d)
+        if not entry["username"] and entry["group_openid"] and entry["member_openid"]:
+            entry["username"] = await self._ga_nickname(entry["group_openid"], entry["member_openid"])
+        return entry
+
+    async def _ga_nickname(self, group_openid: str, member_openid: str) -> str:
+        """Nickname from ``GET /v2/groups/{group}/members/{member}`` (issue #11), cached in memory.
+        Any failure (no permission, not a member yet, network) gives "" and is cached for a short
+        while; it never blocks the notice. The first failure is logged at INFO, later ones at DEBUG."""
+        key = (group_openid, member_openid)
+        now = time.monotonic()
+        hit = self._ga_names.get(key)
+        if hit is not None and hit[0] > now:
+            return hit[1]
+        try:
+            data = await self._api_request(
+                "GET", f"/v2/groups/{quote(group_openid, safe='')}/members/{quote(member_openid, safe='')}")
+            name = ga.display_name(data) or ga.display_name((data or {}).get("user"))
+        except Exception as exc:
+            log = logger.debug if self._ga_name_lookup_warned else logger.info
+            self._ga_name_lookup_warned = True
+            log("[%s] Nickname lookup failed, showing the openid instead: %s", self._log_tag, exc)
+            name = ""
+        self._ga_names.pop(key, None)
+        self._ga_names[key] = (now + (self._GA_NAME_TTL if name else self._GA_NAME_MISS_TTL), name)
+        while len(self._ga_names) > self._GA_NAME_CACHE_MAX:
+            self._ga_names.pop(next(iter(self._ga_names)))  # oldest first
+        return name
 
     async def _ga_group_label(self, group_openid: str) -> str:
         """``群名（openid）`` when /v2/groups/{id}/info answers, else the bare openid."""

@@ -842,6 +842,59 @@ def test_notice_shows_cleaned_name_and_openid_prefix():
     assert ga.who({"username": ""}) == "（无昵称）"
 
 
+def _lookup_env(t, answer):
+    """Env whose member-info API returns *answer* (a dict) or raises it (an Exception); counts calls."""
+    env = Env(Path(t), keywords=())
+    calls = []
+
+    async def api_request(method, path, body=None, timeout=None):
+        if "/members/" in path:
+            calls.append(path)
+            if isinstance(answer, Exception):
+                raise answer
+            return answer
+        return {"group_name": "测试群"} if path.endswith("/info") else {}
+
+    env.adapter._api_request = api_request
+    return env, calls
+
+
+def test_nickname_looked_up_only_when_the_event_has_none_and_cached():
+    with tmpdir() as t:
+        env, calls = _lookup_env(t, {"member_nickname": "[群名片]", "username": "QQ昵称"})
+        env.event("GROUP_JOIN_REQUEST", join_request(username=""))
+        env.event("GROUP_JOIN_REQUEST", join_request(username="", join_request_id="J2",
+                                                     apply_at="2026-12-01T18:00:00+08:00"))
+        assert len(calls) == 1  # second notice served from the cache
+        assert all("申请人：群名片（MEMBER0P）" in text for _, text, _ in env.c2c)
+    with tmpdir() as t:
+        env, calls = _lookup_env(t, {"member_nickname": "不该用"})
+        env.event("GROUP_JOIN_REQUEST", join_request())  # event has 小明
+        assert calls == [] and "申请人：小明（MEMBER0P）" in env.c2c[0][1]
+
+
+def test_failed_nickname_lookup_falls_back_and_is_cached(caplog):
+    with tmpdir() as t:
+        env, calls = _lookup_env(t, RuntimeError("QQ Bot API error [400] 应用无接口访问权限"))
+        with caplog.at_level(logging.INFO):
+            env.event("GROUP_JOIN_REQUEST", join_request(username=""))
+            asyncio.run(env.adapter._ga_nickname(GROUP, MEMBER))
+        assert len(calls) == 1 and "申请人：（无昵称）（MEMBER0P）" in env.c2c[0][1]
+        assert caplog.text.count("Nickname lookup failed") == 1
+        env.adapter._ga_names[(GROUP, MEMBER)] = (0, "")  # miss expired
+        asyncio.run(env.adapter._ga_nickname(GROUP, MEMBER))
+        assert len(calls) == 2
+
+
+def test_nickname_cache_is_bounded():
+    with tmpdir() as t:
+        env, _ = _lookup_env(t, {"username": "x"})
+        env.adapter._GA_NAME_CACHE_MAX = 3
+        for n in range(5):
+            asyncio.run(env.adapter._ga_nickname(GROUP, f"M{n}"))
+        assert list(env.adapter._ga_names) == [(GROUP, "M2"), (GROUP, "M3"), (GROUP, "M4")]
+
+
 def test_passive_reply_quotes_the_question():
     with tmpdir() as t:
         env = Env(Path(t))
