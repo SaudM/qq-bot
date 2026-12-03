@@ -9,9 +9,18 @@ Inputs (environment, normally from the compose ``env_file: .env``):
     QQBOT_OWNER_OPENID      the group owner's openid (exactly one)
     QQBOT_APPROVE_KEYWORDS  join-request auto-approve keywords, comma separated (one or more)
     QQBOT_REJECT_KEYWORDS   optional: join-request auto-reject list, comma separated (may be empty)
+    LLM_BASE_URL            primary LLM API base URL (http:// or https://)
+    LLM_MODEL               primary LLM model name
+    LLM_API_KEY             primary LLM API key (validated non-empty; referenced via ${LLM_API_KEY})
+    LLM_API_MODE            optional: primary LLM api_mode (default: chat_completions)
+    LLM_FALLBACK_BASE_URL   optional: fallback LLM API base URL (set together with MODEL & API_KEY)
+    LLM_FALLBACK_MODEL      optional: fallback LLM model name
+    LLM_FALLBACK_API_KEY    optional: fallback LLM API key (referenced via key_env)
+    LLM_FALLBACK_API_MODE   optional: fallback LLM api_mode
 
 What gets filled in (by structure, via ruamel round-trip so comments and the persona block survive):
-    config.yaml  platforms.qqbot.group_allow_from / group_allowed_chats  <- every group
+    config.yaml  model.default / model.base_url / model.api_mode, custom_providers <- LLM_*
+                 platforms.qqbot.group_allow_from / group_allowed_chats  <- every group
                  platforms.qqbot.allow_admin_from / group_allow_admin_from <- the owner
                  platforms.qqbot.channel_overrides: the single template entry keyed
                  ``__ALL_GROUPS__`` is replaced by one copy per group, after the line
@@ -31,8 +40,10 @@ import io
 import os
 import re
 import sys
+from dataclasses import dataclass
 from pathlib import Path
 from typing import Mapping
+from urllib.parse import urlparse
 
 from ruamel.yaml import YAML
 from ruamel.yaml.comments import CommentedMap, CommentedSeq
@@ -51,11 +62,41 @@ ENV_GROUPS = "QQBOT_GROUP_OPENIDS"
 ENV_OWNER = "QQBOT_OWNER_OPENID"
 ENV_KEYWORDS = "QQBOT_APPROVE_KEYWORDS"
 ENV_REJECTS = "QQBOT_REJECT_KEYWORDS"  # optional
+
+ENV_LLM_BASE_URL = "LLM_BASE_URL"
+ENV_LLM_MODEL = "LLM_MODEL"
+ENV_LLM_API_KEY = "LLM_API_KEY"
+ENV_LLM_API_MODE = "LLM_API_MODE"  # optional, default chat_completions
+DEFAULT_LLM_API_MODE = "chat_completions"
+
+ENV_LLM_FALLBACK_BASE_URL = "LLM_FALLBACK_BASE_URL"
+ENV_LLM_FALLBACK_MODEL = "LLM_FALLBACK_MODEL"
+ENV_LLM_FALLBACK_API_KEY = "LLM_FALLBACK_API_KEY"
+ENV_LLM_FALLBACK_API_MODE = "LLM_FALLBACK_API_MODE"
+
 ENV_HELP = {
     ENV_GROUPS: "机器人生效的 QQ 群 openid，多个用英文逗号分隔",
     ENV_OWNER: "群主的 QQ openid，收入群审批通知、唯一能用全部斜杠命令的人",
     ENV_KEYWORDS: "入群自动通过的关键词，多个用英文逗号分隔",
+    ENV_LLM_BASE_URL: "大模型接口地址（Base URL，需以 http:// 或 https:// 开头）",
+    ENV_LLM_MODEL: "大模型名称（例如 deepseek-v4-flash）",
+    ENV_LLM_API_KEY: "大模型接口 API Key",
 }
+
+
+@dataclass(frozen=True)
+class ProviderSpec:
+    name: str
+    base_url: str
+    model: str
+    key_env: str
+    api_mode: str = ""
+
+
+@dataclass(frozen=True)
+class LlmConfig:
+    primary: ProviderSpec
+    fallback: ProviderSpec | None = None
 
 
 class RenderError(Exception):
@@ -71,8 +112,87 @@ def _split_list(raw: str) -> list[str]:
     return seen
 
 
+def _validate_http_url(url: str, var_name: str, problems: list[str]) -> str:
+    parsed = urlparse(url)
+    if parsed.scheme not in ("http", "https") or not parsed.netloc:
+        problems.append(f"{var_name} 不是合法的 HTTP(S) 地址（需以 http:// 或 https:// 开头并包含主机名）")
+        return ""
+    return parsed.hostname or parsed.netloc
+
+
+def _provider_name_from_url(url: str, default_name: str) -> str:
+    host = (urlparse(url).hostname or "").strip()
+    if not host:
+        return default_name
+    return host[0].upper() + host[1:]
+
+
+def read_llm_config(env: Mapping[str, str], problems: list[str] | None = None) -> LlmConfig:
+    """Read and validate primary (required) and optional fallback LLM settings."""
+    own_problems = problems is None
+    errs: list[str] = [] if problems is None else problems
+
+    base_url = str(env.get(ENV_LLM_BASE_URL, "")).strip()
+    model = str(env.get(ENV_LLM_MODEL, "")).strip()
+    api_key = str(env.get(ENV_LLM_API_KEY, "")).strip()
+    api_mode = str(env.get(ENV_LLM_API_MODE, "")).strip() or DEFAULT_LLM_API_MODE
+
+    for name, empty in (
+        (ENV_LLM_BASE_URL, not base_url),
+        (ENV_LLM_MODEL, not model),
+        (ENV_LLM_API_KEY, not api_key),
+    ):
+        if empty:
+            errs.append(f"缺少必填环境变量 {name}：{ENV_HELP[name]}")
+    if base_url:
+        _validate_http_url(base_url, ENV_LLM_BASE_URL, errs)
+
+    fb_url = str(env.get(ENV_LLM_FALLBACK_BASE_URL, "")).strip()
+    fb_model = str(env.get(ENV_LLM_FALLBACK_MODEL, "")).strip()
+    fb_key = str(env.get(ENV_LLM_FALLBACK_API_KEY, "")).strip()
+    fb_mode = str(env.get(ENV_LLM_FALLBACK_API_MODE, "")).strip()
+
+    fallback: ProviderSpec | None = None
+    if any((fb_url, fb_model, fb_key)):
+        missing_fb = [
+            name for name, val in (
+                (ENV_LLM_FALLBACK_BASE_URL, fb_url),
+                (ENV_LLM_FALLBACK_MODEL, fb_model),
+                (ENV_LLM_FALLBACK_API_KEY, fb_key),
+            ) if not val
+        ]
+        if missing_fb:
+            errs.append(f"备用大模型配置不完整，若启用备用模型需同时填写：{', '.join(missing_fb)}")
+        else:
+            _validate_http_url(fb_url, ENV_LLM_FALLBACK_BASE_URL, errs)
+
+    if own_problems and errs:
+        raise RenderError("\n".join(errs))
+
+    primary_name = _provider_name_from_url(base_url, "Primary")
+    primary = ProviderSpec(
+        name=primary_name,
+        base_url=base_url,
+        model=model,
+        key_env=ENV_LLM_API_KEY,
+        api_mode=api_mode,
+    )
+    if fb_url and fb_model and fb_key:
+        fb_name = _provider_name_from_url(fb_url, "Fallback")
+        if fb_name == primary_name:
+            fb_name = f"{fb_name}-fallback"
+        fallback = ProviderSpec(
+            name=fb_name,
+            base_url=fb_url,
+            model=fb_model,
+            key_env=ENV_LLM_FALLBACK_API_KEY,
+            api_mode=fb_mode,
+        )
+    return LlmConfig(primary=primary, fallback=fallback)
+
+
 def read_inputs(env: Mapping[str, str]) -> tuple[list[str], str, list[str]]:
-    """Validate the three variables; collect every problem before raising."""
+    """Validate the three QQBOT_* variables; collect every problem before raising."""
     problems: list[str] = []
     groups = _split_list(env.get(ENV_GROUPS, ""))
     owners = _split_list(env.get(ENV_OWNER, ""))
@@ -92,6 +212,20 @@ def read_inputs(env: Mapping[str, str]) -> tuple[list[str], str, list[str]]:
     if problems:
         raise RenderError("\n".join(problems))
     return groups, owner, keywords
+
+
+def read_all_inputs(env: Mapping[str, str]) -> tuple[list[str], str, list[str], LlmConfig]:
+    """Validate QQBOT_* and LLM_* variables together so every missing item is reported at once."""
+    problems: list[str] = []
+    try:
+        groups, owner, keywords = read_inputs(env)
+    except RenderError as exc:
+        problems.extend(str(exc).splitlines())
+        groups, owner, keywords = [], "", []
+    llm = read_llm_config(env, problems)
+    if problems:
+        raise RenderError("\n".join(problems))
+    return groups, owner, keywords, llm
 
 
 def read_rejects(env: Mapping[str, str]) -> list[str]:
@@ -126,6 +260,48 @@ def _fill_seq(parent: CommentedMap, key: str, values: list[str], where: str) -> 
     parent[key] = new
 
 
+def _provider_map(spec: ProviderSpec) -> CommentedMap:
+    entry = CommentedMap()
+    entry["name"] = spec.name
+    entry["base_url"] = spec.base_url
+    entry["key_env"] = spec.key_env
+    entry["model"] = spec.model
+    if spec.api_mode:
+        entry["api_mode"] = spec.api_mode
+    return entry
+
+
+def _fill_llm(cfg: CommentedMap, llm: LlmConfig) -> None:
+    model_cfg = cfg.get("model")
+    if not isinstance(model_cfg, dict):
+        raise RenderError(f"模板 {CONFIG_NAME} 缺少 model 节，模板被改坏了")
+    if "default" not in model_cfg or str(model_cfg["default"] or "") != "":
+        raise RenderError(f"模板 {CONFIG_NAME} 的 model.default 应该是空字符串，模型名称只能从环境变量来")
+    if "base_url" not in model_cfg or str(model_cfg["base_url"] or "") != "":
+        raise RenderError(f"模板 {CONFIG_NAME} 的 model.base_url 应该是空字符串，接口地址只能从环境变量来")
+    expected_ref = f"${{{ENV_LLM_API_KEY}}}"
+    if str(model_cfg.get("api_key") or "") != expected_ref:
+        raise RenderError(f"模板 {CONFIG_NAME} 的 model.api_key 必须是 {expected_ref}，不能写入明文密钥")
+    if "custom_providers" not in cfg or not isinstance(cfg["custom_providers"], list):
+        raise RenderError(f"模板 {CONFIG_NAME} 缺少列表字段 custom_providers，模板被改坏了")
+    if len(cfg["custom_providers"]) != 0:
+        raise RenderError(f"模板 {CONFIG_NAME} 的 custom_providers 应该是空列表 []，模型提供商只能从环境变量来")
+
+    model_cfg["default"] = llm.primary.model
+    model_cfg["base_url"] = llm.primary.base_url
+    model_cfg["api_mode"] = llm.primary.api_mode
+
+    providers = CommentedSeq()
+    if llm.fallback is not None:
+        providers.append(_provider_map(llm.fallback))
+    providers.append(_provider_map(llm.primary))
+    providers.fa.set_block_style()
+    old_providers = cfg["custom_providers"]
+    if getattr(old_providers, "ca", None) is not None and old_providers.ca.comment:
+        providers.ca.comment = old_providers.ca.comment
+    cfg["custom_providers"] = providers
+
+
 def read_knowledge(templates: Path) -> str:
     """Load knowledge.md: BOM, trailing spaces and surrounding blank lines dropped (they would force
     the persona out of YAML block style). Missing or blank -> RenderError."""
@@ -155,9 +331,12 @@ def inject_knowledge(prompt: str, knowledge: str, where: str) -> str:
     return "\n".join(lines[:i] + knowledge.split("\n") + lines[i + 1:])
 
 
-def render_config(text: str, groups: list[str], owner: str, knowledge: str) -> str:
+def render_config(text: str, groups: list[str], owner: str, knowledge: str, llm: LlmConfig) -> str:
     y = _yaml()
     cfg = y.load(text)
+    if not isinstance(cfg, dict):
+        raise RenderError(f"模板 {CONFIG_NAME} 不是 YAML 映射，模板被改坏了")
+    _fill_llm(cfg, llm)
     try:
         qq = cfg["platforms"]["qqbot"]
     except (KeyError, TypeError):
@@ -208,10 +387,10 @@ def render_group_admin(text: str, groups: list[str], owner: str, keywords: list[
 
 
 def render_all(templates: Path, env: Mapping[str, str]) -> dict[str, str]:
-    groups, owner, keywords = read_inputs(env)
+    groups, owner, keywords, llm = read_all_inputs(env)
     knowledge = read_knowledge(templates)
     return {
-        CONFIG_NAME: render_config((templates / CONFIG_NAME).read_text(encoding="utf-8"), groups, owner, knowledge),
+        CONFIG_NAME: render_config((templates / CONFIG_NAME).read_text(encoding="utf-8"), groups, owner, knowledge, llm),
         GROUP_ADMIN_NAME: render_group_admin(
             (templates / GROUP_ADMIN_NAME).read_text(encoding="utf-8"), groups, owner, keywords, read_rejects(env)),
     }
@@ -222,8 +401,9 @@ def main(argv: list[str] | None = None, env: Mapping[str, str] | None = None) ->
     ap.add_argument("--templates", required=True, type=Path)
     ap.add_argument("--out", required=True, type=Path)
     args = ap.parse_args(argv)
+    effective_env = os.environ if env is None else env
     try:
-        files = render_all(args.templates, os.environ if env is None else env)
+        files = render_all(args.templates, effective_env)
     except RenderError as exc:
         for line in str(exc).splitlines():
             print(f"[lingmou-render] 错误：{line}", file=sys.stderr)
@@ -235,10 +415,12 @@ def main(argv: list[str] | None = None, env: Mapping[str, str] | None = None) ->
         tmp = args.out / f".{name}.tmp"
         tmp.write_text(text, encoding="utf-8")
         tmp.replace(args.out / name)
-    groups, _owner, keywords = read_inputs(os.environ if env is None else env)
-    rejects = read_rejects(os.environ if env is None else env)
-    # Counts only: openids, keywords and the reject list are deployment data, keep them out of the log.
-    print(f"[lingmou-render] 已生成 {CONFIG_NAME}、{GROUP_ADMIN_NAME}：{len(groups)} 个群，1 个群主，{len(keywords)} 个关键词，"
+    groups, _owner, keywords, llm = read_all_inputs(effective_env)
+    rejects = read_rejects(effective_env)
+    fallback_count = 1 if llm.fallback is not None else 0
+    # Never print openids, keywords, reject items, or API keys to logs.
+    print(f"[lingmou-render] 已生成 {CONFIG_NAME}、{GROUP_ADMIN_NAME}：模型 {llm.primary.model}（{llm.primary.base_url}，"
+          f"备用 {fallback_count} 个），{len(groups)} 个群，1 个群主，{len(keywords)} 个关键词，"
           f"{len(rejects)} 项拒绝名单，人设已接入 {KNOWLEDGE_NAME}")
     return 0
 

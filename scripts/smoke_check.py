@@ -48,14 +48,14 @@ rmc = importlib.util.module_from_spec(_spec)
 sys.modules["render_managed_config"] = rmc
 _spec.loader.exec_module(rmc)
 
-GROUPS, OWNER, KEYWORDS = rmc.read_inputs(os.environ)
+GROUPS, OWNER, KEYWORDS, LLM = rmc.read_all_inputs(os.environ)
 REJECTS = rmc.read_rejects(os.environ)
 expected = rmc.render_all(APP / "templates", os.environ)
 # The persona every group must get: the template's, with the {{KNOWLEDGE}} line replaced by knowledge.md.
 rendered_cfg = yaml.safe_load(expected["config.yaml"])
 PERSONA = next(iter(rendered_cfg["platforms"]["qqbot"]["channel_overrides"].values()))["system_prompt"]
 KNOWLEDGE = rmc.read_knowledge(APP / "templates")
-print(f"(fake env: {len(GROUPS)} groups, {len(KEYWORDS)} keywords, {len(REJECTS)} rejects)")
+print(f"(fake env: model={LLM.primary.model}, {len(GROUPS)} groups, {len(KEYWORDS)} keywords, {len(REJECTS)} rejects)")
 
 # ── 1. managed files rendered + synced into /opt/data ──
 for name in ("config.yaml", "qq_group_admin.yaml"):
@@ -85,12 +85,17 @@ from hermes_cli.tools_config import _get_platform_tools  # noqa: E402
 
 cfg = load_config()
 model = cfg.get("model") or {}
-check("config: model.default = deepseek-v4-flash", model.get("default") == "deepseek-v4-flash", str(model.get("default")))
+check(f"config: model.default = {LLM.primary.model}", model.get("default") == LLM.primary.model, str(model.get("default")))
 check("config: model.provider = custom", model.get("provider") == "custom", str(model.get("provider")))
-check("config: model.base_url = https://api.lmuai.com", model.get("base_url") == "https://api.lmuai.com", str(model.get("base_url")))
-env_key = os.environ.get("HERMES_CUSTOM_API_LMUAI_COM_API_KEY", "")
-check("config: model.api_key expands ${HERMES_CUSTOM_API_LMUAI_COM_API_KEY}",
+check(f"config: model.base_url = {LLM.primary.base_url}", model.get("base_url") == LLM.primary.base_url, str(model.get("base_url")))
+env_key = os.environ.get("LLM_API_KEY", "")
+check("config: model.api_key expands ${LLM_API_KEY}",
       bool(env_key) and model.get("api_key") == env_key, "match" if model.get("api_key") == env_key else "mismatch")
+check("config: config.yaml does not store plaintext LLM_API_KEY",
+      env_key not in (DATA / "config.yaml").read_text(encoding="utf-8"))
+providers = cfg.get("custom_providers") or []
+check("config: custom_providers contains primary model",
+      any(p.get("base_url") == LLM.primary.base_url and p.get("model") == LLM.primary.model and p.get("key_env") == "LLM_API_KEY" for p in providers))
 check("config: agent.reasoning_effort = none", (cfg.get("agent") or {}).get("reasoning_effort") == "none",
       str((cfg.get("agent") or {}).get("reasoning_effort")))
 check("config: platform_toolsets.qqbot = []", (cfg.get("platform_toolsets") or {}).get("qqbot") == [])

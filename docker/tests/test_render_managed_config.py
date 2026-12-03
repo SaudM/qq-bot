@@ -25,7 +25,20 @@ _spec.loader.exec_module(rmc)
 G1 = "FAKEGROUP0000000000000000000000A1"
 G2 = "FAKEGROUP0000000000000000000000B2"
 OWNER = "FAKEOWNER00000000000000000000000"
-ENV = {rmc.ENV_GROUPS: f"{G1},{G2}", rmc.ENV_OWNER: OWNER, rmc.ENV_KEYWORDS: "order_,vip-"}
+LLM_URL = "https://primary.example.invalid"
+LLM_MODEL = "fake-primary-model"
+LLM_KEY = "sk-fake-primary-secret-key"
+FB_URL = "https://fallback.example.invalid"
+FB_MODEL = "fake-fallback-model"
+FB_KEY = "sk-fake-fallback-secret-key"
+ENV = {
+    rmc.ENV_GROUPS: f"{G1},{G2}",
+    rmc.ENV_OWNER: OWNER,
+    rmc.ENV_KEYWORDS: "order_,vip-",
+    rmc.ENV_LLM_BASE_URL: LLM_URL,
+    rmc.ENV_LLM_MODEL: LLM_MODEL,
+    rmc.ENV_LLM_API_KEY: LLM_KEY,
+}
 
 _safe = YAML(typ="safe")
 
@@ -46,7 +59,12 @@ def rendered():
 # ── templates in the repo carry no deployment values ──
 
 def test_templates_have_empty_deploy_fields():
-    q = template("config.yaml")["platforms"]["qqbot"]
+    cfg = template("config.yaml")
+    assert cfg["model"]["default"] == ""
+    assert cfg["model"]["base_url"] == ""
+    assert cfg["model"]["api_key"] == "${LLM_API_KEY}"
+    assert cfg["custom_providers"] == []
+    q = cfg["platforms"]["qqbot"]
     for key in ("allow_admin_from", "group_allow_admin_from", "group_allow_from", "group_allowed_chats"):
         assert q[key] == [], key
     assert list(q["channel_overrides"]) == [rmc.PLACEHOLDER_GROUP]
@@ -163,12 +181,92 @@ def test_persona_without_a_single_knowledge_line_is_refused(tmp_path, patch):
 def test_config_everything_else_unchanged(rendered):
     tpl, out = template("config.yaml"), load(rendered["config.yaml"])
     tq, oq = tpl.pop("platforms"), out.pop("platforms")
-    assert tpl == out  # model, agent, tools, plugins, telemetry ...
-    assert out["model"]["default"] == "deepseek-v4-flash" and out["agent"]["reasoning_effort"] == "none"
+    tpl.pop("model"), tpl.pop("custom_providers")
+    om, op = out.pop("model"), out.pop("custom_providers")
+    assert tpl == out  # agent, tools, plugins, telemetry ...
+    assert om == {
+        "default": LLM_MODEL,
+        "provider": "custom",
+        "base_url": LLM_URL,
+        "api_key": "${LLM_API_KEY}",
+        "api_mode": "chat_completions",
+    }
+    assert op == [{
+        "name": "Primary.example.invalid",
+        "base_url": LLM_URL,
+        "key_env": "LLM_API_KEY",
+        "model": LLM_MODEL,
+        "api_mode": "chat_completions",
+    }]
+    assert LLM_KEY not in rendered["config.yaml"]
+    assert out["agent"]["reasoning_effort"] == "none"
     assert out["platform_toolsets"] == {"qqbot": []}
     changed = {"allow_admin_from", "group_allow_admin_from", "group_allow_from", "group_allowed_chats", "channel_overrides"}
     assert {k: v for k, v in tq["qqbot"].items() if k not in changed} == {k: v for k, v in oq["qqbot"].items() if k not in changed}
     assert set(tq) == set(oq) == {"qqbot"}
+
+
+def test_llm_with_fallback_and_custom_api_mode():
+    env = {
+        **ENV,
+        rmc.ENV_LLM_API_MODE: "responses",
+        rmc.ENV_LLM_FALLBACK_BASE_URL: FB_URL,
+        rmc.ENV_LLM_FALLBACK_MODEL: FB_MODEL,
+        rmc.ENV_LLM_FALLBACK_API_KEY: FB_KEY,
+    }
+    raw = rmc.render_all(TEMPLATES, env)["config.yaml"]
+    assert LLM_KEY not in raw and FB_KEY not in raw
+    cfg = load(raw)
+    assert cfg["model"]["api_mode"] == "responses"
+    assert cfg["custom_providers"] == [
+        {
+            "name": "Fallback.example.invalid",
+            "base_url": FB_URL,
+            "key_env": "LLM_FALLBACK_API_KEY",
+            "model": FB_MODEL,
+        },
+        {
+            "name": "Primary.example.invalid",
+            "base_url": LLM_URL,
+            "key_env": "LLM_API_KEY",
+            "model": LLM_MODEL,
+            "api_mode": "responses",
+        },
+    ]
+
+
+@pytest.mark.parametrize("name", [rmc.ENV_LLM_BASE_URL, rmc.ENV_LLM_MODEL, rmc.ENV_LLM_API_KEY])
+@pytest.mark.parametrize("value", [None, "", "   "])
+def test_missing_or_blank_llm_variable_is_refused(name, value):
+    env = dict(ENV)
+    if value is None:
+        env.pop(name)
+    else:
+        env[name] = value
+    with pytest.raises(rmc.RenderError, match=f"缺少必填环境变量 {name}"):
+        rmc.read_all_inputs(env)
+
+
+@pytest.mark.parametrize("bad_url", ["api.lmuai.com", "ftp://api.lmuai.com", "https://"])
+def test_invalid_llm_base_url_is_refused(bad_url):
+    with pytest.raises(rmc.RenderError, match=f"{rmc.ENV_LLM_BASE_URL} 不是合法的 HTTP"):
+        rmc.read_all_inputs({**ENV, rmc.ENV_LLM_BASE_URL: bad_url})
+
+
+def test_partial_fallback_llm_config_is_refused():
+    with pytest.raises(rmc.RenderError, match="备用大模型配置不完整"):
+        rmc.read_all_inputs({**ENV, rmc.ENV_LLM_FALLBACK_BASE_URL: FB_URL})
+
+
+@pytest.mark.parametrize("patch, needle", [
+    (lambda t: t.replace('default: ""', 'default: "leaked-model"'), "model.default 应该是空字符串"),
+    (lambda t: t.replace('base_url: ""', 'base_url: "https://leaked.invalid"'), "model.base_url 应该是空字符串"),
+    (lambda t: t.replace("api_key: ${LLM_API_KEY}", "api_key: sk-plaintext"), "model.api_key 必须是"),
+    (lambda t: t.replace("custom_providers: []", "custom_providers:\n  - name: x"), "custom_providers 应该是空列表"),
+])
+def test_llm_template_guardrails(tmp_path, patch, needle):
+    with pytest.raises(rmc.RenderError, match=needle):
+        rmc.render_all(_copy_templates(tmp_path, _knowledge_file(), patch), ENV)
 
 
 def test_comments_and_block_scalar_survive(rendered):
@@ -308,10 +406,18 @@ def test_template_with_committed_values_is_refused(tmp_path):
 
 def test_main_success_logs_counts_not_values(tmp_path, capsys):
     out = tmp_path / "out"
-    assert rmc.main(["--templates", str(TEMPLATES), "--out", str(out)], env={**ENV, rmc.ENV_REJECTS: FAKE_REJECTS}) == 0
+    env = {
+        **ENV,
+        rmc.ENV_REJECTS: FAKE_REJECTS,
+        rmc.ENV_LLM_FALLBACK_BASE_URL: FB_URL,
+        rmc.ENV_LLM_FALLBACK_MODEL: FB_MODEL,
+        rmc.ENV_LLM_FALLBACK_API_KEY: FB_KEY,
+    }
+    assert rmc.main(["--templates", str(TEMPLATES), "--out", str(out)], env=env) == 0
     printed = capsys.readouterr()
     assert "2 个群" in printed.out and "2 个关键词" in printed.out and "2 项拒绝名单" in printed.out
-    for secret_ish in (G1, G2, OWNER, "order_", "10000000001", "fake.reject@example.invalid"):
+    assert LLM_MODEL in printed.out and "备用 1 个" in printed.out
+    for secret_ish in (G1, G2, OWNER, "order_", "10000000001", "fake.reject@example.invalid", LLM_KEY, FB_KEY):
         assert secret_ish not in printed.out + printed.err
     assert sorted(p.name for p in out.iterdir()) == ["config.yaml", "qq_group_admin.yaml"]
 

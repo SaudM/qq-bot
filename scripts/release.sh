@@ -1,10 +1,11 @@
 #!/usr/bin/env bash
-# 一条命令出包：git archive 导出 → arm64 构建 → 镜像里跑插件测试 → 冒烟测试 → docker save → 发布包。
+# 一条命令出包：git archive 导出 → 指定平台构建 → 镜像里跑插件测试 → 冒烟测试 → docker save → 发布包。
 #
-#   scripts/release.sh
+#   scripts/release.sh                      # 默认 linux/arm64
+#   PLATFORM=linux/amd64 scripts/release.sh # 构建 linux/amd64
 #
 # 产物（dist/）：
-#   lingmou-qqbot-<tag>-arm64.tar.gz          镜像（docker save | gzip）
+#   lingmou-qqbot-<tag>-<arch>.tar.gz         镜像（docker save | gzip）
 #   lingmou-qqbot-<tag>-release.tar           发布包：镜像 + deploy/ + SHA256SUMS，交给部署方的就是它
 #   lingmou-qqbot-<tag>-release.tar.sha256
 # tag = <Hermes 版本>-qq-<短 commit>，例如 0.22.4-qq-abc1234。
@@ -16,7 +17,11 @@ set -euo pipefail
 ROOT="$(cd "$(dirname "$0")/.." && pwd)"
 cd "$ROOT"
 
-PLATFORM=linux/arm64
+PLATFORM="${PLATFORM:-linux/arm64}"
+case "$PLATFORM" in
+    linux/arm64|linux/amd64) ARCH_SUFFIX="${PLATFORM#linux/}" ;;
+    *) printf '\n[release] ERROR: 不支持的 PLATFORM=%s（仅支持 linux/arm64 或 linux/amd64）\n' "$PLATFORM" >&2; exit 1 ;;
+esac
 REPO=lingmou-qqbot
 SMOKE_TIMEOUT=${SMOKE_TIMEOUT:-180}
 
@@ -41,7 +46,7 @@ TAG="${HERMES_VERSION}-qq-${SHORT}"
 IMAGE="${REPO}:${TAG}"
 PKG="${REPO}-${TAG}"
 DIST="$ROOT/dist"
-IMAGE_TGZ="$DIST/${PKG}-arm64.tar.gz"
+IMAGE_TGZ="$DIST/${PKG}-${ARCH_SUFFIX}.tar.gz"
 BUNDLE="$DIST/${PKG}-release.tar"
 
 WORK="$(mktemp -d /tmp/lingmou-qqbot-release.XXXXXX)"
@@ -52,7 +57,7 @@ cleanup() {
     docker rm -f "$SMOKE_NAME" >/dev/null 2>&1 || true
     # 容器写的文件在 Linux 宿主机上属于 UID 10000，用镜像自己清掉再删目录。
     if [ -d "$SMOKE_DATA" ] && docker image inspect "$IMAGE" >/dev/null 2>&1; then
-        docker run --rm --network none --entrypoint /bin/sh -v "$SMOKE_DATA:/d" "$IMAGE" \
+        docker run --rm --platform "$PLATFORM" --network none --entrypoint /bin/sh -v "$SMOKE_DATA:/d" "$IMAGE" \
             -c 'rm -rf /d/* /d/.[!.]* /d/..?*' >/dev/null 2>&1 || true
     fi
     rm -rf "$WORK"
@@ -86,7 +91,7 @@ log "构建最终镜像 $IMAGE"
 docker buildx build "${BUILD_ARGS[@]}" --target runtime -t "$IMAGE" --load "$WORK/src" 2>&1 | tail -3
 ARCH="$(docker image inspect -f '{{.Os}}/{{.Architecture}}' "$IMAGE")"
 [ "$ARCH" = "$PLATFORM" ] || die "镜像平台是 ${ARCH}，不是 $PLATFORM"
-if docker run --rm --network none --entrypoint /opt/hermes/.venv/bin/python "$IMAGE" -c 'import pytest' >/dev/null 2>&1; then
+if docker run --rm --platform "$PLATFORM" --network none --entrypoint /opt/hermes/.venv/bin/python "$IMAGE" -c 'import pytest' >/dev/null 2>&1; then
     die "最终镜像里有 pytest，test 阶段的东西漏进来了"
 fi
 log "镜像平台 ${ARCH}；最终镜像里没有 pytest"
@@ -102,8 +107,13 @@ QQ_CLIENT_SECRET=SMOKE-FAKE-NOT-A-SECRET
 QQ_ALLOW_ALL_USERS=false
 QQ_ALLOWED_USERS=SMOKEFAKEOPENID00000000000000001
 QQBOT_HOME_CHANNEL=SMOKEFAKEOPENID00000000000000001
-HERMES_CUSTOM_API_LMUAI_AI_API_KEY=smoke-fake-ai-key
-HERMES_CUSTOM_API_LMUAI_COM_API_KEY=smoke-fake-com-key
+LLM_BASE_URL=https://smoke-primary.example.invalid
+LLM_MODEL=smoke-primary-model
+LLM_API_KEY=smoke-fake-primary-key
+LLM_API_MODE=chat_completions
+LLM_FALLBACK_BASE_URL=https://smoke-fallback.example.invalid
+LLM_FALLBACK_MODEL=smoke-fallback-model
+LLM_FALLBACK_API_KEY=smoke-fake-fallback-key
 QQBOT_GROUP_OPENIDS=SMOKEFAKEGROUP0000000000000000A1, SMOKEFAKEGROUP0000000000000000B2
 QQBOT_OWNER_OPENID=SMOKEFAKEOWNER000000000000000001
 QQBOT_APPROVE_KEYWORDS=order_,vip-
@@ -111,7 +121,7 @@ QQBOT_REJECT_KEYWORDS=10000000001,fake.reject@example.invalid
 EOF
 
 helper() {  # 容器停着的时候，以 root 身份在数据目录里做手脚
-    docker run --rm --network none --entrypoint /bin/sh -v "$SMOKE_DATA:/opt/data" "$IMAGE" -c "$1"
+    docker run --rm --platform "$PLATFORM" --network none --entrypoint /bin/sh -v "$SMOKE_DATA:/opt/data" "$IMAGE" -c "$1"
 }
 
 wait_adapter() {  # 等 gateway 用 GroupAdminQQAdapter 建好 qqbot 适配器（agent.log 里那一行）
@@ -128,7 +138,7 @@ wait_adapter() {  # 等 gateway 用 GroupAdminQQAdapter 建好 qqbot 适配器�
 }
 
 # 和 deploy/docker-compose.yml 同样的启动方式：env_file、挂 /opt/data、gateway run、不发布端口。
-docker create --name "$SMOKE_NAME" --network none --env-file "$WORK/fake.env" \
+docker create --name "$SMOKE_NAME" --platform "$PLATFORM" --network none --env-file "$WORK/fake.env" \
     -v "$SMOKE_DATA:/opt/data" "$IMAGE" gateway run >/dev/null
 docker start "$SMOKE_NAME" >/dev/null
 wait_adapter
@@ -186,7 +196,7 @@ before="$(helper 'cd /opt/data && sha256sum config.yaml qq_group_admin.yaml')"
 refuse_case() {  # $1 = 说明, $2 = 期望日志里出现的文字, $3... = 额外的 docker -e 参数
     local what="$1" want="$2" name="${SMOKE_NAME}-refuse"; shift 2
     grep -vE '^QQBOT_' "$WORK/fake.env" >"$WORK/refuse.env"
-    docker create --name "$name" --network none --env-file "$WORK/refuse.env" "$@" \
+    docker create --name "$name" --platform "$PLATFORM" --network none --env-file "$WORK/refuse.env" "$@" \
         -v "$SMOKE_DATA:/opt/data" "$IMAGE" gateway run >/dev/null
     docker start "$name" >/dev/null
     local i
@@ -212,7 +222,9 @@ refuse_case "缺 QQBOT_OWNER_OPENID" "缺少必填环境变量 QQBOT_OWNER_OPENI
     -e QQBOT_GROUP_OPENIDS=SMOKEFAKEGROUP0000000000000000A1 -e QQBOT_APPROVE_KEYWORDS=order_
 refuse_case "QQBOT_GROUP_OPENIDS 只有空白和逗号" "缺少必填环境变量 QQBOT_GROUP_OPENIDS" \
     -e "QQBOT_GROUP_OPENIDS= , " -e QQBOT_OWNER_OPENID=SMOKEFAKEOWNER000000000000000001 -e QQBOT_APPROVE_KEYWORDS=order_
-refuse_case "三个变量都没填" "缺少必填环境变量 QQBOT_APPROVE_KEYWORDS"
+refuse_case "缺 LLM_BASE_URL" "缺少必填环境变量 LLM_BASE_URL" \
+    -e QQBOT_GROUP_OPENIDS=SMOKEFAKEGROUP0000000000000000A1 -e QQBOT_OWNER_OPENID=SMOKEFAKEOWNER000000000000000001 -e QQBOT_APPROVE_KEYWORDS=order_ -e LLM_BASE_URL=
+refuse_case "三个 QQBOT 变量都没填" "缺少必填环境变量 QQBOT_APPROVE_KEYWORDS"
 after="$(helper 'cd /opt/data && sha256sum config.yaml qq_group_admin.yaml')"
 [ "$before" = "$after" ] || die "拒绝启动时数据目录里的配置被改了"
 echo "[PASS] 拒绝启动时没有改动数据目录里的配置"
