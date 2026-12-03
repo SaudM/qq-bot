@@ -67,6 +67,7 @@ class GroupAdminQQAdapter(QQAdapter):
         self._ga_group_names: dict[str, str] = {}
         self._ga_tasks: set = set()
         self._ga_sync_running = False
+        self._ga_quote_ok = True  # False after QQ refused a quoted reply once
         logger.info("[%s] Using user plugin adapter GroupAdminQQAdapter (group review/welcome)", self._log_tag)
         self._ga_config()
 
@@ -185,6 +186,33 @@ class GroupAdminQQAdapter(QQAdapter):
         return await self._send_chunk(chat_id, chunks[-1], reply_to)
 
     # ── Event handlers ──
+
+    # ── Quote the question in passive replies (issue #11) ──
+
+    def _build_text_body(self, content: str, reply_to: Optional[str] = None) -> dict[str, Any]:
+        """Passive replies quote the message they answer (``ignore_get_message_error``: still sent
+        when that message was recalled). The bundled body adds message_reference only without
+        markdown; if QQ ever refuses it with markdown, ``_send_text_to`` drops it."""
+        body = super()._build_text_body(content, reply_to)
+        if reply_to and self._ga_quote_ok and "message_reference" not in body:
+            body["message_reference"] = {"message_id": reply_to, "ignore_get_message_error": True}
+        return body
+
+    async def _send_text_to(self, chat_type, target_id, content, reply_to=None, keyboard=None):
+        try:
+            return await super()._send_text_to(chat_type, target_id, content, reply_to, keyboard)
+        except Exception as exc:
+            if not (reply_to and self._ga_quote_ok and "[400]" in str(exc)):
+                raise
+            self._ga_quote_ok = False  # try once without the quote; if that works, stop quoting
+            try:
+                result = await super()._send_text_to(chat_type, target_id, content, reply_to, keyboard)
+            except Exception:
+                self._ga_quote_ok = True  # the quote was not the problem
+                raise
+            logger.warning("[%s] QQ refused a quoted reply (%s); replies are sent without quoting from now on",
+                           self._log_tag, exc)
+            return result
 
     async def _ga_on_add_robot(self, d: dict) -> None:
         logger.info("[%s] Bot added to group: group_openid=%s op_member_openid=%s",
@@ -461,7 +489,7 @@ class GroupAdminQQAdapter(QQAdapter):
         if entry is None:
             reply = f"没有编号 {command.number} 的待审批申请（可能已处理）。"
         else:
-            who = entry.get("username") or entry.get("member_openid") or ""
+            who = ga.who(entry)
             try:
                 await self._ga_review(entry.get("group_openid", ""), entry.get("member_openid", ""),
                                       entry.get("join_request_id"), command.op)

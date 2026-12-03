@@ -404,24 +404,55 @@ def parse_button_data(data: str) -> Optional[OwnerCommand]:
     return OwnerCommand(op=op, word=_OP_WORDS[op], number=int(match.group(2)))
 
 
+# ── Display names (issue #11) ──
+
+NAME_MAX = 24
+# Markdown / markup characters a nickname could use to fake a link or break a notice.
+_NAME_UNSAFE_RE = re.compile(r"[\[\]()<>*_`#|~\\!]")
+
+
+def clean_name(text: Any, limit: int = NAME_MAX) -> str:
+    """A nickname safe to put in a notice: one line, no markup characters, at most *limit* chars."""
+    name = " ".join(_NAME_UNSAFE_RE.sub("", unicodedata.normalize("NFKC", str(text or ""))).split())
+    return name if len(name) <= limit else name[:limit - 1] + "…"
+
+
+def display_name(obj: Any) -> str:
+    """Group nickname, then QQ nickname, from an event's author / mention / join request."""
+    if not isinstance(obj, dict):
+        return ""
+    for key in ("member_nickname", "nick", "username"):
+        name = clean_name(obj.get(key))
+        if name:
+            return name
+    return ""
+
+
+def who(entry: dict) -> str:
+    """``昵称（openid 前 8 位）`` for notices to the owner; the openid tells same-named people apart."""
+    name = clean_name(entry.get("username")) or "（无昵称）"
+    openid = str(entry.get("member_openid") or "")
+    return f"{name}（{openid[:8]}）" if openid else name
+
+
 # ── Notification text ──
 
 def format_reject_notice(entry: dict, item: str, group_label: str) -> str:
     """Private notice to the owner after an automatic decline."""
-    return (f"已自动拒绝入群申请：申请人 {entry.get('username') or '（无昵称）'}，"
+    return (f"已自动拒绝入群申请：申请人 {who(entry)}，"
             f"命中拒绝名单：{item}，群：{group_label}")
 
 
 def format_auto_approved_reject_notice(entry: dict, item: str, group_label: str) -> str:
     """Private notice when QQ already let someone in who is on the reject list."""
     return (f"QQ 已自动通过入群申请，但命中拒绝名单，已经拒绝不了，请手动处理（踢出）：申请人 "
-            f"{entry.get('username') or '（无昵称）'}，命中拒绝名单：{item}，群：{group_label}")
+            f"{who(entry)}，命中拒绝名单：{item}，群：{group_label}")
 
 
 def format_owner_notice(number: int, entry: dict, group_label: str, note: str = "") -> str:
     """Private notice to the owner for a request that needs a manual decision. *note* goes right
     above the reply line (e.g. why an automatic decline did not happen)."""
-    lines = [f"编号：{number}", f"申请人：{entry.get('username') or '（无昵称）'}"]
+    lines = [f"编号：{number}", f"申请人：{who(entry)}"]
     qa = entry.get("review_qa_list") or []
     if qa:
         lines.append("问答：")
@@ -459,7 +490,7 @@ def entry_from_event(event: dict) -> dict:
         "group_openid": str(event.get("group_openid") or ""),
         "member_openid": str(event.get("member_openid") or ""),
         "join_request_id": str(event.get("join_request_id") or ""),
-        "username": str(event.get("username") or ""),
+        "username": display_name(event),
         "apply_source": str(event.get("apply_source") or ""),
         "invited_by": str(event.get("invited_by") or ""),
         "risk_tips": str(event.get("risk_tips") or "").strip(),
