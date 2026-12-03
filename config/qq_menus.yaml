@@ -1,0 +1,45 @@
+# QQ 快捷指令面板和私聊底部菜单（issue #10）。
+# 不在容器启动时生效：由有生产凭证的人按需运行 scripts/sync_qq_menus.py 同步到 QQ 开放平台，
+# 先加 --dry-run 看差异。脚本只管这里写了的东西：
+# - menu：整个私聊底部菜单。删掉 menu 这一段，脚本就不碰菜单；写成 items: [] 会清空菜单。
+# - panels：脚本建的面板备注里带「lingmou-qqbot:<key>」，只增删改这些；在开放平台网页上手工建的面板不碰。
+#
+# 字数按 QQ 的算法：1 个汉字算 2 个字符，英文、数字、符号算 1 个。超了脚本会报错，不会同步。
+
+# 私聊底部菜单：只对私聊生效、所有用户都能看到。最多 10 项；type 是 link（跳转）、send_message（点了把文字
+# 填进输入框）或 menu（二级菜单，最多 5 项，二级里只能是 link / send_message）。
+# 一级 name 最多 10 个字符，二级 name 最多 14 个字符，link 只能是 https://。
+# 现在私聊只回答群主（QQ_ALLOWED_USERS），别人点 send_message 发出去也没人答，所以这里只放链接。
+menu:
+  items:
+    - name: "官方文档"
+      type: menu
+      sub_menu_items:
+        - {name: "国际站文档", type: link, link: "https://docs.lmuai.ai"}
+        - {name: "国内站文档", type: link, link: "https://docs.lmuai.com"}
+        - {name: "报错速查", type: link, link: "https://docs.lmuai.ai/cn/docs/guide/errors"}
+        - {name: "常见问题", type: link, link: "https://docs.lmuai.ai/cn/docs/guide/faq"}
+    - name: "官方网址"
+      type: menu
+      sub_menu_items:
+        - {name: "国际站", type: link, link: "https://api.lmuai.ai"}
+        - {name: "国内站", type: link, link: "https://api.lmuai.com"}
+    - name: "官方社区"
+      type: link
+      link: "https://community.lmuai.ai"
+
+# 快捷指令面板：群里输入框里 @机器人 或输入 / 时弹出。一个机器人最多 20 个面板，每个最多 20 项。
+# key：面板的标识，写进备注，改了 key 等于删旧面板、建新面板。scope：group（群聊）或 c2c（私聊）。
+# 面板对机器人所在的全部群（或全部私聊用户）生效。
+# 每项：name 最多 14 个字符；desc 是面板上显示的说明，最多 30 个字符；
+# type 是 command（点了把 name 填进输入框，用户发出去就是 @机器人 提问）或 link（跳转，要写 link）。
+panels:
+  - key: group-main
+    scope: group
+    items:
+      - {name: "怎么开通", desc: "注册、开通、请求地址怎么填", type: command}
+      - {name: "Claude Code", desc: "Claude Code 怎么接", type: command}
+      - {name: "Codex怎么接", desc: "Codex CLI / Codex App 怎么接", type: command}
+      - {name: "常见报错", desc: "401、429、503 等报错是什么意思", type: command}
+      - {name: "怎么查余额", desc: "余额和用量在哪看", type: command}
+      - {name: "找人工客服", desc: "怎么联系群主或管理员", type: command}

@@ -11,11 +11,13 @@
   2. 验证消息或问答答案命中拒绝名单（`QQBOT_REJECT_KEYWORDS`）的，自动拒绝（理由「未通过审核」，不拉黑），即使同时填了正确的订单号；拒绝后私聊告诉群主。拒绝接口调用失败时，不会通过，而是转给群主审批。
   3. QQ 标了风险提示的，一律转给群主。
   4. 包含任一关键词（子串匹配，英文不区分大小写）的，自动通过。
-  5. 其余的私聊通知群主，群主回复「通过 N」或「拒绝 N」处理。
+  5. 其余的私聊通知群主。通知下面有「✅ 通过」「❌ 拒绝」两个按钮，点一下就审批；也可以回复「通过 N」或「拒绝 N」。没有按钮权限时只发文字通知。
+
+  机器人上线（启动、重连）后，会去拉一遍各群还没处理的入群申请，按上面的规则补审，离线期间的申请不会漏掉。已经通知过群主的申请不会重复通知。
 
   拒绝名单的匹配：先做 NFKC 归一化（全角转半角）再统一小写；纯数字项（QQ 号、手机号）要整段出现，前后不能紧挨数字，数字之间插空格、`-`、`.` 拆开写也能认出；其他项（邮箱等）按子串匹配。QQ 接口拿不到申请人的 QQ 号，只能匹配申请人自己写的内容。日志里只记命中项的序号，不记原文。
-- **新人欢迎**：有人入群后，机器人在群里 @ 新人，发一段欢迎语（防骗提醒和官方网址）。
-- **固定问答**：群成员 @机器人 提问时，机器人按人设回答：问它是谁、能做什么、官方网址、怎么举报等。人设规定了只能根据给定内容作答、不编造、不承诺退款，范围外的问题引导去找管理员或看官方文档。
+- **新人欢迎**：有人入群后，机器人在群里 @ 新人，发一段欢迎语（防骗提醒和官方网址），下面带快捷按钮：打开文档，或者一键提问（点了直接 @机器人 发出问题）。
+- **固定问答**：群成员 @机器人 提问时，机器人按人设回答：问它是谁、能做什么、官方网址、怎么举报等。人设规定了只能根据给定内容作答、不编造、不承诺退款，范围外的问题引导去找管理员或看官方文档。回答下面按关键词规则附 1～3 个「猜你想问」按钮，点了直接接着问（不额外调用模型）。
 - **安全设置**：
   - QQ 平台上的工具全部关闭（`platform_toolsets.qqbot: []`），机器人在 QQ 上只能聊天，不能执行命令、读写文件、上网。
   - 只在白名单里的群响应 @（`group_policy: allowlist`）。
@@ -51,17 +53,19 @@ Dockerfile                          基础镜像（digest 钉死）+ 本仓库�
 config/config.yaml                  受管 Hermes 配置模板：模型、工具集、群 ACL 结构、人设、斜杠命令权限
 config/qq_group_admin.yaml          受管群管理配置模板：欢迎语、关键词规则
 config/knowledge.md                 官方文档知识（精选问答 + 链接目录），启动时接进每个群的人设
+config/qq_menus.yaml                群快捷指令面板和私聊底部菜单（不进镜像，用 scripts/sync_qq_menus.py 同步）
 plugin/                             QQ 群管理插件（覆盖内置 platforms/qqbot）
 plugin/tests/                       插件单元测试
 docker/stage2-hook                  启动钩子
 docker/render_managed_config.py     配置渲染脚本
-docker/tests/                       渲染脚本单元测试
+docker/tests/                       渲染脚本、菜单同步脚本的单元测试
 deploy/docker-compose.yml           部署用 compose（镜像 tag 用 ${IMAGE_TAG}，不开端口）
 deploy/.env.example                 环境变量模板（只有变量名和说明）
 deploy/部署说明.md                   给运维看的部署、升级、回滚说明
 scripts/release.sh                          一条命令出包（支持 PLATFORM=linux/arm64|linux/amd64）
 scripts/deploy.sh                           本地打包 + SCP 一键发布到服务器（仅限有 SSH 权限的发布负责人）
 scripts/smoke_check.py                      冒烟测试时在容器里跑的检查
+scripts/sync_qq_menus.py                    把 config/qq_menus.yaml 同步到 QQ 开放平台
 ```
 
 ## 快速部署
@@ -108,13 +112,28 @@ docker compose up -d
   - 更新：照着文档改 `knowledge.md`。问答每条写成「问：… 答：…」，答案末尾附来源链接 `[页面标题](https://docs.lmuai.ai/cn/docs/...)`；只写文档里明确写着的内容；价格、额度、模型 ID 清单这类会变的东西不写进答案，只给页面链接。工具配置、开放 API 这两组页面只在「链接目录」里各写一行。
   - 控制篇幅：整个文件不超过 6000 个汉字（单元测试会检查）。它每次 @ 都随人设发给模型，越长越慢、越贵。
   - `knowledge.md` 缺失、为空，或人设里的 `{{KNOWLEDGE}}` 行被删掉、重复，渲染都会失败，容器拒绝启动（和缺 `.env` 变量一样）。不要在 `knowledge.md` 里写 `{{KNOWLEDGE}}`。
-- **欢迎语**：`config/qq_group_admin.yaml` 里的 `welcome_text`，开头会自动 @ 新人。
+- **欢迎语**：`config/qq_group_admin.yaml` 里的 `welcome_text`，开头会自动 @ 新人；下面的按钮是 `welcome_buttons`（最多 5 行、每行 5 个，每个是 `url` 跳转或 `command` 提问）。
+- **「猜你想问」**：`config/qq_group_admin.yaml` 里的 `followups`，每条规则是关键词加追问。按钮配置或追问规则写错时只是不带按钮，日志里有 WARNING，审批和欢迎照常。
 - **关键词、拒绝名单、群、群主**：不在仓库里，改服务器上的 `.env`（`QQBOT_APPROVE_KEYWORDS`、`QQBOT_REJECT_KEYWORDS`、`QQBOT_GROUP_OPENIDS`、`QQBOT_OWNER_OPENID`），然后 `docker compose up -d`，不用重新出包。
 - 模板里的 `model.default`、`model.base_url`、`owner_openid` 必须保持为空字符串，`custom_providers`、`allow_admin_from`、`group_allow_admin_from`、`group_allow_from`、`group_allowed_chats`、`groups`、`approve_keywords`、`reject_keywords` 必须保持为空列表，`model.api_key` 必须保持为 `${LLM_API_KEY}`。渲染脚本发现它们不符合模板要求会拒绝启动，以免有人把真实值提交进公开仓库。
 
 改完人设、知识或欢迎语后，先跑单元测试（`docker/tests` 会检查占位行和知识文件），提交，再用 `scripts/release.sh` 出新包，按部署说明的「升级」一节部署。直接改服务器上 `data/` 里的文件没用，每次启动都会被重新生成的版本覆盖。
 
 不要往配置里写密钥。需要密钥的地方用 `${环境变量名}` 引用（例如 `model.api_key: ${LLM_API_KEY}`），变量加到 `deploy/.env.example`，值由部署方填。
+
+## 指令面板和私聊菜单
+
+群里输入框 @机器人 时弹出的快捷指令面板、私聊窗口底部的菜单，写在 `config/qq_menus.yaml`。它们存在 QQ 开放平台上，不随镜像生效，改完要由有 AppID 和密钥的人手动同步一次：
+
+```bash
+python3 scripts/sync_qq_menus.py --env deploy/.env --dry-run   # 先看要改什么，不做修改
+python3 scripts/sync_qq_menus.py --env deploy/.env             # 只改有差异的部分，反复运行结果一样
+```
+
+- 需要 Python 3 和 PyYAML 或 ruamel.yaml。凭据从 `--env` 指定的 `.env` 读 `QQ_APP_ID`、`QQ_CLIENT_SECRET`，也可以用环境变量；脚本不会打印密钥和 access token。
+- 字数超限、链接不是 `https://` 等配置错误，脚本会用中文说明哪一项不对，不发任何请求。
+- 菜单整体覆盖（删掉 `menu` 这一段就不碰菜单）。面板只管脚本自己建的（备注是 `lingmou-qqbot:<key>`），在开放平台网页上手工建的不动。
+- 改菜单的接口每分钟最多 5 次，不要放进容器启动流程里。
 
 ## 出包
 
@@ -175,7 +194,8 @@ python -m pytest -q plugin/tests docker/tests
 - 机器人要被设为群管理员，否则收不到入群申请，也处理不了。
 - 打开「主动在群聊内发言」，否则发不了新人欢迎语。
 - 消息范围必须选「仅@机器人的消息」。选「全部消息」时，QQ 推送的是 `GROUP_MESSAGE_CREATE` 事件，内置适配器只处理 `GROUP_AT_MESSAGE_CREATE`，群消息会被丢掉，机器人在群里就不回复了。
-- 如果开放平台开了 IP 白名单，要把服务器的出口 IP 加进去，否则拿不到 access token，日志里会报 `Failed to get QQ Bot access token`。
+- 如果开放平台开了 IP 白名单，要把服务器的出口 IP 加进去。不在白名单时 access token 照样拿得到，但其他接口都返回 401「接口访问源IP不在白名单」，日志里报 `Failed to get QQ Bot gateway URL: ... 401 Unauthorized`，机器人连不上。
+- 访问 QQ 要直连。如果 `.env` 里设了 `HTTP_PROXY` / `HTTPS_PROXY`，同时加上 `NO_PROXY=.qq.com`：经代理时每次新建连接要多 1 秒多，点按钮后的回执太慢，QQ 会提示「请求第三方失败」。
 
 ## 安全说明
 
