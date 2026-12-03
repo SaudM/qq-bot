@@ -195,6 +195,18 @@ def test_bad_credentials_message(tmp_path):
     assert code == 1 and "换 access token 失败" in out.getvalue() and "wrong-secret" not in out.getvalue()
 
 
+def test_every_shipped_panel_command_has_an_alias():
+    """QQ sends a panel command as "/<name>"; the bot only understands it via command_aliases."""
+    group_admin = _find(HERE.parent / "templates" / "qq_group_admin.yaml",
+                        HERE.parents[1] / "config" / "qq_group_admin.yaml")
+    aliases = {"".join(str(k).lstrip("/").split()).lower()
+               for k in (sqm.load_yaml(group_admin).get("command_aliases") or {})}
+    _, panels = sqm.parse_config(sqm.load_yaml(SHIPPED))
+    commands = {"".join(item["name"].split()).lower()
+                for p in panels for item in p["panel"]["items"] if item["type"] == "command"}
+    assert commands and commands <= aliases, commands - aliases
+
+
 def test_missing_credentials(tmp_path, monkeypatch):
     monkeypatch.delenv("QQ_APP_ID", raising=False)
     monkeypatch.delenv("QQ_CLIENT_SECRET", raising=False)

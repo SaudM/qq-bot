@@ -819,6 +819,52 @@ def test_plain_send_without_followups_is_the_bundled_send():
         assert env.group_keyboards == [None]
 
 
+# ── Quick-command panel aliases (issue #10) ──
+
+ALIAS_YAML = """command_aliases:
+  "找人工客服": "怎么联系人工客服？"
+  "Claude Code": "Claude Code 怎么接？"
+"""
+
+
+def test_command_aliases():
+    aliases = ga.parse_command_aliases({"/找人工客服": "怎么联系人工客服？", "Claude Code": "怎么接？"})
+    assert ga.resolve_command_alias("/找人工客服", aliases) == "怎么联系人工客服？"
+    assert ga.resolve_command_alias(" /claude  code ", aliases) == "怎么接？"
+    assert ga.resolve_command_alias("找人工客服", aliases) is None  # not a command
+    assert ga.resolve_command_alias("/help", aliases) is None
+    for bad in (["x"], {"": "q"}, {"x": ""}):
+        try:
+            ga.parse_command_aliases(bad)
+        except ValueError:
+            continue
+        raise AssertionError(f"accepted: {bad}")
+
+
+def test_bad_aliases_only_drop_the_aliases(caplog):
+    with caplog.at_level(logging.WARNING):
+        cfg = ga.parse_config({"owner_openid": OWNER, "groups": [GROUP], "command_aliases": ["x"]})
+    assert cfg.command_aliases == () and cfg.active and "command_aliases ignored" in caplog.text
+
+
+def test_group_panel_command_becomes_its_question():
+    with tmpdir() as t:
+        env = _buttons_env(t, extra=ALIAS_YAML)
+        env.adapter._group_policy, env.adapter._group_allow_from = "allowlist", [GROUP]
+        for msg_id, text in (("a1", "/找人工客服"), ("a2", "/help"), ("a3", "普通问题")):
+            asyncio.run(env.adapter._handle_group_message(
+                {"id": msg_id, "group_openid": GROUP}, msg_id, text, {"member_openid": MEMBER}, ""))
+        assert [content for _, content, _ in env.ingested] == ["怎么联系人工客服？", "/help", "普通问题"]
+
+
+def test_private_panel_command_becomes_its_question():
+    with tmpdir() as t:
+        env = _buttons_env(t, extra=ALIAS_YAML)
+        env.adapter._dm_policy = "pairing"
+        env.c2c_message("/Claude Code", user=OTHER_USER)
+        assert [content for _, content, _ in env.ingested] == ["Claude Code 怎么接？"]
+
+
 def test_review_notice_and_welcome_never_get_followups():
     with tmpdir() as t:
         env = _buttons_env(t, extra=FOLLOWUPS_YAML, keywords=())

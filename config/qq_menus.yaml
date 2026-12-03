@@ -32,7 +32,8 @@ menu:
 # key：面板的标识，写进备注，改了 key 等于删旧面板、建新面板。scope：group（群聊）或 c2c（私聊）。
 # 面板对机器人所在的全部群（或全部私聊用户）生效。
 # 每项：name 最多 14 个字符；desc 是面板上显示的说明，最多 30 个字符；
-# type 是 command（点了把 name 填进输入框，用户发出去就是 @机器人 提问）或 link（跳转，要写 link）。
+# type 是 command 或 link（跳转，要写 link）。command 点了会发出「/name」，机器人靠 qq_group_admin.yaml 的
+# command_aliases 把它换成一句问题，所以每个 command 都要在那里加一行（单元测试会查），否则会回「不认识的命令」。
 panels:
   - key: group-main
     scope: group
