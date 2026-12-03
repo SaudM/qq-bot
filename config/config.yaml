@@ -8,21 +8,15 @@ agent:
   reasoning_effort: none
 _config_version: 51
 model:
-  default: deepseek-v4-flash
+  # 本节是模板：default、base_url 和下面的 custom_providers 在仓库里留空，容器每次启动时由启动钩子
+  # （docker/render_managed_config.py）按 .env 的 LLM_MODEL / LLM_BASE_URL / LLM_API_KEY / LLM_API_MODE
+  # （以及选填的 LLM_FALLBACK_*）填入；API Key 不写明文，运行时由 Hermes 展开 ${LLM_API_KEY}。
+  default: ""
   provider: custom
-  base_url: https://api.lmuai.com
-  api_key: ${HERMES_CUSTOM_API_LMUAI_COM_API_KEY}
+  base_url: ""
+  api_key: ${LLM_API_KEY}
   api_mode: chat_completions
-custom_providers:
-  - name: Api.lmuai.ai
-    base_url: https://api.lmuai.ai
-    key_env: HERMES_CUSTOM_API_LMUAI_AI_API_KEY
-    model: gpt-6-luna
-  - name: Api.lmuai.com
-    base_url: https://api.lmuai.com
-    key_env: HERMES_CUSTOM_API_LMUAI_COM_API_KEY
-    model: deepseek-v4-flash
-    api_mode: chat_completions
+custom_providers: []
 platform_toolsets:
   qqbot: []
 known_plugin_toolsets:

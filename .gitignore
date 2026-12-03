@@ -1,5 +1,11 @@
 dist/
 .env
+.env.*
+*.env
 !.env.example
+.deploy.env
+.deploy.env.*
+!.deploy.env.example
+.pytest_cache/
 __pycache__/
 *.pyc

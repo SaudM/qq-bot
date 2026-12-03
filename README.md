@@ -59,8 +59,9 @@ docker/tests/                       渲染脚本单元测试
 deploy/docker-compose.yml           部署用 compose（镜像 tag 用 ${IMAGE_TAG}，不开端口）
 deploy/.env.example                 环境变量模板（只有变量名和说明）
 deploy/部署说明.md                   给运维看的部署、升级、回滚说明
-scripts/release.sh                  一条命令出包
-scripts/smoke_check.py              冒烟测试时在容器里跑的检查
+scripts/release.sh                          一条命令出包（支持 PLATFORM=linux/arm64|linux/amd64）
+scripts/deploy.sh                           本地打包 + SCP 一键发布到服务器（仅限有 SSH 权限的发布负责人）
+scripts/smoke_check.py                      冒烟测试时在容器里跑的检查
 ```
 
 ## 快速部署
@@ -89,10 +90,16 @@ docker compose up -d
 | `QQBOT_OWNER_OPENID` | 是 | 群主 openid，只能一个：收审批通知、唯一能用全部斜杠命令的人 |
 | `QQBOT_APPROVE_KEYWORDS` | 是 | 入群自动通过的关键词，逗号分隔 |
 | `QQBOT_REJECT_KEYWORDS` | | 入群拒绝名单，逗号分隔（QQ 号、手机号、邮箱等），不填就是空名单 |
-| `HERMES_CUSTOM_API_LMUAI_COM_API_KEY` | 是 | 中转站 api.lmuai.com 的 API key（当前模型 deepseek-v4-flash 用） |
-| `HERMES_CUSTOM_API_LMUAI_AI_API_KEY` | | 中转站 api.lmuai.ai 的 API key（备用模型 gpt-6-luna 用） |
+| `LLM_BASE_URL` | 是 | 大模型接口地址（Base URL，例如 `https://api.lmuai.com`） |
+| `LLM_MODEL` | 是 | 大模型名称（例如 `deepseek-v4-flash`） |
+| `LLM_API_KEY` | 是 | 大模型 API Key |
+| `LLM_API_MODE` | | 接口模式，默认 `chat_completions` |
+| `LLM_FALLBACK_BASE_URL` | | 备用大模型接口地址（启用备用模型时与下两项同时填写） |
+| `LLM_FALLBACK_MODEL` | | 备用大模型名称（例如 `gpt-6-luna`） |
+| `LLM_FALLBACK_API_KEY` | | 备用大模型 API Key |
+| `LLM_FALLBACK_API_MODE` | | 备用大模型接口模式（选填） |
 
-`QQBOT_GROUP_OPENIDS`、`QQBOT_OWNER_OPENID`、`QQBOT_APPROVE_KEYWORDS` 三项缺任何一项，容器拒绝启动；`QQBOT_REJECT_KEYWORDS` 选填，不填不影响启动。`.env` 放在 `docker-compose.yml` 旁边，通过 compose 的 `env_file` 进容器；不要把这些变量写进数据目录里的 `data/.env`，那里的同名变量优先级更高，会让部署目录 `.env` 里的修改不生效。
+`QQBOT_GROUP_OPENIDS`、`QQBOT_OWNER_OPENID`、`QQBOT_APPROVE_KEYWORDS`、`LLM_BASE_URL`、`LLM_MODEL`、`LLM_API_KEY` 六项缺任何一项，容器拒绝启动；`QQBOT_REJECT_KEYWORDS` 与 `LLM_FALLBACK_*` 选填，不填不影响启动。`.env` 放在 `docker-compose.yml` 旁边，通过 compose 的 `env_file` 进容器；不要把这些变量写进数据目录里的 `data/.env`，那里的同名变量优先级更高，会让部署目录 `.env` 里的修改不生效。
 
 ## 怎么改人设、欢迎语、关键词
 
@@ -103,19 +110,38 @@ docker compose up -d
   - `knowledge.md` 缺失、为空，或人设里的 `{{KNOWLEDGE}}` 行被删掉、重复，渲染都会失败，容器拒绝启动（和缺 `.env` 变量一样）。不要在 `knowledge.md` 里写 `{{KNOWLEDGE}}`。
 - **欢迎语**：`config/qq_group_admin.yaml` 里的 `welcome_text`，开头会自动 @ 新人。
 - **关键词、拒绝名单、群、群主**：不在仓库里，改服务器上的 `.env`（`QQBOT_APPROVE_KEYWORDS`、`QQBOT_REJECT_KEYWORDS`、`QQBOT_GROUP_OPENIDS`、`QQBOT_OWNER_OPENID`），然后 `docker compose up -d`，不用重新出包。
-- 模板里的 `allow_admin_from`、`group_allow_admin_from`、`group_allow_from`、`group_allowed_chats`、`groups`、`approve_keywords`、`reject_keywords` 必须保持为空列表，`owner_openid` 必须保持为空字符串。渲染脚本发现它们不为空会拒绝启动，以免有人把真实值提交进公开仓库。
+- 模板里的 `model.default`、`model.base_url`、`owner_openid` 必须保持为空字符串，`custom_providers`、`allow_admin_from`、`group_allow_admin_from`、`group_allow_from`、`group_allowed_chats`、`groups`、`approve_keywords`、`reject_keywords` 必须保持为空列表，`model.api_key` 必须保持为 `${LLM_API_KEY}`。渲染脚本发现它们不符合模板要求会拒绝启动，以免有人把真实值提交进公开仓库。
 
 改完人设、知识或欢迎语后，先跑单元测试（`docker/tests` 会检查占位行和知识文件），提交，再用 `scripts/release.sh` 出新包，按部署说明的「升级」一节部署。直接改服务器上 `data/` 里的文件没用，每次启动都会被重新生成的版本覆盖。
 
-不要往配置里写密钥。需要密钥的地方用 `${环境变量名}` 引用（例如 `model.api_key: ${HERMES_CUSTOM_API_LMUAI_COM_API_KEY}`），变量加到 `deploy/.env.example`，值由部署方填。
+不要往配置里写密钥。需要密钥的地方用 `${环境变量名}` 引用（例如 `model.api_key: ${LLM_API_KEY}`），变量加到 `deploy/.env.example`，值由部署方填。
 
 ## 出包
 
 ```bash
-scripts/release.sh
+scripts/release.sh                      # 默认构建 linux/arm64
+PLATFORM=linux/amd64 scripts/release.sh # 构建 linux/amd64
 ```
 
-要求：工作区没有未提交的改动（只打 `HEAD`）；本机 Docker 能构建 `linux/arm64`；能访问 Docker Hub 和 PyPI。
+### 一键本地打包 + SCP 发布到服务器
+
+采用「**开发与发布权限分离**」流程：
+- **普通开发人员**：只需修改代码/人设/知识库后正常 `git commit && git push`，不需要服务器权限，也无法触发发布。
+- **发布负责人**（已配置目标服务器 SSH 公钥）：
+  1. 在本机仓库根目录创建 `.deploy.env`（已被 `.gitignore` 忽略，绝不入库）：
+     ```bash
+     cp deploy/.deploy.env.example .deploy.env && chmod 600 .deploy.env && vi .deploy.env
+     ```
+  2. 执行发布：
+     ```bash
+     scripts/deploy.sh --dry-run              # 首次先测 SSH 权限、远端 Docker 与服务器架构
+     scripts/deploy.sh --pull                 # 拉取最新提交 → 按远端架构构建测试 → SCP 上传 → 远端升级验收
+     scripts/deploy.sh --rollback <IMAGE_TAG> # 一键回滚到历史版本
+     ```
+
+脚本在构建前会先以 SSH 密钥模式（`BatchMode=yes`）校验服务器权限，无权限者立即失败退出；自动按服务器架构（`amd64`/`arm64`）打包、校验 SHA256、通过容器备份 `data/` 并保留 `.env` 不被覆盖。
+
+要求：工作区没有未提交的改动（只打 `HEAD`）；本机 Docker 能构建目标架构；能访问 Docker Hub 和 PyPI。
 
 脚本依次做：
 
