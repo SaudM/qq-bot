@@ -35,3 +35,21 @@ welcome_text: |
 
   📢 发现可疑账号，请 @管理员 举报
   💬 有问题请 @我
+
+# 欢迎语下面的按钮（选填，删掉这一段就不带按钮）。最多 5 行，每行最多 5 个。
+# 每个按钮写 label 加 url（打开链接，只能是 https://）或 command（点了直接在群里 @机器人 发出这句话）。
+# 格式不对时只是不带按钮，欢迎语照发，日志里有 WARNING 说明哪个按钮不对。
+# 机器人没开通按钮权限时，也会自动改发不带按钮的欢迎语。
+welcome_buttons:
+  - - label: "📖 快速开始"
+      url: "https://docs.lmuai.ai/cn/docs/guide/getting-started"
+    - label: "🔧 Claude Code 配置"
+      url: "https://docs.lmuai.ai/cn/docs/tools/claude-code"
+    - label: "❗ 报错速查"
+      url: "https://docs.lmuai.ai/cn/docs/guide/errors"
+  - - label: "Claude Code 怎么接"
+      command: "Claude Code 怎么接？"
+    - label: "报 401/429 怎么办"
+      command: "报 401 或 429 是什么意思，怎么办？"
+    - label: "怎么查余额"
+      command: "怎么查余额和用量？"

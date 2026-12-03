@@ -121,8 +121,13 @@ class Env:
         async def post_message(path, body):
             self.posts.append((path, body))
 
+        self.group_keyboards, self.group_keyboard_error = [], None
+
         async def send_group(group_openid, content, reply_to=None, keyboard=None):
+            if keyboard is not None and self.group_keyboard_error is not None:
+                raise self.group_keyboard_error
             self.group_sends.append((group_openid, content, reply_to))
+            self.group_keyboards.append(keyboard.to_dict() if keyboard is not None else None)
 
         self.api_calls = []
         self.join_lists = {}  # group_openid -> list of pages (dicts) or an Exception
@@ -578,6 +583,99 @@ def test_dispatch_routes_group_member_events_and_keeps_seq():
         asyncio.run(run())
         assert env.adapter._last_seq == 42
         assert len(env.group_sends) == 1
+
+
+# ── Welcome buttons (issue #4) ──
+
+BUTTONS_YAML = """welcome_buttons:
+  - - label: "📖 快速开始"
+      url: "https://docs.example.invalid/start"
+    - label: "❗ 报错速查"
+      url: "https://docs.example.invalid/errors"
+  - - label: "Claude Code 怎么接"
+      command: "Claude Code 怎么接？"
+"""
+
+
+def _buttons_env(t, extra=BUTTONS_YAML, **kwargs):
+    env = Env(Path(t), **kwargs)
+    with open(env.config_path, "a", encoding="utf-8") as fh:
+        fh.write(extra)
+    return env
+
+
+def _parse_buttons(rows):
+    return ga.parse_welcome_buttons(rows)
+
+
+def test_welcome_buttons_parse_and_keyboard_shape():
+    with tmpdir() as t:
+        env = _buttons_env(t)
+        env.event("GROUP_MEMBER_ADD", {"group_openid": GROUP, "member_openid": MEMBER})
+        [(group, text, reply_to)] = env.group_sends
+        assert group == GROUP and reply_to is None and text.endswith(WELCOME)
+        [kb] = env.group_keyboards
+        rows = kb["content"]["rows"]
+        assert [[b["render_data"]["label"] for b in r["buttons"]] for r in rows] == [
+            ["📖 快速开始", "❗ 报错速查"], ["Claude Code 怎么接"]]
+        link, cmd = rows[0]["buttons"][0]["action"], rows[1]["buttons"][0]["action"]
+        assert (link["type"], link["data"], link["permission"]) == (0, "https://docs.example.invalid/start", {"type": 2})
+        assert "enter" not in link
+        assert (cmd["type"], cmd["data"], cmd["enter"], cmd["permission"]) == (2, "Claude Code 怎么接？", True, {"type": 2})
+        ids = [b["id"] for r in rows for b in r["buttons"]]
+        assert len(set(ids)) == len(ids)
+
+
+def test_no_welcome_buttons_sends_exactly_as_before():
+    with tmpdir() as t:
+        env = Env(Path(t))
+        env.event("GROUP_MEMBER_ADD", {"group_openid": GROUP, "member_openid": MEMBER})
+        assert env.group_keyboards == [None] and len(env.group_sends) == 1
+
+
+def test_welcome_buttons_failure_falls_back_to_plain_welcome(caplog):
+    with tmpdir() as t:
+        env = _buttons_env(t)
+        env.group_keyboard_error = RuntimeError("QQ Bot API error [400] 无按钮权限")
+        with caplog.at_level(logging.WARNING):
+            env.event("GROUP_MEMBER_ADD", {"group_openid": GROUP, "member_openid": MEMBER})
+        assert env.group_keyboards == [None] and env.group_sends[0][1].endswith(WELCOME)
+        assert "sending without buttons" in caplog.text
+
+
+def test_welcome_buttons_validation_rejects_bad_shapes():
+    ok = {"label": "a", "url": "https://x.invalid"}
+    bad = {
+        "too many rows": [[ok]] * 6,
+        "too many in a row": [[ok] * 6],
+        "http link": [[{"label": "a", "url": "http://x.invalid"}]],
+        "not a link": [[{"label": "a", "url": "javascript:alert(1)"}]],
+        "both url and command": [[{"label": "a", "url": "https://x.invalid", "command": "hi"}]],
+        "neither": [[{"label": "a"}]],
+        "empty command": [[{"label": "a", "command": "  "}]],
+        "no label": [[{"url": "https://x.invalid"}]],
+        "empty row": [[]],
+        "row not a list": [ok],
+        "not a list": {"a": 1},
+    }
+    for name, rows in bad.items():
+        try:
+            _parse_buttons(rows)
+        except ValueError:
+            continue
+        raise AssertionError(f"accepted: {name}")
+    assert _parse_buttons([[ok] * 5] * 5)[4][4] == ga.WelcomeButton("a", url="https://x.invalid")
+    assert _parse_buttons(None) == ()
+
+
+def test_invalid_welcome_buttons_only_drop_the_buttons(caplog):
+    with tmpdir() as t:
+        env = _buttons_env(t, extra='welcome_buttons:\n  - - label: "x"\n      url: "http://insecure.invalid"\n')
+        with caplog.at_level(logging.WARNING):
+            env.event("GROUP_MEMBER_ADD", {"group_openid": GROUP, "member_openid": MEMBER})
+        assert env.group_keyboards == [None] and len(env.group_sends) == 1
+        assert "row 1 button 1 url must be an https:// link" in caplog.text
+        assert env.adapter._ga_config().active  # review keeps working
 
 
 # ── Review buttons on the owner notice (issue #2) ──

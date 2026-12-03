@@ -36,12 +36,21 @@ _OWNER_OPS = {"通过": "approve", "拒绝": "decline"}
 
 
 @dataclass(frozen=True)
+class WelcomeButton:
+    """One button under the welcome message: opens *url*, or sends *command* as an @-question."""
+    label: str
+    url: str = ""
+    command: str = ""
+
+
+@dataclass(frozen=True)
 class GroupAdminConfig:
     owner_openid: str = ""
     groups: frozenset = frozenset()
     approve_keywords: tuple = ()
     reject_keywords: tuple = ()
     welcome_text: str = ""
+    welcome_buttons: tuple = ()  # rows (tuples) of WelcomeButton
 
     @property
     def active(self) -> bool:
@@ -63,8 +72,73 @@ def _str_list(raw: Any, name: str) -> list:
     return [str(item).strip() for item in raw if item is not None and str(item).strip()]
 
 
+# QQ keyboard limits: at most 5 rows of at most 5 buttons.
+MAX_BUTTON_ROWS = 5
+MAX_BUTTONS_PER_ROW = 5
+
+
+def parse_welcome_buttons(raw: Any) -> tuple:
+    """``welcome_buttons``: a list of rows, each a list of ``{label, url}`` or ``{label, command}``.
+    Raises ValueError (message says which button) on anything else."""
+    if raw is None:
+        return ()
+    if not isinstance(raw, list):
+        raise ValueError("welcome_buttons must be a list of rows")
+    if len(raw) > MAX_BUTTON_ROWS:
+        raise ValueError(f"welcome_buttons has {len(raw)} rows, at most {MAX_BUTTON_ROWS}")
+    rows = []
+    for r, row in enumerate(raw, 1):
+        if not isinstance(row, list) or not row:
+            raise ValueError(f"welcome_buttons row {r} must be a non-empty list of buttons")
+        if len(row) > MAX_BUTTONS_PER_ROW:
+            raise ValueError(f"welcome_buttons row {r} has {len(row)} buttons, at most {MAX_BUTTONS_PER_ROW}")
+        buttons = []
+        for b, item in enumerate(row, 1):
+            where = f"welcome_buttons row {r} button {b}"
+            if not isinstance(item, dict):
+                raise ValueError(f"{where} must be a mapping with label and url or command")
+            label = str(item.get("label") or "").strip()
+            url = str(item.get("url") or "").strip()
+            command = str(item.get("command") or "").strip()
+            if not label:
+                raise ValueError(f"{where} has no label")
+            if bool(url) == bool(command):
+                raise ValueError(f"{where} needs exactly one of url or command")
+            if url and (not url.startswith("https://") or any(c.isspace() for c in url)):
+                raise ValueError(f"{where} url must be an https:// link")
+            buttons.append(WelcomeButton(label=label, url=url, command=command))
+        rows.append(tuple(buttons))
+    return tuple(rows)
+
+
+def welcome_keyboard(rows) -> dict:
+    """QQ ``keyboard`` payload for the welcome buttons: link buttons (action type 0) and command
+    buttons (type 2, ``enter``: sent at once, as an @-message to the bot). Everyone may click."""
+    content_rows = []
+    for r, row in enumerate(rows):
+        buttons = []
+        for b, button in enumerate(row):
+            action: dict[str, Any] = {
+                "type": 0 if button.url else 2,
+                "permission": {"type": 2},
+                "data": button.url or button.command,
+                "unsupport_tips": "当前 QQ 版本不支持此按钮，请升级 QQ",
+            }
+            if button.command:
+                action["enter"] = True
+            buttons.append({
+                "id": f"welcome-{r}-{b}",
+                "render_data": {"label": button.label, "visited_label": button.label,
+                                "style": 1 if button.url else 0},
+                "action": action,
+            })
+        content_rows.append({"buttons": buttons})
+    return {"content": {"rows": content_rows}}
+
+
 def parse_config(data: Any) -> GroupAdminConfig:
-    """Build a config from the parsed YAML mapping; raises ValueError on a wrong shape."""
+    """Build a config from the parsed YAML mapping; raises ValueError on a wrong shape. A bad
+    ``welcome_buttons`` only drops the buttons (logged), so review and welcome keep working."""
     if data is None:
         return EMPTY_CONFIG
     if not isinstance(data, dict):
@@ -72,7 +146,13 @@ def parse_config(data: Any) -> GroupAdminConfig:
     welcome = data.get("welcome_text") or ""
     if not isinstance(welcome, str):
         raise ValueError("welcome_text must be a string")
+    try:
+        welcome_buttons = parse_welcome_buttons(data.get("welcome_buttons"))
+    except ValueError as exc:
+        logger.warning("QQ group admin: welcome_buttons ignored, welcome goes out without buttons: %s", exc)
+        welcome_buttons = ()
     return GroupAdminConfig(
+        welcome_buttons=welcome_buttons,
         owner_openid=str(data.get("owner_openid") or "").strip(),
         groups=frozenset(_str_list(data.get("groups"), "groups")),
         approve_keywords=tuple(_str_list(data.get("approve_keywords"), "approve_keywords")),
@@ -107,9 +187,10 @@ class ConfigFile:
             with open(self.path, encoding="utf-8-sig") as fh:
                 self._config = parse_config(fast_safe_load(fh))
             logger.info(
-                "QQ group admin: config loaded from %s (active=%s, groups=%d, keywords=%d, rejects=%d)",
+                "QQ group admin: config loaded from %s (active=%s, groups=%d, keywords=%d, rejects=%d, "
+                "welcome_button_rows=%d)",
                 self.path, self._config.active, len(self._config.groups), len(self._config.approve_keywords),
-                len(self._config.reject_keywords))
+                len(self._config.reject_keywords), len(self._config.welcome_buttons))
         except Exception as exc:
             logger.warning("QQ group admin: invalid config %s (%s); review/welcome inactive", self.path, exc)
             self._config = EMPTY_CONFIG

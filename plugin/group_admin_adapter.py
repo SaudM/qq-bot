@@ -39,6 +39,16 @@ INTERACTION_OK, INTERACTION_NO_PERMISSION = 0, 4
 _OPENID_RE = re.compile(r"^[A-Za-z0-9_-]+$")
 
 
+class _Keyboard:
+    """A ready ``keyboard`` dict in the shape the bundled senders expect (``.to_dict()``)."""
+
+    def __init__(self, payload: dict):
+        self._payload = payload
+
+    def to_dict(self) -> dict:
+        return self._payload
+
+
 class GroupAdminQQAdapter(QQAdapter):
     """Bundled QQAdapter + GROUP_MEMBER_EVENT handling (config: ~/.hermes/qq_group_admin.yaml)."""
 
@@ -318,6 +328,16 @@ class GroupAdminQQAdapter(QQAdapter):
         if self._markdown_support and _OPENID_RE.match(member_openid):
             # Group @-mention syntax works in markdown messages only (QQ docs: 文本交互).
             text = f'<qqbot-at-user id="{member_openid}" /> {text}'
+        if cfg.welcome_buttons:
+            try:
+                await self._send_group_text(group_openid, text,  # active message: no msg_id
+                                            keyboard=_Keyboard(ga.welcome_keyboard(cfg.welcome_buttons)))
+                logger.info("[%s] Welcome with buttons sent: group_openid=%s member_openid=%s",
+                            self._log_tag, group_openid, member_openid)
+                return
+            except Exception as exc:  # e.g. custom buttons not enabled for this bot
+                logger.warning("[%s] Welcome with buttons to group_openid=%s failed (%s); sending without buttons",
+                               self._log_tag, group_openid, exc)
         try:
             await self._send_group_text(group_openid, text)  # active message: no msg_id
             logger.info("[%s] Welcome sent: group_openid=%s member_openid=%s",
