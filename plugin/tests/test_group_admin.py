@@ -106,8 +106,20 @@ class Env:
         async def auth_headers():
             return {"Authorization": "QQBot test"}
 
+        self.keyboards, self.keyboard_error = [], None  # keyboard per c2c send; raise when set
+        self.acks, self.posts = [], []
+
         async def send_c2c(openid, content, reply_to=None, keyboard=None):
+            if keyboard is not None and self.keyboard_error is not None:
+                raise self.keyboard_error
             self.c2c.append((openid, content, reply_to))
+            self.keyboards.append(keyboard)
+
+        async def ack(interaction_id, code=0):
+            self.acks.append((interaction_id, code))
+
+        async def post_message(path, body):
+            self.posts.append((path, body))
 
         async def send_group(group_openid, content, reply_to=None, keyboard=None):
             self.group_sends.append((group_openid, content, reply_to))
@@ -131,6 +143,7 @@ class Env:
 
         a._auth_headers, a._send_c2c_text, a._send_group_text = auth_headers, send_c2c, send_group
         a._api_request, a._ingest = api_request, ingest
+        a._acknowledge_interaction, a._post_message = ack, post_message
 
     def make_adapter(self):
         return gaa.GroupAdminQQAdapter(
@@ -565,6 +578,147 @@ def test_dispatch_routes_group_member_events_and_keeps_seq():
         asyncio.run(run())
         assert env.adapter._last_seq == 42
         assert len(env.group_sends) == 1
+
+
+# ── Review buttons on the owner notice (issue #2) ──
+
+def _click(env, data, *, operator=OWNER, scene_code=2, interaction_id=None):
+    d = {"id": interaction_id or f"itx-{time.monotonic_ns()}", "chat_type": scene_code,
+         "data": {"type": 11, "resolved": {"button_data": data, "button_id": "x"}}}
+    d["_ga_event_id"] = f"INTERACTION_CREATE:{d['id']}"  # set by _dispatch_payload from the packet id
+    if scene_code == 2:
+        d["user_openid"] = operator
+    else:
+        d.update(group_openid=GROUP, group_member_openid=operator)
+    asyncio.run(env.adapter._on_interaction(d))
+    return d["id"]
+
+
+def test_button_data_round_trip_and_rejects_other_data():
+    assert ga.parse_button_data(ga.button_data("approve", 7)) == ga.OwnerCommand("approve", "通过", 7)
+    assert ga.parse_button_data("ga:decline:12") == ga.OwnerCommand("decline", "拒绝", 12)
+    for bad in ("", "ga:approve:", "ga:approve:1x", "ga:kick:1", "approve:agent:main:x:allow-once"):
+        assert ga.parse_button_data(bad) is None, bad
+
+
+def test_owner_notice_carries_approve_and_decline_buttons():
+    with tmpdir() as t:
+        env = Env(Path(t), keywords=())
+        env.event("GROUP_JOIN_REQUEST", join_request())
+        [kb] = env.keyboards
+        [row] = kb.to_dict()["content"]["rows"]
+        assert [(b["render_data"]["label"], b["action"]["type"], b["action"]["data"]) for b in row["buttons"]] == [
+            ("✅ 通过", 1, "ga:approve:1"), ("❌ 拒绝", 1, "ga:decline:1")]
+        assert env.c2c[0][1].splitlines()[-1] == "回复：通过 1 / 拒绝 1"  # text command still offered
+
+
+def test_owner_notice_falls_back_to_plain_text_when_buttons_fail(caplog):
+    with tmpdir() as t:
+        env = Env(Path(t), keywords=())
+        env.keyboard_error = RuntimeError("QQ Bot API error [400] no permission for keyboard")
+        with caplog.at_level(logging.WARNING):
+            env.event("GROUP_JOIN_REQUEST", join_request())
+        assert len(env.c2c) == 1 and env.keyboards == [None] and "编号：1" in env.c2c[0][1]
+        assert "sending plain text" in caplog.text
+
+
+def test_owner_click_acks_first_then_reviews_and_replies_passively():
+    with tmpdir() as t:
+        env = _env_with_pending(Path(t))
+        order = []
+        ack, review = env.adapter._acknowledge_interaction, env.adapter._ga_review
+
+        async def ack_logged(i, code=0):
+            order.append("ack")
+            await ack(i, code)
+
+        async def review_logged(*args, **kwargs):
+            order.append("review")
+            await review(*args, **kwargs)
+
+        env.adapter._acknowledge_interaction, env.adapter._ga_review = ack_logged, review_logged
+        iid = _click(env, "ga:approve:1")
+        assert order == ["ack", "review"] and env.acks == [(iid, 0)]
+        [call] = env.http.calls
+        assert call["json"]["op"] == "approve" and env.adapter._ga_pending.numbers() == []
+        [(path, body)] = env.posts
+        assert path == f"/v2/users/{OWNER}/messages" and body["event_id"] == f"INTERACTION_CREATE:{iid}"
+        assert "已通过 1" in body["markdown"]["content"]
+
+
+def test_owner_click_decline_does_not_blacklist():
+    with tmpdir() as t:
+        env = _env_with_pending(Path(t))
+        _click(env, "ga:decline:1")
+        assert env.http.calls[0]["json"] == {"op": "decline", "join_request_id": "JRID-1"}
+
+
+def test_non_owner_or_group_click_refused_with_code_4():
+    with tmpdir() as t:
+        env = _env_with_pending(Path(t))
+        a = _click(env, "ga:approve:1", operator=OTHER_USER)
+        b = _click(env, "ga:approve:1", operator=OWNER, scene_code=1)  # same openid, but from a group
+        assert env.acks == [(a, 4), (b, 4)]
+        assert env.http.calls == [] and env.posts == [] and env.adapter._ga_pending.numbers() == [1]
+
+
+def test_repeated_click_is_idempotent():
+    with tmpdir() as t:
+        env = _env_with_pending(Path(t))
+        first = _click(env, "ga:approve:1")
+        _click(env, "ga:approve:1", interaction_id=first)  # same interaction delivered twice
+        _click(env, "ga:decline:1")  # the other button, after it was handled
+        assert len(env.http.calls) == 1 and [code for _, code in env.acks] == [0, 0]
+        assert "可能已处理" in env.posts[-1][1]["markdown"]["content"]
+
+
+def test_click_review_failure_is_reported_and_kept_pending():
+    with tmpdir() as t:
+        env = _env_with_pending(Path(t), http_status=500)
+        _click(env, "ga:approve:1")
+        assert "失败" in env.posts[0][1]["markdown"]["content"] and env.adapter._ga_pending.numbers() == [1]
+
+
+def test_passive_click_reply_failure_falls_back_to_active_message():
+    with tmpdir() as t:
+        env = _env_with_pending(Path(t))
+
+        async def failing_post(path, body):
+            raise RuntimeError("QQ Bot API error [400]")
+
+        env.adapter._post_message = failing_post
+        _click(env, "ga:approve:1")
+        assert env.c2c[-1][0] == OWNER and "已通过 1" in env.c2c[-1][1]
+
+
+def test_dispatch_passes_packet_event_id_to_click_handler():
+    with tmpdir() as t:
+        env = _env_with_pending(Path(t))
+
+        async def run():
+            env.adapter._dispatch_payload({
+                "op": 0, "t": "INTERACTION_CREATE", "s": 9, "id": "INTERACTION_CREATE:pkt-1",
+                "d": {"id": "itx-1", "chat_type": 2, "user_openid": OWNER,
+                      "data": {"type": 11, "resolved": {"button_data": "ga:approve:1"}}}})
+            for _ in range(10):
+                await asyncio.sleep(0)
+
+        asyncio.run(run())
+        assert env.acks == [("itx-1", 0)]
+        assert env.posts[0][1]["event_id"] == "INTERACTION_CREATE:pkt-1"
+
+
+def test_other_button_clicks_go_to_bundled_handler():
+    with tmpdir() as t:
+        env = Env(Path(t))
+        seen = []
+
+        async def bundled(event):
+            seen.append(event.button_data)
+
+        env.adapter.set_interaction_callback(bundled)
+        _click(env, "update_prompt:y")
+        assert seen == ["update_prompt:y"] and env.http.calls == []
 
 
 # ── Startup sync of join requests filed while offline (issue #3) ──

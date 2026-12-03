@@ -214,6 +214,25 @@ def parse_owner_command(text: str) -> Optional[OwnerCommand]:
     return OwnerCommand(op=_OWNER_OPS[word], word=word, number=int(match.group(2)))
 
 
+# Buttons on the owner notice (issue #2): callback data "ga:approve:3" / "ga:decline:3".
+BUTTON_PREFIX = "ga:"
+_BUTTON_DATA_RE = re.compile(r"^ga:(approve|decline):([0-9]+)$")
+_OP_WORDS = {op: word for word, op in _OWNER_OPS.items()}
+
+
+def button_data(op: str, number: int) -> str:
+    return f"{BUTTON_PREFIX}{op}:{int(number)}"
+
+
+def parse_button_data(data: str) -> Optional[OwnerCommand]:
+    """The same command a "通过 N" / "拒绝 N" reply would give, or None for anything else."""
+    match = _BUTTON_DATA_RE.match(str(data or ""))
+    if not match:
+        return None
+    op = match.group(1)
+    return OwnerCommand(op=op, word=_OP_WORDS[op], number=int(match.group(2)))
+
+
 # ── Notification text ──
 
 def format_reject_notice(entry: dict, item: str, group_label: str) -> str:

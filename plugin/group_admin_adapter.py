@@ -7,7 +7,9 @@ adapter unchanged. Hooks used, none of which copy bundled logic:
   GROUP_MEMBER_ADD to the handlers below; on READY / RESUMED, fetch the join requests filed while
   offline (``join_request_list``) and run them through the same handler;
 - ``_handle_group_message``: log the group_openid of @-messages the group ACL drops;
-- ``_handle_c2c_message``: take the owner's "通过 N" / "拒绝 N" before the agent sees it.
+- ``_handle_c2c_message``: take the owner's "通过 N" / "拒绝 N" before the agent sees it;
+- ``_on_interaction``: take clicks on the owner notice's 通过 / 拒绝 buttons (``ga:...`` data); every
+  other click goes to the bundled handler unchanged.
 """
 
 from __future__ import annotations
@@ -15,18 +17,25 @@ from __future__ import annotations
 import asyncio
 import logging
 import re
+import time
 from pathlib import Path
 from typing import Any, Optional
 from urllib.parse import quote
 
 from plugins.platforms.qqbot.adapter import QQAdapter
 from plugins.platforms.qqbot.constants import API_BASE, DEFAULT_API_TIMEOUT
+from plugins.platforms.qqbot.keyboards import (
+    InlineKeyboard, KeyboardButton, KeyboardButtonAction, KeyboardButtonRenderData, KeyboardContent,
+    KeyboardRow, parse_interaction_event,
+)
 
 from . import group_admin as ga
 
 logger = logging.getLogger(__name__)
 
 GROUP_MEMBER_EVENT_INTENT = 1 << 24
+# PUT /interactions/{id} result codes (QQ: 0 成功, 4 没有权限).
+INTERACTION_OK, INTERACTION_NO_PERMISSION = 0, 4
 _OPENID_RE = re.compile(r"^[A-Za-z0-9_-]+$")
 
 
@@ -65,6 +74,11 @@ class GroupAdminQQAdapter(QQAdapter):
         return await super()._send_ws_auth(name, payload, sent_msg, *log_args)
 
     def _dispatch_payload(self, payload: dict[str, Any]) -> None:
+        d = payload.get("d")
+        if payload.get("t") == "INTERACTION_CREATE" and isinstance(d, dict):
+            # A passive reply to a click needs the packet's event id, not d["id"] (the interaction id).
+            d.setdefault("_ga_event_id", str(payload.get("id") or ""))
+            d.setdefault("_ga_received", time.monotonic())
         super()._dispatch_payload(payload)  # seq tracking, READY, messages; ours log "Unhandled" at DEBUG there
         event_type = payload.get("t")
         if payload.get("op") != 0:
@@ -265,9 +279,26 @@ class GroupAdminQQAdapter(QQAdapter):
                     self._log_tag, number, reason, "new" if is_new else "re-applied, same number",
                     entry["group_openid"], entry["member_openid"])
         try:
+            await self._send_c2c_text(cfg.owner_openid, text, keyboard=self._ga_review_keyboard(number))
+            return
+        except Exception as exc:  # e.g. custom buttons not enabled for this bot
+            logger.warning("[%s] Join request #%d notice with buttons failed (%s); sending plain text",
+                           self._log_tag, number, exc)
+        try:
             await self._send_c2c_text(cfg.owner_openid, text)
         except Exception as exc:
             logger.warning("[%s] Could not notify owner about join request #%d: %s", self._log_tag, number, exc)
+
+    @staticmethod
+    def _ga_review_keyboard(number: int) -> InlineKeyboard:
+        """[✅ 通过] [❌ 拒绝]: callback buttons in one group (a click greys the other), one click each."""
+        def button(op: str, label: str, visited: str, style: int) -> KeyboardButton:
+            return KeyboardButton(
+                id=op, group_id=f"ga-{number}", render_data=KeyboardButtonRenderData(label, visited, style),
+                action=KeyboardButtonAction(type=1, data=ga.button_data(op, number)))
+        row = KeyboardRow(buttons=[button("approve", "✅ 通过", "已通过", 1),
+                                   button("decline", "❌ 拒绝", "已拒绝", 0)])
+        return InlineKeyboard(content=KeyboardContent(rows=[row]))
 
     async def _ga_on_member_add(self, d: dict) -> None:
         group_openid = str(d.get("group_openid") or "")
@@ -299,6 +330,65 @@ class GroupAdminQQAdapter(QQAdapter):
     async def _ga_run_owner_command(self, command: ga.OwnerCommand, owner_openid: str, msg_id: str) -> None:
         logger.info("[%s] Owner command intercepted (not sent to agent): %s %d",
                     self._log_tag, command.word, command.number)
+        reply = await self._ga_execute_owner_command(command)
+        try:
+            await self._send_c2c_text(owner_openid, reply, reply_to=msg_id)
+        except Exception as exc:
+            logger.warning("[%s] Could not reply to owner: %s", self._log_tag, exc)
+
+    async def _on_interaction(self, d: Any) -> None:
+        """Clicks on our review buttons are handled here; all others go to the bundled handler."""
+        try:
+            event = parse_interaction_event(d) if isinstance(d, dict) else None
+        except Exception:
+            event = None
+        if event is None or not event.button_data.startswith(ga.BUTTON_PREFIX):
+            await super()._on_interaction(d)
+            return
+        if not event.id or self._dedup.is_duplicate(f"group-admin-click:{event.id}"):
+            return
+        command = ga.parse_button_data(event.button_data)
+        cfg = self._ga_config()
+        operator = event.operator_openid
+        allowed = (command is not None and cfg.active and event.scene == "c2c" and bool(operator)
+                   and operator == cfg.owner_openid)
+        # ACK first: the client shows an error if this takes more than ~3 s
+        code = INTERACTION_OK if allowed else INTERACTION_NO_PERMISSION
+        try:
+            await self._acknowledge_interaction(event.id, code)
+        except Exception as exc:
+            logger.warning("[%s] Failed to ACK interaction %s: %s", self._log_tag, event.id, exc)
+        else:
+            received = d.get("_ga_received")
+            logger.info("[%s] Interaction %s (type=%d) ACKed with code %d%s", self._log_tag, event.id, event.type, code,
+                        f" {1000 * (time.monotonic() - received):.0f} ms after receipt"
+                        if isinstance(received, float) else "")
+        if not allowed:
+            logger.warning("[%s] Review button click refused: scene=%s operator=%s data=%r",
+                           self._log_tag, event.scene, operator, event.button_data)
+            return
+        logger.info("[%s] Owner review button: %s %d", self._log_tag, command.word, command.number)
+        reply = await self._ga_execute_owner_command(command)
+        await self._ga_reply_to_click(operator, str(d.get("_ga_event_id") or ""), reply)
+
+    async def _ga_reply_to_click(self, openid: str, event_id: str, text: str) -> None:
+        """Passive reply to a button click (``event_id``), falling back to an active message."""
+        if event_id:
+            body = self._build_text_body(text)
+            body["event_id"] = event_id
+            try:
+                await self._post_message(self._messages_path("c2c", openid), body)
+                return
+            except Exception as exc:
+                logger.warning("[%s] Passive reply to click failed (%s); sending active message",
+                               self._log_tag, exc)
+        try:
+            await self._send_c2c_text(openid, text)
+        except Exception as exc:
+            logger.warning("[%s] Could not reply to owner: %s", self._log_tag, exc)
+
+    async def _ga_execute_owner_command(self, command: ga.OwnerCommand) -> str:
+        """Approve / decline pending request N; returns the reply for the owner."""
         entry = self._ga_pending.get(command.number)
         if entry is None:
             reply = f"没有编号 {command.number} 的待审批申请（可能已处理）。"
@@ -314,10 +404,7 @@ class GroupAdminQQAdapter(QQAdapter):
                 self._ga_pending.pop(command.number)
                 logger.info("[%s] Join request #%d %s by owner", self._log_tag, command.number, command.op)
                 reply = f"已{command.word} {command.number}：{who}"
-        try:
-            await self._send_c2c_text(owner_openid, reply, reply_to=msg_id)
-        except Exception as exc:
-            logger.warning("[%s] Could not reply to owner: %s", self._log_tag, exc)
+        return reply
 
     # ── REST helpers ──
 
