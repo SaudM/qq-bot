@@ -348,8 +348,16 @@ def test_plugin_parses_rendered_group_admin(rendered, tmp_path):
     assert list(cfg.approve_keywords) == ["order_", "vip-"]
     assert cfg.active
     rows = cfg.welcome_buttons  # the shipped buttons pass the plugin's validation
-    assert len(rows) == 2 and all(len(r) == 3 for r in rows)
-    assert all(b.url.startswith("https://docs.lmuai.ai/") for b in rows[0]) and all(b.command for b in rows[1])
+    assert [len(r) for r in rows] == [3, 1, 2]
+    assert all(b.url.startswith("https://docs.lmuai.ai/") for b in rows[0])
+    assert all(b.command for r in rows[1:] for b in r)
+
+    def width(text):  # QQ shows about 4-5 Chinese characters on a button when 3 share a row
+        return sum(1 if ord(c) < 128 else 2 for c in text)
+
+    for row in rows:  # labels must fit their share of the row (a CJK character counts as 2)
+        limit = {1: 32, 2: 14, 3: 10}[len(row)]
+        assert all(width(b.label) <= limit for b in row), [b.label for b in row]
     assert len(cfg.followups) == len(template("qq_group_admin.yaml")["followups"])  # every shipped rule is valid
     assert all(1 <= len(rule.prompts) <= 3 for rule in cfg.followups)
 
