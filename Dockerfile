@@ -42,6 +42,8 @@ COPY plugin/tests/ /opt/lingmou-qqbot/plugin/tests/
 COPY docker/tests/ /opt/lingmou-qqbot/tests/
 # 菜单 / 指令面板同步脚本不进最终镜像（由发布负责人在本机运行），只在这里跑它的测试。
 COPY scripts/sync_qq_menus.py config/qq_menus.yaml /opt/lingmou-qqbot/
+# deploy.sh 也只为测试带上：测试按 ssh 的方式跑它里面的远端脚本（#33）。
+COPY scripts/deploy.sh /opt/lingmou-qqbot/
 RUN /opt/hermes/.venv/bin/python -m ensurepip --default-pip >/dev/null \
     && /opt/hermes/.venv/bin/python -m pip install --no-cache-dir --disable-pip-version-check -q pytest==9.2.0
 RUN cd /opt/lingmou-qqbot \

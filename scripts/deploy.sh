@@ -185,6 +185,9 @@ log "1/6 校验服务器 SSH 权限与环境：${DEPLOY_HOST}（目录 ${DEPLOY_
 
 PREFLIGHT_OUT=""
 if ! PREFLIGHT_OUT="$(remote_sh bash -s -- "$DEPLOY_DIR" <<'REMOTE_EOF'
+# 整段先定义成函数再调用：bash 读完整个函数才开始执行，函数的 stdin 是 /dev/null，
+# 里面任何命令（docker compose exec 等）都读不到、也吞不掉后面的脚本（#33）。
+__remote_main() {
 set -euo pipefail
 deploy_dir="$1"
 arch="$(uname -m)"
@@ -204,6 +207,8 @@ has_env="no"
 echo "ARCH=${arch}"
 echo "DIR_STATE=${dir_state}"
 echo "HAS_ENV=${has_env}"
+}
+__remote_main "$@" </dev/null
 REMOTE_EOF
 )"; then
     die "SSH 鉴权或服务器环境预检失败。若提示 Permission denied，说明当前本机没有 ${DEPLOY_HOST} 的 SSH 发布权限（仅管理员授权 SSH 公钥后才可发布）。"
@@ -234,6 +239,9 @@ verify_remote_online() {
     local expect_tag="$1"
     local log_lines_before="$2"
     remote_sh bash -s -- "$DEPLOY_DIR" "$expect_tag" "$log_lines_before" <<'REMOTE_EOF'
+# 整段先定义成函数再调用：bash 读完整个函数才开始执行，函数的 stdin 是 /dev/null，
+# 里面任何命令（docker compose exec 等）都读不到、也吞不掉后面的脚本（#33）。
+__remote_main() {
 set -euo pipefail
 deploy_dir="$1"
 expect_tag="$2"
@@ -248,6 +256,12 @@ ready_ok=0
 for i in $(seq 1 15); do
     status="$(docker inspect -f '{{.State.Status}}' lingmou-qqbot 2>/dev/null || echo missing)"
     exit_code="$(docker inspect -f '{{.State.ExitCode}}' lingmou-qqbot 2>/dev/null || echo -1)"
+
+    running_image="$(docker inspect -f '{{.Config.Image}}' lingmou-qqbot 2>/dev/null || echo missing)"
+    if [ "$status" = "running" ] && [ "$running_image" != "lingmou-qqbot:${expect_tag}" ]; then
+        echo "[remote] ERROR: 正在运行的容器镜像是 ${running_image}，不是 lingmou-qqbot:${expect_tag}（.env 的 IMAGE_TAG 没更新或容器没重建）" >&2
+        exit 23
+    fi
 
     if [ "$exit_code" = "78" ]; then
         echo "[remote] ERROR: 容器以退出码 78 拒绝启动（通常是 .env 缺少必填项）" >&2
@@ -264,7 +278,7 @@ for i in $(seq 1 15); do
             if [ -f /opt/data/logs/agent.log ]; then
                 tail -n +$((log_lines_before + 1)) /opt/data/logs/agent.log
             fi
-        " 2>/dev/null || true)"
+        " </dev/null 2>/dev/null || true)"
 
         if printf '%s\n' "$new_logs" | grep -q 'QQ startup failed'; then
             echo "[remote] ERROR: QQ 机器人启动失败（请检查 QQ_APP_ID/SECRET 或 IP 白名单）：" >&2
@@ -292,6 +306,8 @@ echo "[remote] WARNING: 45 秒内未同时确认全部上线日志，请手动�
 echo "[remote]   ssh 登录后在 ${deploy_dir} 执行：docker compose logs --tail 50" >&2
 echo "[remote]   以及：docker compose exec lingmou-qqbot tail -n 50 /opt/data/logs/agent.log" >&2
 exit 22
+}
+__remote_main "$@" </dev/null
 REMOTE_EOF
 }
 
@@ -304,6 +320,9 @@ if [ -n "$ROLLBACK_TAG" ]; then
         exit 0
     fi
     ROLLBACK_META="$(remote_sh bash -s -- "$DEPLOY_DIR" "$ROLLBACK_TAG" <<'REMOTE_EOF'
+# 整段先定义成函数再调用：bash 读完整个函数才开始执行，函数的 stdin 是 /dev/null，
+# 里面任何命令（docker compose exec 等）都读不到、也吞不掉后面的脚本（#33）。
+__remote_main() {
 set -euo pipefail
 deploy_dir="$1"
 target_tag="$2"
@@ -313,7 +332,7 @@ docker image inspect "lingmou-qqbot:${target_tag}" >/dev/null 2>&1 \
     || { echo "服务器上不存在镜像 lingmou-qqbot:${target_tag}，可用镜像如下：" >&2; docker image ls lingmou-qqbot >&2; exit 1; }
 
 old_tag="$(sed -n 's/^[[:space:]]*IMAGE_TAG=//p' .env | tail -1)"
-log_lines="$(docker compose exec -T lingmou-qqbot sh -c 'wc -l < /opt/data/logs/agent.log 2>/dev/null || echo 0' 2>/dev/null | tr -d '[:space:]' || echo 0)"
+log_lines="$(docker compose exec -T lingmou-qqbot sh -c 'wc -l < /opt/data/logs/agent.log 2>/dev/null || echo 0' </dev/null 2>/dev/null | tr -d '[:space:]' || echo 0)"
 [ -n "$log_lines" ] || log_lines=0
 
 tmp_env="$(mktemp "${deploy_dir}/.env.tmp.XXXXXX")"
@@ -329,8 +348,13 @@ mv -f "$tmp_env" .env
 docker compose up -d >&2
 echo "OLD_TAG=${old_tag}"
 echo "LOG_LINES=${log_lines}"
+echo "ROLLBACK_DONE=1"
+}
+__remote_main "$@" </dev/null
 REMOTE_EOF
 )"
+    printf '%s\n' "$ROLLBACK_META" | grep -qx 'ROLLBACK_DONE=1' \
+        || die "远端回滚脚本没有执行完（没有返回 ROLLBACK_DONE），.env 和容器可能没改，请登录服务器检查"
     OLD_TAG="$(printf '%s\n' "$ROLLBACK_META" | sed -n 's/^OLD_TAG=//p')"
     LOG_LINES="$(printf '%s\n' "$ROLLBACK_META" | sed -n 's/^LOG_LINES=//p')"
     verify_remote_online "$ROLLBACK_TAG" "${LOG_LINES:-0}"
@@ -409,6 +433,9 @@ fi
 log "5/6 服务器校验 SHA256、加载镜像并更新服务"
 
 DEPLOY_META="$(remote_sh bash -s -- "$DEPLOY_DIR" "$PKG" "$TAG" "$ARCH_SUFFIX" "$TARGET_PLATFORM" "$NO_BACKUP" "$DEPLOY_KEEP_BACKUPS" "$HAS_PUSH_ENV" <<'REMOTE_EOF'
+# 整段先定义成函数再调用：bash 读完整个函数才开始执行，函数的 stdin 是 /dev/null，
+# 里面任何命令（docker compose exec 等）都读不到、也吞不掉后面的脚本（#33）。
+__remote_main() {
 set -euo pipefail
 deploy_dir="$1"
 pkg="$2"
@@ -463,7 +490,7 @@ fi
 
 cd "$deploy_dir"
 old_tag="$(sed -n 's/^[[:space:]]*IMAGE_TAG=//p' .env | tail -1)"
-log_lines="$(docker compose exec -T lingmou-qqbot sh -c 'wc -l < /opt/data/logs/agent.log 2>/dev/null || echo 0' 2>/dev/null | tr -d '[:space:]' || echo 0)"
+log_lines="$(docker compose exec -T lingmou-qqbot sh -c 'wc -l < /opt/data/logs/agent.log 2>/dev/null || echo 0' </dev/null 2>/dev/null | tr -d '[:space:]' || echo 0)"
 [ -n "$log_lines" ] || log_lines=0
 
 backup_file=""
@@ -477,7 +504,7 @@ if [ "$no_backup" != "1" ]; then
         -v "${deploy_dir}/data:/data:ro" \
         -v "${deploy_dir}/backups:/backups" \
         "lingmou-qqbot:${tag}" \
-        -c "tar -czf /backups/data-${ts}.tar.gz -C /data ." >&2
+        -c "tar -czf /backups/data-${ts}.tar.gz -C /data ." </dev/null >&2
     # 清理超出保留份数的旧备份
     ls -1t "${deploy_dir}/backups"/data-*.tar.gz 2>/dev/null | awk -v k="$keep_backups" 'NR > k' | xargs -r rm -f
 fi
@@ -499,6 +526,8 @@ echo "MODE=upgrade"
 echo "OLD_TAG=${old_tag}"
 echo "BACKUP_FILE=${backup_file}"
 echo "LOG_LINES=${log_lines}"
+}
+__remote_main "$@" </dev/null
 REMOTE_EOF
 )"
 
@@ -506,6 +535,10 @@ DEPLOY_MODE="$(printf '%s\n' "$DEPLOY_META" | sed -n 's/^MODE=//p')"
 OLD_TAG="$(printf '%s\n' "$DEPLOY_META" | sed -n 's/^OLD_TAG=//p')"
 BACKUP_FILE="$(printf '%s\n' "$DEPLOY_META" | sed -n 's/^BACKUP_FILE=//p')"
 LOG_LINES="$(printf '%s\n' "$DEPLOY_META" | sed -n 's/^LOG_LINES=//p')"
+case "$DEPLOY_MODE" in
+    first_install|upgrade) ;;
+    *) die "远端部署脚本没有执行完（MODE 为空或无法识别：'${DEPLOY_MODE}'），.env 和容器可能没更新，请登录服务器检查" ;;
+esac
 
 if [ "$DEPLOY_MODE" = "first_install" ]; then
     log "6/6 首次部署准备完成（镜像已导入，尚未启动容器）"
