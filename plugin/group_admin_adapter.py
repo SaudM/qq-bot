@@ -64,6 +64,8 @@ class GroupAdminQQAdapter(QQAdapter):
         default_config, default_pending = ga.default_paths()
         self._ga_config_file = ga.ConfigFile(ga_config_path or default_config)
         self._ga_pending = ga.PendingStore(ga_pending_path or default_pending)
+        self._ga_support = ga.SupportStore()
+        self._ga_feedback_path = Path(ga_pending_path or default_pending).parent / ga.FEEDBACK_FILENAME
         self._ga_group_names: dict[str, str] = {}
         self._ga_tasks: set = set()
         self._ga_sync_running = False
@@ -140,6 +142,7 @@ class GroupAdminQQAdapter(QQAdapter):
         await super()._handle_c2c_message(d, msg_id, content, author, timestamp)
 
     _GA_FOLLOWUPS_KEY = "_ga_followups"
+    _GA_FEEDBACK_KEY = "_ga_feedback"
 
     async def send_final_ledgered(self, event, session_key, text_content, metadata, *, reply_to,
                                   is_ephemeral_response=False):
@@ -154,8 +157,30 @@ class GroupAdminQQAdapter(QQAdapter):
                 metadata = {**(metadata or {}), self._GA_FOLLOWUPS_KEY: prompts}
         except Exception:
             logger.exception("[%s] Follow-up suggestions failed; sending the answer without them", self._log_tag)
+        try:
+            feedback = self._ga_feedback_for(event, text_content, is_ephemeral_response)
+            if feedback:
+                metadata = {**(metadata or {}), self._GA_FEEDBACK_KEY: feedback}
+        except Exception:
+            logger.exception("[%s] Feedback buttons failed; sending the answer without them", self._log_tag)
         return await super().send_final_ledgered(event, session_key, text_content, metadata, reply_to=reply_to,
                                                  is_ephemeral_response=is_ephemeral_response)
+
+    def _ga_feedback_for(self, event, answer: str, ephemeral: bool) -> Optional[tuple]:
+        """``(qa_id, allowed openids)`` for a final answer to a group question (issue #5), else None.
+        Only the asker and the owner may click; slash commands and ephemeral replies get none."""
+        source = getattr(event, "source", None)
+        question = str(getattr(event, "text", "") or "")
+        if (ephemeral or getattr(source, "chat_type", "") != "group" or not answer or not answer.strip()
+                or not question.strip() or question.lstrip().startswith("/")):
+            return None
+        group_openid, member = str(source.chat_id or ""), str(getattr(source, "user_id", "") or "")
+        if not group_openid or not member:
+            return None
+        raw = getattr(event, "raw_message", None)
+        name = ga.display_name(raw.get("author")) if isinstance(raw, dict) else ""
+        qa_id = self._ga_support.add(group_openid, member, name, question, answer, time.time())
+        return qa_id, [member, self._ga_config().owner_openid]
 
     def _ga_followup_prompts(self, question: str, answer: str, ephemeral: bool) -> list:
         if ephemeral or not answer or not answer.strip() or question.lstrip().startswith("/"):
@@ -165,8 +190,12 @@ class GroupAdminQQAdapter(QQAdapter):
 
     async def send(self, chat_id: str, content: str, reply_to: Optional[str] = None,
                    metadata: Optional[dict[str, Any]] = None):
-        prompts = (metadata or {}).get(self._GA_FOLLOWUPS_KEY) if isinstance(metadata, dict) else None
-        keyboard = ga.followup_keyboard(prompts) if prompts else {}
+        meta = metadata if isinstance(metadata, dict) else {}
+        prompts, feedback = meta.get(self._GA_FOLLOWUPS_KEY), meta.get(self._GA_FEEDBACK_KEY)
+        rows = (ga.followup_keyboard(prompts).get("content", {}).get("rows", []) if prompts else [])
+        if feedback:
+            rows = rows + [ga.feedback_row(*feedback)]
+        keyboard = {"content": {"rows": rows}} if rows else {}
         chat_type = self._guess_chat_type(chat_id)
         if not keyboard or chat_type not in ("group", "c2c") or not content or not content.strip():
             return await super().send(chat_id, content, reply_to=reply_to, metadata=metadata)
@@ -183,7 +212,7 @@ class GroupAdminQQAdapter(QQAdapter):
         try:
             return await sender(chat_id, chunks[-1], reply_to, keyboard=_Keyboard(keyboard))
         except Exception as exc:  # e.g. buttons not allowed here: never lose the answer for them
-            logger.warning("[%s] Answer with follow-up buttons to %s failed (%s); sending without buttons",
+            logger.warning("[%s] Answer with buttons to %s failed (%s); sending without buttons",
                            self._log_tag, chat_id, exc)
         return await self._send_chunk(chat_id, chunks[-1], reply_to)
 
@@ -440,6 +469,9 @@ class GroupAdminQQAdapter(QQAdapter):
             event = parse_interaction_event(d) if isinstance(d, dict) else None
         except Exception:
             event = None
+        if event is not None and event.button_data.startswith(ga.FEEDBACK_PREFIX):
+            await self._ga_on_feedback_click(d, event)
+            return
         if event is None or not event.button_data.startswith(ga.BUTTON_PREFIX):
             await super()._on_interaction(d)
             return
@@ -469,21 +501,72 @@ class GroupAdminQQAdapter(QQAdapter):
         reply = await self._ga_execute_owner_command(command)
         await self._ga_reply_to_click(operator, str(d.get("_ga_event_id") or ""), reply)
 
-    async def _ga_reply_to_click(self, openid: str, event_id: str, text: str) -> None:
+    async def _ga_reply_to_click(self, openid: str, event_id: str, text: str, chat_type: str = "c2c") -> None:
         """Passive reply to a button click (``event_id``), falling back to an active message."""
         if event_id:
             body = self._build_text_body(text)
             body["event_id"] = event_id
             try:
-                await self._post_message(self._messages_path("c2c", openid), body)
+                await self._post_message(self._messages_path(chat_type, openid), body)
                 return
             except Exception as exc:
                 logger.warning("[%s] Passive reply to click failed (%s); sending active message",
                                self._log_tag, exc)
         try:
-            await self._send_c2c_text(openid, text)
+            sender = self._send_group_text if chat_type == "group" else self._send_c2c_text
+            await sender(openid, text)
         except Exception as exc:
-            logger.warning("[%s] Could not reply to owner: %s", self._log_tag, exc)
+            logger.warning("[%s] Could not reply to click: %s", self._log_tag, exc)
+
+    async def _ga_on_feedback_click(self, d: dict, event) -> None:
+        """[👍 已解决] / [🙋 没解决，转人工] under a group answer (issue #5). ACK first; only the
+        asker or the owner; one escalation per answer; expired answers get a short hint."""
+        if not event.id or self._dedup.is_duplicate(f"group-admin-click:{event.id}"):
+            return
+        parsed = ga.parse_feedback_data(event.button_data)
+        cfg = self._ga_config()
+        now = time.time()
+        record = self._ga_support.get(parsed[1], now) if parsed else None
+        operator = event.operator_openid
+        group_openid = str(event.group_openid or "")
+        allowed = (parsed is not None and event.scene == "group" and bool(operator)
+                   and (record is None or operator in (record["member_openid"], cfg.owner_openid)))
+        try:
+            await self._acknowledge_interaction(event.id, INTERACTION_OK if allowed else INTERACTION_NO_PERMISSION)
+        except Exception as exc:
+            logger.warning("[%s] Failed to ACK interaction %s: %s", self._log_tag, event.id, exc)
+        if not allowed:
+            logger.warning("[%s] Feedback click refused: scene=%s operator=%s data=%r",
+                           self._log_tag, event.scene, operator, event.button_data)
+            return
+        event_id = str(d.get("_ga_event_id") or "")
+        kind, qa_id = parsed
+        if record is None:
+            logger.info("[%s] Feedback click on expired answer %s", self._log_tag, qa_id)
+            await self._ga_reply_to_click(group_openid, event_id, ga.EXPIRED_REPLY, chat_type="group")
+            return
+        if record["resolved"] or record["escalated"]:
+            logger.info("[%s] Feedback %s on answer %s ignored (already %s)", self._log_tag, kind, qa_id,
+                        "escalated" if record["escalated"] else "resolved")
+            return
+        stamp = time.strftime("%Y-%m-%dT%H:%M:%S%z", time.localtime(now))
+        row = {"ts": stamp, "group_openid": record["group_openid"], "qa_id": qa_id,
+               "question_len": record["question_len"]}
+        if kind == "ok":
+            record["resolved"] = True
+            ga.append_feedback(self._ga_feedback_path, {**row, "status": "resolved"})
+            logger.info("[%s] Answer %s marked resolved", self._log_tag, qa_id)
+            return
+        record["escalated"] = True
+        ga.append_feedback(self._ga_feedback_path, {**row, "status": "escalated", "question": record["question"]})
+        ticket = ga.format_ticket(record, await self._ga_group_label(record["group_openid"]),
+                                  time.strftime("%m-%d %H:%M", time.localtime(now)))
+        try:
+            await self._send_c2c_text(cfg.owner_openid, ticket)
+            logger.info("[%s] Answer %s escalated to the owner", self._log_tag, qa_id)
+        except Exception as exc:
+            logger.warning("[%s] Could not send ticket for answer %s to the owner: %s", self._log_tag, qa_id, exc)
+        await self._ga_reply_to_click(group_openid, event_id, ga.ESCALATED_REPLY, chat_type="group")
 
     async def _ga_execute_owner_command(self, command: ga.OwnerCommand) -> str:
         """Approve / decline pending request N; returns the reply for the owner."""

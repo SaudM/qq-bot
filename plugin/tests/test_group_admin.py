@@ -115,6 +115,7 @@ class Env:
                 raise self.keyboard_error
             self.c2c.append((openid, content, reply_to))
             self.keyboards.append(keyboard)
+            return SendResult(success=True, message_id=f"c2c-{len(self.c2c)}")
 
         async def ack(interaction_id, code=0):
             self.acks.append((interaction_id, code))
@@ -943,6 +944,151 @@ def test_other_400_errors_still_raise_and_keep_quoting():
         else:
             raise AssertionError("should raise")
         assert env.adapter._ga_quote_ok
+
+
+# ── "已解决 / 转人工" feedback (issue #5) ──
+
+KEY = "sk-" + "A1b2C3d4E5f6G7h8J9k0"  # fake, looks like an API key
+
+
+def _answer(env, question, answer, *, user=MEMBER, chat_type="group", ephemeral=False):
+    """Run a final answer through the adapter; returns the qa_id the buttons carry (or None)."""
+    import types
+    from gateway.platforms.base import MessageEvent
+
+    async def base_final(self, event, session_key, text_content, metadata, *, reply_to, is_ephemeral_response=False):
+        return await self.send(event.source.chat_id, text_content, reply_to=reply_to, metadata=metadata), self
+
+    async def connected():
+        return True
+
+    chat = GROUP if chat_type == "group" else user
+    env.adapter._chat_type_map[chat] = "group" if chat_type == "group" else "c2c"
+    env.adapter._ensure_connected = connected
+    source = types.SimpleNamespace(chat_type=chat_type, chat_id=chat, user_id=user)
+    event = MessageEvent(text=question, source=source)
+    event.raw_message = {"author": {"member_openid": user, "username": "小红"}}
+    original = gaa.QQAdapter.send_final_ledgered
+    gaa.QQAdapter.send_final_ledgered = base_final
+    try:
+        asyncio.run(env.adapter.send_final_ledgered(event, "sk", answer, {}, reply_to="Q1",
+                                                    is_ephemeral_response=ephemeral))
+    finally:
+        gaa.QQAdapter.send_final_ledgered = original
+    keyboards = env.group_keyboards if chat_type == "group" else [k.to_dict() if k else None for k in env.keyboards]
+    for kb in reversed(keyboards):
+        for row in (kb or {}).get("content", {}).get("rows", []):
+            for b in row["buttons"]:
+                if b["action"]["data"].startswith("qa:"):
+                    return b["action"]["data"].split(":")[2]
+    return None
+
+
+def _feedback_rows(env):
+    path = env.pending_path.parent / ga.FEEDBACK_FILENAME
+    return [__import__("json").loads(line) for line in path.read_text(encoding="utf-8").splitlines()] \
+        if path.exists() else []
+
+
+def test_answer_gets_feedback_buttons_only_asker_and_owner_may_click():
+    with tmpdir() as t:
+        env = Env(Path(t))
+        qa_id = _answer(env, "怎么开通？", "先注册。")
+        [row] = [r for r in env.group_keyboards[-1]["content"]["rows"]]
+        assert [b["render_data"]["label"] for b in row["buttons"]] == ["👍 已解决", "🙋 没解决，转人工"]
+        for b in row["buttons"]:
+            assert b["action"]["type"] == 1 and b["action"]["permission"] == {"type": 0, "specify_user_ids": [MEMBER, OWNER]}
+        assert qa_id and env.group_sends[-1][1] == "先注册。"  # the answer text is unchanged
+
+
+def test_no_feedback_buttons_for_commands_ephemeral_or_private_chat():
+    for kwargs, question in (({}, "/help"), ({"ephemeral": True}, "问题"), ({"chat_type": "c2c"}, "问题")):
+        with tmpdir() as t:
+            env = Env(Path(t))
+            assert _answer(env, question, "答案", **kwargs) is None, kwargs
+
+
+def test_resolved_click_writes_a_row_and_sends_nothing():
+    with tmpdir() as t:
+        env = Env(Path(t))
+        qa_id = _answer(env, "怎么开通？", "先注册。")
+        env.c2c.clear()
+        iid = _click(env, f"qa:ok:{qa_id}", operator=MEMBER, scene_code=1)
+        assert env.acks == [(iid, 0)] and env.c2c == [] and env.posts == []
+        [row] = _feedback_rows(env)
+        assert row["status"] == "resolved" and row["group_openid"] == GROUP and row["question_len"] == 5
+        assert "question" not in row
+        assert oct((env.pending_path.parent / ga.FEEDBACK_FILENAME).stat().st_mode & 0o777) == "0o600"
+
+
+def test_escalation_sends_one_ticket_and_replies_in_group():
+    with tmpdir() as t:
+        env = Env(Path(t))
+        qa_id = _answer(env, "报 401 怎么办？", "检查密钥。")
+        env.c2c.clear()
+        iid = _click(env, f"qa:human:{qa_id}", operator=MEMBER, scene_code=1)
+        [(to, ticket, _)] = env.c2c
+        assert to == OWNER and env.acks[0] == (iid, 0)
+        for expected in ("转人工工单", f"群：测试群（{GROUP}）", "提问人：小红（MEMBER0P）", "问题：报 401 怎么办？",
+                         "机器人的回答：检查密钥。"):
+            assert expected in ticket, expected
+        [(path, body)] = env.posts
+        assert path == f"/v2/groups/{GROUP}/messages" and body["event_id"].startswith("INTERACTION_CREATE:")
+        assert ga.ESCALATED_REPLY in body["markdown"]["content"]
+        _click(env, f"qa:human:{qa_id}", operator=MEMBER, scene_code=1)  # repeat
+        _click(env, f"qa:ok:{qa_id}", operator=OWNER, scene_code=1)  # the other button afterwards
+        assert len(env.c2c) == 1 and [r["status"] for r in _feedback_rows(env)] == ["escalated"]
+
+
+def test_owner_may_escalate_a_strangers_click_is_refused():
+    with tmpdir() as t:
+        env = Env(Path(t))
+        qa_id = _answer(env, "问题", "答案")
+        env.c2c.clear()
+        iid = _click(env, f"qa:human:{qa_id}", operator=OTHER_USER, scene_code=1)
+        assert env.acks == [(iid, 4)] and env.c2c == [] and _feedback_rows(env) == []
+        _click(env, f"qa:human:{qa_id}", operator=OWNER, scene_code=1)
+        assert len(env.c2c) == 1
+
+
+def test_api_keys_are_masked_in_ticket_and_statistics(caplog):
+    with tmpdir() as t:
+        env = Env(Path(t))
+        with caplog.at_level(logging.DEBUG):
+            qa_id = _answer(env, f"我的 key 是 {KEY} 为什么 401", f"别泄露 {KEY}")
+            env.c2c.clear()
+            _click(env, f"qa:human:{qa_id}", operator=MEMBER, scene_code=1)
+        ticket = env.c2c[0][1]
+        stored = (env.pending_path.parent / ga.FEEDBACK_FILENAME).read_text(encoding="utf-8")
+        assert KEY not in ticket and KEY not in stored and KEY not in caplog.text
+        assert "sk-***" in ticket and "sk-***" in stored
+
+
+def test_expired_or_evicted_answer_gets_a_hint():
+    with tmpdir() as t:
+        env = Env(Path(t))
+        qa_id = _answer(env, "问题", "答案")
+        env.adapter._ga_support._records[qa_id]["created_at"] -= ga.FEEDBACK_TTL_SECONDS + 1
+        _click(env, f"qa:human:{qa_id}", operator=MEMBER, scene_code=1)
+        assert ga.EXPIRED_REPLY in env.posts[-1][1]["markdown"]["content"] and _feedback_rows(env) == []
+    store = ga.SupportStore(max_records=2)
+    ids = [store.add("G", "M", "", f"q{n}", "a", now=0) for n in range(3)]
+    assert store.get(ids[0], now=1) is None and store.get(ids[2], now=1) is not None
+
+
+def test_feedback_buttons_refused_fall_back_to_plain_answer():
+    with tmpdir() as t:
+        env = Env(Path(t))
+        env.group_keyboard_error = RuntimeError("QQ Bot API error [400] 无按钮权限")
+        _answer(env, "问题", "答案")
+        assert env.group_sends[-1][1] == "答案" and env.group_keyboards[-1] is None
+
+
+def test_feedback_data_parsing():
+    assert ga.parse_feedback_data("qa:ok:0a1b2c3d") == ("ok", "0a1b2c3d")
+    for bad in ("qa:ok:", "qa:kick:0a1b2c3d", "qa:ok:0A1B2C3D", "ga:approve:1", "qa:human:0a1b2c3d9"):
+        assert ga.parse_feedback_data(bad) is None, bad
+    assert ga.redact_secrets(f"x {KEY} y sk-short") == "x sk-*** y sk-short"
 
 
 def test_review_notice_and_welcome_never_get_followups():
