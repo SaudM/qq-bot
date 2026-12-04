@@ -404,6 +404,108 @@ def parse_button_data(data: str) -> Optional[OwnerCommand]:
     return OwnerCommand(op=op, word=_OP_WORDS[op], number=int(match.group(2)))
 
 
+# ── "已解决 / 转人工" feedback under answers (issue #5) ──
+
+FEEDBACK_FILENAME = "qq_support_feedback.jsonl"
+FEEDBACK_PREFIX = "qa:"
+FEEDBACK_TTL_SECONDS = 3600
+FEEDBACK_MAX_RECORDS = 500
+EXCERPT_CHARS = 200
+_FEEDBACK_DATA_RE = re.compile(r"^qa:(ok|human):([0-9a-f]{8})$")
+# API keys a user may paste by mistake: "sk-" followed by 16+ key characters.
+_SECRET_RE = re.compile(r"sk-[A-Za-z0-9_\-]{16,}")
+ESCALATED_REPLY = "已为你通知群管理员处理，请稍候～如需补充，请附上报错文本和请求 ID，切勿发送完整的 API Key。"
+EXPIRED_REPLY = "该对话已过期，请直接 @管理员。"
+
+
+def redact_secrets(text: Any) -> str:
+    return _SECRET_RE.sub("sk-***", str(text or ""))
+
+
+def excerpt(text: Any, limit: int = EXCERPT_CHARS) -> str:
+    """One line, secrets masked, at most *limit* characters."""
+    one_line = " ".join(redact_secrets(text).split())
+    return one_line if len(one_line) <= limit else one_line[:limit - 1] + "…"
+
+
+def feedback_data(kind: str, qa_id: str) -> str:
+    return f"{FEEDBACK_PREFIX}{kind}:{qa_id}"
+
+
+def parse_feedback_data(data: str) -> Optional[tuple]:
+    """``("ok" | "human", qa_id)`` or None."""
+    match = _FEEDBACK_DATA_RE.match(str(data or ""))
+    return (match.group(1), match.group(2)) if match else None
+
+
+def feedback_row(qa_id: str, allowed_openids) -> dict:
+    """One keyboard row: [👍 已解决] [🙋 没解决，转人工], callback buttons only *allowed_openids* may click."""
+    who = [o for o in dict.fromkeys(allowed_openids) if o]
+
+    def button(kind: str, label: str, visited: str, style: int) -> dict:
+        return {"id": f"qa-{kind}", "group_id": f"qa-{qa_id}",
+                "render_data": {"label": label, "visited_label": visited, "style": style},
+                "action": {"type": 1, "data": feedback_data(kind, qa_id), "click_limit": 1,
+                           "permission": {"type": 0, "specify_user_ids": who},
+                           "unsupport_tips": "没解决的话请直接 @管理员"}}
+    return {"buttons": [button("ok", "👍 已解决", "已解决", 1), button("human", "🙋 没解决，转人工", "已转人工", 0)]}
+
+
+class SupportStore:
+    """Recent answered questions, so a feedback click can find what it is about. Memory only, at
+    most ``FEEDBACK_MAX_RECORDS``, each kept ``FEEDBACK_TTL_SECONDS``; texts are stored as excerpts
+    with secrets masked."""
+
+    def __init__(self, ttl: int = FEEDBACK_TTL_SECONDS, max_records: int = FEEDBACK_MAX_RECORDS):
+        self.ttl, self.max_records = ttl, max_records
+        self._records: dict = {}
+
+    def add(self, group_openid: str, member_openid: str, name: str, question: str, answer: str,
+            now: float) -> str:
+        import secrets
+        qa_id = secrets.token_hex(4)
+        while qa_id in self._records:
+            qa_id = secrets.token_hex(4)
+        self._records[qa_id] = {
+            "qa_id": qa_id, "group_openid": group_openid, "member_openid": member_openid, "username": name,
+            "question": excerpt(question), "question_len": len(str(question or "")),
+            "answer": excerpt(answer), "created_at": now, "resolved": False, "escalated": False}
+        while len(self._records) > self.max_records:
+            self._records.pop(next(iter(self._records)))  # oldest first
+        return qa_id
+
+    def get(self, qa_id: str, now: float) -> Optional[dict]:
+        record = self._records.get(qa_id)
+        if record is not None and now - record["created_at"] > self.ttl:
+            del self._records[qa_id]
+            return None
+        return record
+
+
+def format_ticket(record: dict, group_label: str, when: str) -> str:
+    """Private ticket to the owner after "没解决，转人工"."""
+    return "\n".join([
+        "🙋 转人工工单",
+        f"群：{group_label}",
+        f"提问人：{who(record)}",
+        f"时间：{when}",
+        f"问题：{record.get('question') or '（无）'}",
+        f"机器人的回答：{record.get('answer') or '（无）'}",
+        "请到群里跟进。",
+    ])
+
+
+def append_feedback(path: Path, row: dict) -> None:
+    """One JSON line per click; created with mode 0600. Never raises (logged instead)."""
+    import os
+    try:
+        fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_APPEND, 0o600)
+        with os.fdopen(fd, "a", encoding="utf-8") as fh:
+            fh.write(json.dumps(row, ensure_ascii=False) + "\n")
+    except Exception as exc:
+        logger.warning("QQ group admin: could not write feedback to %s: %s", path, exc)
+
+
 # ── Display names (issue #11) ──
 
 NAME_MAX = 24
