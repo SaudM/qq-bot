@@ -1137,6 +1137,62 @@ def test_feedback_data_parsing():
     assert ga.redact_secrets(f"x {KEY} y sk-short") == "x sk-*** y sk-short"
 
 
+# ── API keys masked before Hermes sees the message (issue #23) ──
+
+def _hermes_event(env, d, content, chat_type="group"):
+    """Run the real bundled ingest (with our override in front); return the MessageEvent Hermes gets."""
+    del env.adapter._ingest  # use the class methods, not the Env fake
+    seen = []
+
+    async def handle_message(event):
+        seen.append(event)
+
+    env.adapter.handle_message = handle_message
+    chat = GROUP if chat_type == "group" else OWNER
+    kwargs = {"user_id": MEMBER, "chat_type": "group"} if chat_type == "group" else {"user_id": OWNER, "chat_type": "dm"}
+    asyncio.run(env.adapter._ingest(d, d["id"], content, None, "", chat_id=chat, qq_chat_type=chat_type, **kwargs))
+    [event] = seen
+    return event
+
+
+def test_key_in_group_message_is_masked_for_hermes(caplog):
+    with tmpdir() as t:
+        env = Env(Path(t))
+        d = {"id": "m1", "group_openid": GROUP, "content": f"<@BOT> 我的 key 是 {KEY} 为什么 401"}
+        with caplog.at_level(logging.INFO):
+            event = _hermes_event(env, d, f"我的 key 是 {KEY} 为什么 401")
+        assert event.text == "我的 key 是 sk-*** 为什么 401"
+        assert KEY not in str(event.raw_message) and "sk-***" in event.raw_message["content"]
+        assert KEY in d["content"]  # the caller's dict is not changed
+        assert "Masked 1 API key(s) in a group message" in caplog.text and KEY not in caplog.text
+
+
+def test_key_in_quoted_message_and_private_chat_is_masked():
+    with tmpdir() as t:
+        env = Env(Path(t))
+        d = {"id": "m2", "content": "这个怎么办", "message_type": 103,
+             "msg_elements": [{"content": f"报错了 {KEY}"}, {"content": "无关"}]}
+        event = _hermes_event(env, d, "这个怎么办", chat_type="c2c")
+        assert KEY not in event.text and "sk-***" in event.text  # the quote block reaches the agent masked
+        assert KEY not in str(event.raw_message)
+
+
+def test_messages_without_keys_are_untouched(caplog):
+    with tmpdir() as t:
+        env = Env(Path(t))
+        d = {"id": "m3", "group_openid": GROUP, "content": "sk-short 和 sk-abc 不是密钥"}
+        with caplog.at_level(logging.INFO):
+            event = _hermes_event(env, d, "sk-short 和 sk-abc 不是密钥")
+        assert event.text == "sk-short 和 sk-abc 不是密钥" and "Masked" not in caplog.text
+
+
+def test_redact_event_counts_and_copies():
+    d = {"content": f"{KEY} {KEY}", "msg_elements": [{"content": KEY}, "junk"]}
+    out, n = ga.redact_event(d)
+    assert n == 3 and out["content"] == "sk-*** sk-***" and out["msg_elements"] == [{"content": "sk-***"}, "junk"]
+    assert d["content"] == f"{KEY} {KEY}" and d["msg_elements"][0]["content"] == KEY
+
+
 def test_review_notice_and_welcome_never_get_followups():
     with tmpdir() as t:
         env = _buttons_env(t, extra=FOLLOWUPS_YAML, keywords=())
