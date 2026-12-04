@@ -134,6 +134,7 @@ python3 scripts/sync_qq_menus.py --env deploy/.env             # 只改有差异
 - 字数超限、链接不是 `https://` 等配置错误，脚本会用中文说明哪一项不对，不发任何请求。
 - 菜单整体覆盖（删掉 `menu` 这一段就不碰菜单）。面板只管脚本自己建的（备注是 `lingmou-qqbot:<key>`），在开放平台网页上手工建的不动。
 - 改菜单的接口每分钟最多 5 次，不要放进容器启动流程里。
+- 面板里 `type: command` 的项，QQ 点了会发出「/名称」。每个都要在 `config/qq_group_admin.yaml` 的 `command_aliases` 里配一句对应的问题，机器人才会当成提问回答，否则回「不认识的命令」（单元测试会检查有没有漏）。改 `command_aliases` 要重新出包；只改面板文字不用。
 
 ## 出包
 

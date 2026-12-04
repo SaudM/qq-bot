@@ -125,9 +125,12 @@ class GroupAdminQQAdapter(QQAdapter):
         if group_openid and not self._is_group_allowed(group_openid, member):
             logger.info("[%s] Group @-message dropped by group ACL (group_policy=%s): group_openid=%s",
                         self._log_tag, self._group_policy, group_openid)
+        else:  # a quick-command panel item arrives as "/<name>": turn it into its question
+            content = ga.resolve_command_alias(content, self._ga_config().command_aliases) or content
         await super()._handle_group_message(d, msg_id, content, author, timestamp)
 
     async def _handle_c2c_message(self, d, msg_id, content, author, timestamp) -> None:
+        content = ga.resolve_command_alias(content, self._ga_config().command_aliases) or content
         command = ga.parse_owner_command(content)
         if command is not None:
             user_openid = str(author.get("user_openid", ""))

@@ -60,6 +60,7 @@ class GroupAdminConfig:
     welcome_text: str = ""
     welcome_buttons: tuple = ()  # rows (tuples) of WelcomeButton
     followups: tuple = ()  # FollowupRule, in match order
+    command_aliases: tuple = ()  # (command without "/", question): quick-command panel items
 
     @property
     def active(self) -> bool:
@@ -220,6 +221,36 @@ def followup_keyboard(prompts) -> dict:
     return {"content": {"rows": [{"buttons": [b]} for b in buttons]}} if buttons else {}
 
 
+# ── Quick-command panel aliases (issue #10 follow-up) ──
+# A panel "command" item is sent as "/<name>", which Hermes would reject as an unknown slash
+# command; the alias turns it back into a plain question before the agent sees it.
+
+def parse_command_aliases(raw: Any) -> tuple:
+    if raw is None:
+        return ()
+    if not isinstance(raw, dict):
+        raise ValueError("command_aliases must be a mapping of command -> question")
+    out = []
+    for command, question in raw.items():
+        command, question = str(command or "").strip().lstrip("/").strip(), str(question or "").strip()
+        if not command or not question:
+            raise ValueError(f"command_aliases entry {command!r} needs a command and a question")
+        out.append((command, question))
+    return tuple(out)
+
+
+def resolve_command_alias(text: str, aliases) -> Optional[str]:
+    """The question for "/<command>" (whole message, case-insensitive, spaces ignored), else None."""
+    stripped = str(text or "").strip()
+    if not stripped.startswith("/"):
+        return None
+    key = "".join(stripped[1:].split()).lower()
+    for command, question in aliases or ():
+        if "".join(command.split()).lower() == key:
+            return question
+    return None
+
+
 def parse_config(data: Any) -> GroupAdminConfig:
     """Build a config from the parsed YAML mapping; raises ValueError on a wrong shape. A bad
     ``welcome_buttons`` only drops the buttons (logged), so review and welcome keep working."""
@@ -236,6 +267,11 @@ def parse_config(data: Any) -> GroupAdminConfig:
         logger.warning("QQ group admin: welcome_buttons ignored, welcome goes out without buttons: %s", exc)
         welcome_buttons = ()
     try:
+        aliases = parse_command_aliases(data.get("command_aliases"))
+    except ValueError as exc:
+        logger.warning("QQ group admin: command_aliases ignored: %s", exc)
+        aliases = ()
+    try:
         followups = parse_followups(data.get("followups"))
     except ValueError as exc:
         logger.warning("QQ group admin: followups ignored, answers go out without them: %s", exc)
@@ -243,6 +279,7 @@ def parse_config(data: Any) -> GroupAdminConfig:
     return GroupAdminConfig(
         welcome_buttons=welcome_buttons,
         followups=followups,
+        command_aliases=aliases,
         owner_openid=str(data.get("owner_openid") or "").strip(),
         groups=frozenset(_str_list(data.get("groups"), "groups")),
         approve_keywords=tuple(_str_list(data.get("approve_keywords"), "approve_keywords")),
