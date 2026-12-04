@@ -38,7 +38,8 @@ welcome_text: |
 
 # 欢迎语下面的按钮（选填，删掉这一段就不带按钮）。最多 5 行，每行最多 5 个。
 # 每个按钮写 label 加 url（打开链接，只能是 https://）或 command（点了直接在群里 @机器人 发出这句话）。
-# 一行放三个时每个只显示得下四五个字（跳转按钮前面 QQ 还会加一个链接图标），字多的按钮少放几个一行。
+# 要照顾手机：手机上一行放三个时每个只显示得下一个字，所以每行最多两个，每个不超过 5 个字；
+# 更长的（如「Claude Code 怎么接」）单独一行。单元测试会按这个规则检查。
 # 格式不对时只是不带按钮，欢迎语照发，日志里有 WARNING 说明哪个按钮不对。
 # 机器人没开通按钮权限时，也会自动改发不带按钮的欢迎语。
 welcome_buttons:
@@ -46,14 +47,14 @@ welcome_buttons:
       url: "https://docs.lmuai.ai/cn/docs/guide/getting-started"
     - label: "报错速查"
       url: "https://docs.lmuai.ai/cn/docs/guide/errors"
-    - label: "常见问题"
+  - - label: "常见问题"
       url: "https://docs.lmuai.ai/cn/docs/guide/faq"
+    - label: "怎么查余额"
+      command: "怎么查余额和用量？"
   - - label: "Claude Code 怎么接"
       command: "Claude Code 怎么接？"
   - - label: "报错怎么办"
       command: "报 401 或 429 是什么意思，怎么办？"
-    - label: "怎么查余额"
-      command: "怎么查余额和用量？"
 
 # 回答末尾的「猜你想问」（选填，删掉这一段就不加）。按规则从上往下匹配：
 # 提问里出现某条规则的任一关键词（英文不区分大小写），就给出它的 prompts；提问一条都没命中时，再用回答去匹配。

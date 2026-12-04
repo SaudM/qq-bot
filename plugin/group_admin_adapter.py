@@ -651,7 +651,7 @@ class GroupAdminQQAdapter(QQAdapter):
         return name
 
     async def _ga_group_label(self, group_openid: str) -> str:
-        """``群名（openid）`` when /v2/groups/{id}/info answers, else the bare openid."""
+        """The group name when /v2/groups/{id}/info answers, else the bare openid."""
         name = self._ga_group_names.get(group_openid, "")
         if not name:
             try:
@@ -661,4 +661,4 @@ class GroupAdminQQAdapter(QQAdapter):
                 logger.debug("[%s] Group info lookup failed for %s: %s", self._log_tag, group_openid, exc)
             if name:
                 self._ga_group_names[group_openid] = name
-        return f"{name}（{group_openid}）" if name else group_openid
+        return name or group_openid  # the openid only when the group name is unknown

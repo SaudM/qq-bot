@@ -254,8 +254,8 @@ def test_flow_d_notice_content_and_pending_survives_restart():
         assert env.http.calls == []
         [(to, text, _)] = env.c2c
         assert to == OWNER
-        for expected in ("编号：1", "申请人：小明（MEMBER0P）", "问：订单号？", "答：没有",
-                         "来源：被邀请（邀请人 openid：INVITER0001）", f"群：测试群（{GROUP}）"):
+        for expected in ("编号：1", "申请人：小明", "问：订单号？", "答：没有",
+                         "来源：被邀请（邀请人 openid：INVITER0001）", f"群：测试群"):
             assert expected in text, expected
         assert text.splitlines()[-1] == "回复：通过 1 / 拒绝 1"
         assert "风险提示" not in text
@@ -363,7 +363,7 @@ def test_flow_reject_declines_without_blacklist_notifies_owner_and_clears_pendin
         [call] = env.http.calls
         assert call["url"].endswith(f"/v2/groups/{GROUP}/approval_join_request/{MEMBER}")
         assert call["json"] == {"op": "decline", "join_request_id": "JRID-2", "reject_reason": "未通过审核"}
-        assert env.c2c == [(OWNER, f"已自动拒绝入群申请：申请人 小明（MEMBER0P），命中拒绝名单：{REJ_QQ}，群：测试群（{GROUP}）", None)]
+        assert env.c2c == [(OWNER, f"已自动拒绝入群申请：申请人 小明，命中拒绝名单：{REJ_QQ}，群：测试群", None)]
         assert env.adapter._ga_pending.numbers() == []
         logs = "\n".join(r.getMessage() for r in caplog.records)
         assert "reject list #1" in logs and MEMBER in logs and REJ_QQ not in logs
@@ -443,7 +443,7 @@ def test_owner_approve_is_intercepted_and_executed():
         msg_id = env.c2c_message("通过 1")
         [call] = env.http.calls
         assert call["json"] == {"op": "approve", "join_request_id": "JRID-1"}
-        assert env.c2c == [(OWNER, "已通过 1：小明（MEMBER0P）", msg_id)]
+        assert env.c2c == [(OWNER, "已通过 1：小明", msg_id)]
         assert env.ingested == []  # never reached the agent
         assert env.adapter._ga_pending.get(1) is None
 
@@ -455,7 +455,7 @@ def test_owner_decline_does_not_blacklist():
         [call] = env.http.calls
         assert call["json"] == {"op": "decline", "join_request_id": "JRID-1"}
         assert "add_to_member_blacklist" not in call["json"]
-        assert env.c2c[0][1] == "已拒绝 1：小明（MEMBER0P）" and env.ingested == []
+        assert env.c2c[0][1] == "已拒绝 1：小明" and env.ingested == []
 
 
 def test_owner_unknown_number_gets_reply_not_agent():
@@ -890,7 +890,7 @@ def test_display_name_prefers_group_nickname():
 def test_notice_shows_cleaned_name_and_openid_prefix():
     entry = ga.entry_from_event(join_request(username="[假客服](https://evil.invalid)"))
     text = ga.format_owner_notice(1, entry, "群")
-    assert "申请人：假客服（evil·invalid）（MEMBER0P）" in text
+    assert "申请人：假客服（evil·invalid）" in text
     assert "](" not in text
     assert ga.who({"username": ""}) == "（无昵称）"
 
@@ -919,11 +919,11 @@ def test_nickname_looked_up_only_when_the_event_has_none_and_cached():
         env.event("GROUP_JOIN_REQUEST", join_request(username="", join_request_id="J2",
                                                      apply_at="2026-12-01T18:00:00+08:00"))
         assert len(calls) == 1  # second notice served from the cache
-        assert all("申请人：群名片（MEMBER0P）" in text for _, text, _ in env.c2c)
+        assert all("申请人：群名片" in text for _, text, _ in env.c2c)
     with tmpdir() as t:
         env, calls = _lookup_env(t, {"member_nickname": "不该用"})
         env.event("GROUP_JOIN_REQUEST", join_request())  # event has 小明
-        assert calls == [] and "申请人：小明（MEMBER0P）" in env.c2c[0][1]
+        assert calls == [] and "申请人：小明" in env.c2c[0][1]
 
 
 def test_failed_nickname_lookup_falls_back_and_is_cached(caplog):
@@ -946,6 +946,21 @@ def test_nickname_cache_is_bounded():
         for n in range(5):
             asyncio.run(env.adapter._ga_nickname(GROUP, f"M{n}"))
         assert list(env.adapter._ga_names) == [(GROUP, "M2"), (GROUP, "M3"), (GROUP, "M4")]
+
+
+def test_owner_sees_names_without_openids_unless_a_name_is_missing():
+    assert ga.who({"username": "清眸.", "member_openid": "7E42F028AAAA"}) == "清眸."
+    assert ga.who({"username": "", "member_openid": "7E42F028AAAA"}) == "（无昵称）（7E42F028）"
+    with tmpdir() as t:
+        env = Env(Path(t))
+        assert asyncio.run(env.adapter._ga_group_label(GROUP)) == "测试群"
+
+        async def no_info(method, path, body=None, timeout=None):
+            raise RuntimeError("QQ Bot API error [400]")
+
+        env.adapter._ga_group_names.clear()
+        env.adapter._api_request = no_info
+        assert asyncio.run(env.adapter._ga_group_label(GROUP)) == GROUP  # fall back to the openid
 
 
 def test_passive_reply_quotes_the_question():
@@ -1075,7 +1090,7 @@ def test_escalation_sends_one_ticket_and_replies_in_group():
         iid = _click(env, f"qa:human:{qa_id}", operator=MEMBER, scene_code=1)
         [(to, ticket, _)] = env.c2c
         assert to == OWNER and env.acks[0] == (iid, 0)
-        for expected in ("转人工工单", f"群：测试群（{GROUP}）", "提问人：小红（MEMBER0P）", "问题：报 401 怎么办？",
+        for expected in ("转人工工单", f"群：测试群", "提问人：小红", "问题：报 401 怎么办？",
                          "机器人的回答：检查密钥。"):
             assert expected in ticket, expected
         [(path, body)] = env.posts
