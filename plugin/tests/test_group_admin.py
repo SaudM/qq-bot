@@ -253,7 +253,7 @@ def test_flow_d_notice_content_and_pending_survives_restart():
         assert env.http.calls == []
         [(to, text, _)] = env.c2c
         assert to == OWNER
-        for expected in ("编号：1", "申请人：小明", "问：订单号？", "答：没有",
+        for expected in ("编号：1", "申请人：小明（MEMBER0P）", "问：订单号？", "答：没有",
                          "来源：被邀请（邀请人 openid：INVITER0001）", f"群：测试群（{GROUP}）"):
             assert expected in text, expected
         assert text.splitlines()[-1] == "回复：通过 1 / 拒绝 1"
@@ -362,7 +362,7 @@ def test_flow_reject_declines_without_blacklist_notifies_owner_and_clears_pendin
         [call] = env.http.calls
         assert call["url"].endswith(f"/v2/groups/{GROUP}/approval_join_request/{MEMBER}")
         assert call["json"] == {"op": "decline", "join_request_id": "JRID-2", "reject_reason": "未通过审核"}
-        assert env.c2c == [(OWNER, f"已自动拒绝入群申请：申请人 小明，命中拒绝名单：{REJ_QQ}，群：测试群（{GROUP}）", None)]
+        assert env.c2c == [(OWNER, f"已自动拒绝入群申请：申请人 小明（MEMBER0P），命中拒绝名单：{REJ_QQ}，群：测试群（{GROUP}）", None)]
         assert env.adapter._ga_pending.numbers() == []
         logs = "\n".join(r.getMessage() for r in caplog.records)
         assert "reject list #1" in logs and MEMBER in logs and REJ_QQ not in logs
@@ -442,7 +442,7 @@ def test_owner_approve_is_intercepted_and_executed():
         msg_id = env.c2c_message("通过 1")
         [call] = env.http.calls
         assert call["json"] == {"op": "approve", "join_request_id": "JRID-1"}
-        assert env.c2c == [(OWNER, "已通过 1：小明", msg_id)]
+        assert env.c2c == [(OWNER, "已通过 1：小明（MEMBER0P）", msg_id)]
         assert env.ingested == []  # never reached the agent
         assert env.adapter._ga_pending.get(1) is None
 
@@ -454,7 +454,7 @@ def test_owner_decline_does_not_blacklist():
         [call] = env.http.calls
         assert call["json"] == {"op": "decline", "join_request_id": "JRID-1"}
         assert "add_to_member_blacklist" not in call["json"]
-        assert env.c2c[0][1] == "已拒绝 1：小明" and env.ingested == []
+        assert env.c2c[0][1] == "已拒绝 1：小明（MEMBER0P）" and env.ingested == []
 
 
 def test_owner_unknown_number_gets_reply_not_agent():
@@ -817,6 +817,132 @@ def test_plain_send_without_followups_is_the_bundled_send():
         env.adapter._ensure_connected = connected
         asyncio.run(env.adapter.send(GROUP, "gateway.startup.online"))  # system notice: no metadata
         assert env.group_keyboards == [None]
+
+
+# ── Display names and quoted replies (issue #11) ──
+
+def test_clean_name_strips_markup_newlines_and_long_names():
+    cleaned = ga.clean_name("[点我](https://evil.invalid)\n<qqbot-at-everyone />*粗*")
+    assert not any(c in cleaned for c in "[]()<>*\n") and "点我" in cleaned
+    assert ga.clean_name("小贪吃（二号）") == "小贪吃（二号）" and ga.clean_name("小明(2)") == "小明（2）"
+    assert len(ga.clean_name("长" * 50)) == ga.NAME_MAX and ga.clean_name("长" * 50).endswith("…")
+    assert ga.clean_name(None) == "" and ga.clean_name("ＡＢ") == "AB"
+    # QQ links bare addresses: no scheme, no "a.b" left
+    for raw in ("https://evil.invalid/x", "HTTP://a.b", "www.evil.invalid", "ftp://x.y", "ｈｔｔｐｓ：／／ａ．ｂ"):
+        cleaned = ga.clean_name(raw)
+        assert "://" not in cleaned and not __import__("re").search(r"\w\.\w", cleaned), (raw, cleaned)
+    assert ga.clean_name("J.Smith 3.14") == "J·Smith 3·14" and ga.clean_name("小明.") == "小明."
+
+
+def test_display_name_prefers_group_nickname():
+    assert ga.display_name({"member_nickname": "群名片", "username": "QQ昵称"}) == "群名片"
+    assert ga.display_name({"member_nickname": " ", "username": "QQ昵称"}) == "QQ昵称"
+    assert ga.display_name({}) == "" and ga.display_name(None) == ""
+
+
+def test_notice_shows_cleaned_name_and_openid_prefix():
+    entry = ga.entry_from_event(join_request(username="[假客服](https://evil.invalid)"))
+    text = ga.format_owner_notice(1, entry, "群")
+    assert "申请人：假客服（evil·invalid）（MEMBER0P）" in text
+    assert "](" not in text
+    assert ga.who({"username": ""}) == "（无昵称）"
+
+
+def _lookup_env(t, answer):
+    """Env whose member-info API returns *answer* (a dict) or raises it (an Exception); counts calls."""
+    env = Env(Path(t), keywords=())
+    calls = []
+
+    async def api_request(method, path, body=None, timeout=None):
+        if "/members/" in path:
+            calls.append(path)
+            if isinstance(answer, Exception):
+                raise answer
+            return answer
+        return {"group_name": "测试群"} if path.endswith("/info") else {}
+
+    env.adapter._api_request = api_request
+    return env, calls
+
+
+def test_nickname_looked_up_only_when_the_event_has_none_and_cached():
+    with tmpdir() as t:
+        env, calls = _lookup_env(t, {"member_nickname": "[群名片]", "username": "QQ昵称"})
+        env.event("GROUP_JOIN_REQUEST", join_request(username=""))
+        env.event("GROUP_JOIN_REQUEST", join_request(username="", join_request_id="J2",
+                                                     apply_at="2026-12-01T18:00:00+08:00"))
+        assert len(calls) == 1  # second notice served from the cache
+        assert all("申请人：群名片（MEMBER0P）" in text for _, text, _ in env.c2c)
+    with tmpdir() as t:
+        env, calls = _lookup_env(t, {"member_nickname": "不该用"})
+        env.event("GROUP_JOIN_REQUEST", join_request())  # event has 小明
+        assert calls == [] and "申请人：小明（MEMBER0P）" in env.c2c[0][1]
+
+
+def test_failed_nickname_lookup_falls_back_and_is_cached(caplog):
+    with tmpdir() as t:
+        env, calls = _lookup_env(t, RuntimeError("QQ Bot API error [400] 应用无接口访问权限"))
+        with caplog.at_level(logging.INFO):
+            env.event("GROUP_JOIN_REQUEST", join_request(username=""))
+            asyncio.run(env.adapter._ga_nickname(GROUP, MEMBER))
+        assert len(calls) == 1 and "申请人：（无昵称）（MEMBER0P）" in env.c2c[0][1]
+        assert caplog.text.count("Nickname lookup failed") == 1
+        env.adapter._ga_names[(GROUP, MEMBER)] = (0, "")  # miss expired
+        asyncio.run(env.adapter._ga_nickname(GROUP, MEMBER))
+        assert len(calls) == 2
+
+
+def test_nickname_cache_is_bounded():
+    with tmpdir() as t:
+        env, _ = _lookup_env(t, {"username": "x"})
+        env.adapter._GA_NAME_CACHE_MAX = 3
+        for n in range(5):
+            asyncio.run(env.adapter._ga_nickname(GROUP, f"M{n}"))
+        assert list(env.adapter._ga_names) == [(GROUP, "M2"), (GROUP, "M3"), (GROUP, "M4")]
+
+
+def test_passive_reply_quotes_the_question():
+    with tmpdir() as t:
+        env = Env(Path(t))
+        body = env.adapter._build_text_body("答案", "MSG-1")
+        assert body["message_reference"] == {"message_id": "MSG-1", "ignore_get_message_error": True}
+        assert "message_reference" not in env.adapter._build_text_body("主动消息")
+
+
+def test_quote_refused_once_falls_back_and_stops_quoting(caplog):
+    with tmpdir() as t:
+        env = Env(Path(t))
+        bodies = []
+
+        async def post(path, body):
+            bodies.append(body)
+            if "message_reference" in body:
+                raise RuntimeError("QQ Bot API error [400] /v2/groups/x/messages: message_reference 不支持")
+            return SendResult(success=True)
+
+        env.adapter._post_message = post
+        with caplog.at_level(logging.WARNING):
+            asyncio.run(env.adapter._send_text_to("group", GROUP, "a", "M1"))
+            asyncio.run(env.adapter._send_text_to("group", GROUP, "b", "M2"))
+        assert ["message_reference" in b for b in bodies] == [True, False, False]
+        assert "replies are sent without quoting" in caplog.text
+
+
+def test_other_400_errors_still_raise_and_keep_quoting():
+    with tmpdir() as t:
+        env = Env(Path(t))
+
+        async def post(path, body):
+            raise RuntimeError("QQ Bot API error [400] 内容违规")
+
+        env.adapter._post_message = post
+        try:
+            asyncio.run(env.adapter._send_text_to("group", GROUP, "a", "M1"))
+        except RuntimeError:
+            pass
+        else:
+            raise AssertionError("should raise")
+        assert env.adapter._ga_quote_ok
 
 
 def test_review_notice_and_welcome_never_get_followups():
