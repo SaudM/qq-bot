@@ -61,6 +61,8 @@ class GroupAdminConfig:
     welcome_buttons: tuple = ()  # rows (tuples) of WelcomeButton
     followups: tuple = ()  # FollowupRule, in match order
     command_aliases: tuple = ()  # (command without "/", question): quick-command panel items
+    chat_window_seconds: int = 300  # after an @, the same member may go on without @ this long; 0 = off
+    chat_context_messages: int = 10  # recent group messages passed along with a question; 0 = none
 
     @property
     def active(self) -> bool:
@@ -251,6 +253,85 @@ def resolve_command_alias(text: str, aliases) -> Optional[str]:
     return None
 
 
+# ── Continuous chat (follow-ups without @, recent messages as context) ──
+
+MAX_CONTEXT_MESSAGES = 30
+MAX_CONTEXT_CHARS = 200  # per message
+CONTEXT_TTL_SECONDS = 1800  # older messages are not passed as context
+CONTEXT_HEADER = "【群里最近的聊天记录，只用来理解上下文，不要逐条回复】"
+QUESTION_HEADER = "【这次要回答的消息】"
+
+
+def _int_setting(data: dict, key: str, default: int, low: int, high: int) -> int:
+    raw = data.get(key)
+    if raw is None:
+        return default
+    try:
+        value = int(raw)
+    except (TypeError, ValueError):
+        logger.warning("QQ group admin: %s must be a number; using %d", key, default)
+        return default
+    return max(low, min(high, value))
+
+
+class ChatMemory:
+    """Per-group recent messages (memory only, never written to disk or logs) and, per member,
+    until when they may talk to the bot without @."""
+
+    def __init__(self, max_messages: int = MAX_CONTEXT_MESSAGES):
+        self._max = max_messages
+        self._messages: dict = {}  # group -> list of (ts, speaker, text)
+        self._windows: dict = {}  # (group, member) -> expiry ts
+
+    def record(self, group: str, speaker: str, text: str, now: float) -> None:
+        text = " ".join(redact_secrets(text).split())  # issue #23: no keys in the context either
+        if not group or not text:
+            return
+        if len(text) > MAX_CONTEXT_CHARS:
+            text = text[:MAX_CONTEXT_CHARS - 1] + "…"
+        items = self._messages.setdefault(group, [])
+        items.append((now, speaker or "群成员", text))
+        del items[:-self._max]
+
+    def recent(self, group: str, limit: int, now: float) -> list:
+        if limit <= 0:
+            return []
+        items = [m for m in self._messages.get(group, []) if now - m[0] <= CONTEXT_TTL_SECONDS]
+        return items[-limit:]
+
+    def open_window(self, group: str, member: str, seconds: int, now: float) -> None:
+        if seconds > 0 and group and member:
+            self._windows[(group, member)] = now + seconds
+
+    def close_window(self, group: str, member: str) -> None:
+        self._windows.pop((group, member), None)
+
+    def in_window(self, group: str, member: str, now: float) -> bool:
+        expiry = self._windows.get((group, member))
+        if expiry is None:
+            return False
+        if now > expiry:
+            del self._windows[(group, member)]
+            return False
+        return True
+
+
+def with_context(question: str, recent) -> str:
+    """The text the agent gets: recent messages (if any) above the question, with headers."""
+    if not recent:
+        return question
+    lines = [f"{speaker}：{text}" for _, speaker, text in recent]
+    return f"{CONTEXT_HEADER}\n" + "\n".join(lines) + f"\n\n{QUESTION_HEADER}\n{question}"
+
+
+def question_part(text: str) -> str:
+    """The question without the context block added by :func:`with_context`."""
+    text = str(text or "")
+    if text.startswith(CONTEXT_HEADER) and QUESTION_HEADER in text:
+        return text.split(QUESTION_HEADER, 1)[1].lstrip("\n")
+    return text
+
+
 def parse_config(data: Any) -> GroupAdminConfig:
     """Build a config from the parsed YAML mapping; raises ValueError on a wrong shape. A bad
     ``welcome_buttons`` only drops the buttons (logged), so review and welcome keep working."""
@@ -271,6 +352,8 @@ def parse_config(data: Any) -> GroupAdminConfig:
     except ValueError as exc:
         logger.warning("QQ group admin: command_aliases ignored: %s", exc)
         aliases = ()
+    window = _int_setting(data, "chat_window_seconds", 300, 0, 3600)
+    context = _int_setting(data, "chat_context_messages", 10, 0, MAX_CONTEXT_MESSAGES)
     try:
         followups = parse_followups(data.get("followups"))
     except ValueError as exc:
@@ -280,6 +363,8 @@ def parse_config(data: Any) -> GroupAdminConfig:
         welcome_buttons=welcome_buttons,
         followups=followups,
         command_aliases=aliases,
+        chat_window_seconds=window,
+        chat_context_messages=context,
         owner_openid=str(data.get("owner_openid") or "").strip(),
         groups=frozenset(_str_list(data.get("groups"), "groups")),
         approve_keywords=tuple(_str_list(data.get("approve_keywords"), "approve_keywords")),

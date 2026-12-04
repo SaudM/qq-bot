@@ -31,6 +31,12 @@ from . import group_admin as ga
 logger = logging.getLogger(__name__)
 
 GROUP_MEMBER_EVENT_INTENT = 1 << 24
+# channel_overrides key holding the persona for private chats (C2C has no fixed chat id to key on);
+# every C2C message carries it as parent_chat_id, which Hermes checks after the chat id.
+DM_PERSONA_KEY = "__QQ_DM__"
+BOT_SPEAKER = "灵眸小助手"
+_MENTION_TOKEN_RE = re.compile(r"<@!?[A-Za-z0-9_-]+>")
+_LEADING_AT_RE = re.compile(r"^@\S+\s*")
 # PUT /interactions/{id} result codes (QQ: 0 成功, 4 没有权限).
 INTERACTION_OK, INTERACTION_NO_PERMISSION = 0, 4
 _OPENID_RE = re.compile(r"^[A-Za-z0-9_-]+$")
@@ -66,6 +72,9 @@ class GroupAdminQQAdapter(QQAdapter):
         self._ga_group_names: dict[str, str] = {}
         self._ga_tasks: set = set()
         self._ga_sync_running = False
+        self._ga_chat = ga.ChatMemory()
+        self._ga_bot_ids: dict[str, str] = {}  # group -> the bot's member_openid there
+        self._ga_full_mode_logged = False
         self._ga_quote_ok = True  # False after QQ refused a quoted reply once
         self._ga_names: dict = {}  # (group, member) -> (expiry, nickname or ""), see _ga_nickname
         self._ga_name_lookup_warned = False
@@ -97,6 +106,8 @@ class GroupAdminQQAdapter(QQAdapter):
             return
         if event_type in self._GA_EVENTS:
             self._ga_spawn(self._ga_on_event(event_type, payload.get("d"), payload.get("id")))
+        elif event_type == "GROUP_MESSAGE_CREATE":  # "获取群内全部消息" mode; the bundled adapter drops it
+            self._ga_spawn(self._ga_on_full_group_message(payload.get("d")))
         elif event_type in ("READY", "RESUMED") and not self._ga_sync_running:
             # Requests filed while we were offline are not pushed again; fetch them (issue #3).
             self._ga_sync_running = True
@@ -125,15 +136,87 @@ class GroupAdminQQAdapter(QQAdapter):
         if group_openid and not self._is_group_allowed(group_openid, member):
             logger.info("[%s] Group @-message dropped by group ACL (group_policy=%s): group_openid=%s",
                         self._log_tag, self._group_policy, group_openid)
-        else:  # a quick-command panel item arrives as "/<name>": turn it into its question
-            content = ga.resolve_command_alias(content, self._ga_config().command_aliases) or content
-        await super()._handle_group_message(d, msg_id, content, author, timestamp)
+            await super()._handle_group_message(d, msg_id, content, author, timestamp)
+            return
+        await self._ga_group_turn(d, msg_id, content, author, timestamp)
+
+    # ── Continuous chat: GROUP_MESSAGE_CREATE, recent messages as context, follow-ups without @ ──
+
+    async def _ga_on_full_group_message(self, d: Any) -> None:
+        """Every group message in "获取群内全部消息" mode. Kept in memory as context; answered when it
+        @s the bot, or when its sender @'d the bot within ``chat_window_seconds`` and does not @
+        someone else now. The same message may also arrive as GROUP_AT_MESSAGE_CREATE: the shared
+        message-id dedup lets only the first one through."""
+        if not isinstance(d, dict):
+            return
+        msg_id = str(d.get("id") or "")
+        if not msg_id or self._dedup.is_duplicate(msg_id):
+            return
+        group_openid = str(d.get("group_openid") or "")
+        author = d.get("author") if isinstance(d.get("author"), dict) else {}
+        member = str(author.get("member_openid") or "")
+        if not group_openid or not self._is_group_allowed(group_openid, member) or author.get("bot"):
+            return
+        content = str(d.get("content") or "").strip()
+        mentions = [m for m in d.get("mentions") or [] if isinstance(m, dict)]
+        bot_id = await self._ga_bot_openid(group_openid)
+        to_bot = [m for m in mentions if m.get("is_you") or (bot_id and m.get("member_openid") == bot_id)
+                  or (m.get("bot") and not bot_id)]
+        addressed = bool(to_bot) or bool(bot_id and f"<@{bot_id}>" in content)
+        to_others = len(mentions) > len(to_bot)
+        if not self._ga_full_mode_logged:
+            self._ga_full_mode_logged = True
+            logger.info("[%s] Receiving all group messages (GROUP_MESSAGE_CREATE): fields=%s mention_fields=%s",
+                        self._log_tag, sorted(d), sorted({k for m in mentions for k in m}))
+        now = time.time()
+        if addressed or (not to_others and self._ga_chat.in_window(group_openid, member, now)):
+            await self._ga_group_turn(d, msg_id, self._ga_strip_mentions(content), author,
+                                      str(d.get("timestamp") or ""))
+            return
+        if to_others:
+            self._ga_chat.close_window(group_openid, member)
+        self._ga_chat.record(group_openid, ga.display_name(author), self._ga_strip_mentions(content), now)
+
+    @staticmethod
+    def _ga_strip_mentions(content: str) -> str:
+        return _LEADING_AT_RE.sub("", _MENTION_TOKEN_RE.sub("", content or "").strip()).strip()
+
+    async def _ga_group_turn(self, d, msg_id, content, author, timestamp) -> None:
+        """Hand one group message to the agent: panel command -> question, recent messages above it,
+        and (re)open the sender's follow-up window. Slash commands go through untouched."""
+        cfg = self._ga_config()
+        group_openid = str(d.get("group_openid") or "")
+        member = str(author.get("member_openid") or "")
+        now = time.time()
+        question = ga.resolve_command_alias(content, cfg.command_aliases) or content
+        text = question
+        if not question.lstrip().startswith("/"):  # slash commands: no context, not remembered as chat
+            text = ga.with_context(question, self._ga_chat.recent(group_openid, cfg.chat_context_messages, now))
+            self._ga_chat.open_window(group_openid, member, cfg.chat_window_seconds, now)
+            self._ga_chat.record(group_openid, ga.display_name(author), question, now)
+        await super()._handle_group_message(d, msg_id, text, author, timestamp)
+
+    async def _ga_bot_openid(self, group_openid: str) -> str:
+        """The bot's own member_openid in *group_openid* (GET /v2/groups/{id}/bot_state), cached."""
+        if group_openid not in self._ga_bot_ids:
+            try:
+                data = await self._api_request("GET", f"/v2/groups/{quote(group_openid, safe='')}/bot_state")
+            except Exception as exc:
+                logger.debug("[%s] bot_state lookup failed for %s: %s", self._log_tag, group_openid, exc)
+                return ""
+            self._ga_bot_ids[group_openid] = str((data or {}).get("member_openid") or "")
+            logger.info("[%s] Group %s message setting: %s", self._log_tag, group_openid,
+                        (data or {}).get("recv_msg_setting", "?"))
+        return self._ga_bot_ids[group_openid]
 
     async def _ingest(self, d, msg_id, content, attachments, timestamp, *, chat_id, qq_chat_type,
                       verbose=False, **source_kwargs) -> None:
-        """Mask API keys (``sk-...``) before a message reaches Hermes (issue #23): the text, the
-        quoted message and the raw event Hermes keeps, so a key a user pastes by mistake is not
-        stored in the session or sent to the model. Logs only how many were masked."""
+        """Private chats carry the persona key (see DM_PERSONA_KEY). API keys (``sk-...``) are masked
+        before a message reaches Hermes (issue #23): the text, the quoted message and the raw event
+        Hermes keeps, so a key a user pastes by mistake is not stored in the session or sent to the
+        model. Logs only how many were masked."""
+        if qq_chat_type == "c2c":
+            source_kwargs.setdefault("parent_chat_id", DM_PERSONA_KEY)
         clean_d, in_event = ga.redact_event(d) if isinstance(d, dict) else (d, 0)
         # The text is the event's content (maybe without the @-prefix): count it once, plus the quote.
         in_quote = in_event - (ga.count_secrets(d.get("content")) if isinstance(d, dict) else 0)
@@ -141,8 +224,8 @@ class GroupAdminQQAdapter(QQAdapter):
         if masked:
             logger.info("[%s] Masked %d API key(s) in a %s message before handing it over", self._log_tag,
                         masked, qq_chat_type)
-        await super()._ingest(clean_d, msg_id, ga.redact_secrets(content), attachments, timestamp,
-                              chat_id=chat_id, qq_chat_type=qq_chat_type, verbose=verbose, **source_kwargs)
+        await super()._ingest(clean_d, msg_id, ga.redact_secrets(content), attachments, timestamp, chat_id=chat_id,
+                              qq_chat_type=qq_chat_type, verbose=verbose, **source_kwargs)
 
     async def _handle_c2c_message(self, d, msg_id, content, author, timestamp) -> None:
         content = ga.resolve_command_alias(content, self._ga_config().command_aliases) or content
@@ -165,8 +248,11 @@ class GroupAdminQQAdapter(QQAdapter):
         through *metadata*. Slash-command replies (the question starts with "/"), ephemeral
         replies, and everything sent outside this path (review notices, welcome, system notices)
         get none. The answer text itself is never changed."""
+        source = getattr(event, "source", None)
+        if getattr(source, "chat_type", "") == "group" and text_content:
+            self._ga_chat.record(str(source.chat_id), BOT_SPEAKER, text_content, time.time())
         try:
-            prompts = self._ga_followup_prompts(getattr(event, "text", "") or "", text_content,
+            prompts = self._ga_followup_prompts(ga.question_part(getattr(event, "text", "") or ""), text_content,
                                                 is_ephemeral_response)
             if prompts:
                 metadata = {**(metadata or {}), self._GA_FOLLOWUPS_KEY: prompts}
@@ -185,7 +271,7 @@ class GroupAdminQQAdapter(QQAdapter):
         """``(qa_id, allowed openids)`` for a final answer to a group question (issue #5), else None.
         Only the asker and the owner may click; slash commands and ephemeral replies get none."""
         source = getattr(event, "source", None)
-        question = str(getattr(event, "text", "") or "")
+        question = ga.question_part(str(getattr(event, "text", "") or ""))
         if (ephemeral or getattr(source, "chat_type", "") != "group" or not answer or not answer.strip()
                 or not question.strip() or question.lstrip().startswith("/")):
             return None

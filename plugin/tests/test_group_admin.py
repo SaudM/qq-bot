@@ -855,7 +855,8 @@ def test_group_panel_command_becomes_its_question():
         for msg_id, text in (("a1", "/找人工客服"), ("a2", "/help"), ("a3", "普通问题")):
             asyncio.run(env.adapter._handle_group_message(
                 {"id": msg_id, "group_openid": GROUP}, msg_id, text, {"member_openid": MEMBER}, ""))
-        assert [content for _, content, _ in env.ingested] == ["怎么联系人工客服？", "/help", "普通问题"]
+        assert [ga.question_part(content) for _, content, _ in env.ingested] == ["怎么联系人工客服？", "/help", "普通问题"]
+        assert "/help" not in env.ingested[2][1]  # a slash command is not kept as chat context
 
 
 def test_private_panel_command_becomes_its_question():
@@ -1191,6 +1192,176 @@ def test_redact_event_counts_and_copies():
     out, n = ga.redact_event(d)
     assert n == 3 and out["content"] == "sk-*** sk-***" and out["msg_elements"] == [{"content": "sk-***"}, "junk"]
     assert d["content"] == f"{KEY} {KEY}" and d["msg_elements"][0]["content"] == KEY
+
+
+# ── Continuous chat and private-chat persona (issue #29) ──
+
+CHAT_YAML = """command_aliases:
+  "找人工客服": "怎么联系人工客服？"
+  "Claude Code": "Claude Code 怎么接？"
+chat_window_seconds: 300
+chat_context_messages: 3
+"""
+BOT = "BOT0PENID0000000000000000000001"
+ALICE, BOB = "ALICE000000000000000000000000001", "BOB00000000000000000000000000001"
+
+
+def test_chat_settings_defaults_and_clamping():
+    assert (ga.parse_config({}).chat_window_seconds, ga.parse_config({}).chat_context_messages) == (300, 10)
+    cfg = ga.parse_config({"chat_window_seconds": 99999, "chat_context_messages": -5})
+    assert (cfg.chat_window_seconds, cfg.chat_context_messages) == (3600, 0)
+    assert ga.parse_config({"chat_window_seconds": "x"}).chat_window_seconds == 300
+
+
+def test_chat_memory_window_and_context():
+    mem = ga.ChatMemory(max_messages=3)
+    for n in range(5):
+        mem.record("G", f"p{n}", f"m{n}", now=100 + n)
+    assert [t for _, _, t in mem.recent("G", 10, now=110)] == ["m2", "m3", "m4"]
+    assert mem.recent("G", 10, now=100 + ga.CONTEXT_TTL_SECONDS + 50) == []  # too old
+    assert mem.recent("G", 0, now=110) == []
+    mem.record("G", "", "x" * 500, now=111)
+    assert len(mem.recent("G", 1, now=111)[0][2]) == ga.MAX_CONTEXT_CHARS
+    mem.open_window("G", "A", 300, now=0)
+    assert mem.in_window("G", "A", now=299) and not mem.in_window("G", "B", now=1)
+    assert not mem.in_window("G", "A", now=301)
+    mem.open_window("G", "A", 0, now=0)
+    assert not mem.in_window("G", "A", now=0)
+
+
+def test_with_context_and_question_part_round_trip():
+    text = ga.with_context("怎么开通？", [(0, "小明", "我也想问"), (1, "灵眸小助手", "请看文档")])
+    assert text.startswith(ga.CONTEXT_HEADER) and "小明：我也想问\n灵眸小助手：请看文档" in text
+    assert ga.question_part(text) == "怎么开通？"
+    assert ga.with_context("q", []) == "q" and ga.question_part("q") == "q"
+
+
+def _chat_env(t):
+    env = _buttons_env(t, extra=CHAT_YAML)
+    a = env.adapter
+    a._group_policy, a._group_allow_from = "allowlist", [GROUP]
+    a._ga_bot_ids[GROUP] = BOT
+    return env
+
+
+def _full(env, member, content, mentions=(), name="", msg_id=None):
+    d = {"id": msg_id or f"m-{time.monotonic_ns()}", "group_openid": GROUP, "content": content,
+         "author": {"member_openid": member, "username": name}, "timestamp": "",
+         "mentions": [{"member_openid": m, "bot": m == BOT} for m in mentions]}
+    asyncio.run(env.adapter._ga_on_full_group_message(d))
+    return d["id"]
+
+
+def test_full_mode_answers_mention_then_follow_ups_without_mention():
+    with tmpdir() as t:
+        env = _chat_env(t)
+        _full(env, BOB, "今天好热", name="小黑")
+        _full(env, ALICE, "<@BOT0PENID0000000000000000000001> 怎么开通", mentions=[BOT], name="小红")
+        _full(env, ALICE, "那 Base URL 呢", name="小红")  # no @, inside the window
+        _full(env, BOB, "我也想知道", name="小黑")  # Bob never @'d the bot
+        assert [ga.question_part(text) for _, text, _ in env.ingested] == ["怎么开通", "那 Base URL 呢"]
+        first, second = env.ingested[0][1], env.ingested[1][1]
+        assert "小黑：今天好热" in first and "小红：怎么开通" not in first  # context excludes the question
+        assert "小红：怎么开通" in second
+
+
+def test_full_mode_window_closes_on_mentioning_someone_else_or_timeout():
+    with tmpdir() as t:
+        env = _chat_env(t)
+        _full(env, ALICE, "在吗", mentions=[BOT])
+        _full(env, ALICE, "@小黑 你看下", mentions=[BOB])
+        _full(env, ALICE, "算了")
+        assert len(env.ingested) == 1
+        _full(env, ALICE, "再问一个", mentions=[BOT])
+        env.adapter._ga_chat._windows[(GROUP, ALICE)] = time.time() - 1  # expired
+        _full(env, ALICE, "还在吗")
+        assert len(env.ingested) == 2
+
+
+def test_full_mode_ignores_bots_other_groups_and_duplicates():
+    with tmpdir() as t:
+        env = _chat_env(t)
+        d = {"id": "dup", "group_openid": GROUP, "content": "hi", "author": {"member_openid": ALICE},
+             "mentions": [{"member_openid": BOT, "bot": True}]}
+        asyncio.run(env.adapter._ga_on_full_group_message(d))
+        asyncio.run(env.adapter._ga_on_full_group_message(dict(d)))
+        asyncio.run(env.adapter._ga_on_full_group_message({**d, "id": "o", "group_openid": OTHER_GROUP}))
+        asyncio.run(env.adapter._ga_on_full_group_message({**d, "id": "b", "author": {"member_openid": "X", "bot": True}}))
+        assert len(env.ingested) == 1
+
+
+def test_at_message_path_gets_context_alias_and_opens_window():
+    with tmpdir() as t:
+        env = _chat_env(t)
+        _full(env, BOB, "前面的话", name="小黑")
+        asyncio.run(env.adapter._handle_group_message(
+            {"id": "a1", "group_openid": GROUP}, "a1", "/找人工客服", {"member_openid": ALICE, "username": "小红"}, ""))
+        text = env.ingested[0][1]
+        assert ga.question_part(text) == "怎么联系人工客服？" and "小黑：前面的话" in text
+        assert env.adapter._ga_chat.in_window(GROUP, ALICE, time.time())
+
+
+def test_slash_commands_pass_through_without_context():
+    with tmpdir() as t:
+        env = _chat_env(t)
+        _full(env, BOB, "前面的话")
+        asyncio.run(env.adapter._handle_group_message(
+            {"id": "a2", "group_openid": GROUP}, "a2", "/help", {"member_openid": ALICE}, ""))
+        assert env.ingested[0][1] == "/help" and not env.adapter._ga_chat.in_window(GROUP, ALICE, time.time())
+
+
+def test_followups_use_the_question_not_the_context():
+    with tmpdir() as t:
+        env = _buttons_env(t, extra=FOLLOWUPS_YAML)
+        question = ga.with_context("你是谁", [(0, "小明", "怎么开通啊")])
+        sends, kbs = _final(env, question, "我是小助手")
+        assert kbs == [None]
+
+
+def test_private_chat_carries_the_persona_key_and_maps_aliases():
+    with tmpdir() as t:
+        env = _chat_env(t)
+        seen = []
+
+        async def bundled_ingest(self, d, msg_id, content, attachments, timestamp, *, chat_id, qq_chat_type,
+                                 verbose=False, **source_kwargs):
+            seen.append((qq_chat_type, content, source_kwargs.get("parent_chat_id")))
+
+        original = gaa.QQAdapter._ingest
+        gaa.QQAdapter._ingest = bundled_ingest
+        del env.adapter._ingest  # use the real override, not the Env fake
+        try:
+            env.adapter._dm_policy = "pairing"
+            env.c2c_message("/找人工客服", user=OTHER_USER)
+            asyncio.run(env.adapter._ingest({}, "g", "hi", None, "", chat_id=GROUP, qq_chat_type="group"))
+        finally:
+            gaa.QQAdapter._ingest = original
+        assert seen == [("c2c", "怎么联系人工客服？", gaa.DM_PERSONA_KEY), ("group", "hi", None)]
+
+
+def test_dm_persona_key_matches_the_renderer():
+    import re as _re
+    renderer = next(p for p in (PLUGIN_DIR.parent / "render_managed_config.py",
+                                PLUGIN_DIR.parent / "docker" / "render_managed_config.py") if p.is_file())
+    match = _re.search(r'^DM_PERSONA_KEY = "([^"]+)"', renderer.read_text(encoding="utf-8"), _re.M)
+    assert match and match.group(1) == gaa.DM_PERSONA_KEY
+
+
+def test_ticket_question_excludes_chat_context():
+    with tmpdir() as t:
+        env = Env(Path(t))
+        question = ga.with_context("报 401 怎么办？", [(0, "小黑", "今天好热")])
+        qa_id = _answer(env, question, "检查密钥。")
+        env.c2c.clear()
+        _click(env, f"qa:human:{qa_id}", operator=MEMBER, scene_code=1)
+        ticket = env.c2c[0][1]
+        assert "问题：报 401 怎么办？" in ticket and "今天好热" not in ticket and ga.CONTEXT_HEADER not in ticket
+
+
+def test_chat_memory_masks_keys():
+    mem = ga.ChatMemory()
+    mem.record("G", "小黑", f"我的 key {KEY}", now=0)
+    assert mem.recent("G", 1, now=1)[0][2] == "我的 key sk-***"
 
 
 def test_review_notice_and_welcome_never_get_followups():
