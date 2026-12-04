@@ -408,7 +408,10 @@ def parse_button_data(data: str) -> Optional[OwnerCommand]:
 
 NAME_MAX = 24
 # Markdown / markup characters a nickname could use to fake a link or break a notice.
-_NAME_UNSAFE_RE = re.compile(r"[\[\]()<>*_`#|~\\!]")
+_NAME_UNSAFE_RE = re.compile(r"[\[\]<>*_`#|~\\!]")
+# Round brackets are kept, as full-width ones: "小贪吃（二号）" stays readable, and a Markdown link
+# needs an ASCII "](" so it cannot form.
+_NAME_PARENS = str.maketrans({"(": "（", ")": "）"})
 
 
 # QQ turns bare web addresses into clickable links (checked 2026-12-03), so a nickname must not
@@ -420,7 +423,7 @@ _NAME_DOT_RE = re.compile(r"(?<=\w)\.(?=\w)")
 def clean_name(text: Any, limit: int = NAME_MAX) -> str:
     """A nickname safe to put in a notice: one line, no markup characters, no clickable web address,
     at most *limit* chars."""
-    name = _NAME_UNSAFE_RE.sub("", unicodedata.normalize("NFKC", str(text or "")))
+    name = _NAME_UNSAFE_RE.sub("", unicodedata.normalize("NFKC", str(text or ""))).translate(_NAME_PARENS)
     name = _NAME_DOT_RE.sub("·", _NAME_SCHEME_RE.sub("", name))
     name = " ".join(name.split())
     return name if len(name) <= limit else name[:limit - 1] + "…"
