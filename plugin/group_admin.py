@@ -580,10 +580,13 @@ def display_name(obj: Any) -> str:
 
 
 def who(entry: dict) -> str:
-    """``昵称（openid 前 8 位）`` for notices to the owner; the openid tells same-named people apart."""
-    name = clean_name(entry.get("username")) or "（无昵称）"
+    """The applicant / asker as the owner sees them: the cleaned nickname only. Without a nickname,
+    ``（无昵称）（openid 前 8 位）`` so the owner still has something to tell people apart."""
+    name = clean_name(entry.get("username"))
+    if name:
+        return name
     openid = str(entry.get("member_openid") or "")
-    return f"{name}（{openid[:8]}）" if openid else name
+    return f"（无昵称）（{openid[:8]}）" if openid else "（无昵称）"
 
 
 # ── Notification text ──
