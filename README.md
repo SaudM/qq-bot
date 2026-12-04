@@ -49,6 +49,7 @@ nousresearch/hermes-agent:v0.22.4（digest 钉死）
 ## 目录结构
 
 ```
+AGENTS.md / CLAUDE.md               给 AI agent 的说明：打包部署时逐项核对什么、改代码的规矩
 Dockerfile                          基础镜像（digest 钉死）+ 本仓库的文件；test 阶段跑全部单元测试
 config/config.yaml                  受管 Hermes 配置模板：模型、工具集、群 ACL 结构、人设、斜杠命令权限
 config/qq_group_admin.yaml          受管群管理配置模板：欢迎语、关键词规则
