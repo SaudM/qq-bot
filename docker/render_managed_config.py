@@ -23,7 +23,8 @@ What gets filled in (by structure, via ruamel round-trip so comments and the per
                  platforms.qqbot.group_allow_from / group_allowed_chats  <- every group
                  platforms.qqbot.allow_admin_from / group_allow_admin_from <- the owner
                  platforms.qqbot.channel_overrides: the single template entry keyed
-                 ``__ALL_GROUPS__`` is replaced by one copy per group, after the line
+                 ``__ALL_GROUPS__`` is replaced by one copy per group plus one for private
+                 chats (``__QQ_DM__``), after the line
                  ``{{KNOWLEDGE}}`` in its system_prompt is replaced by templates/knowledge.md
     qq_group_admin.yaml  owner_openid, groups, approve_keywords, reject_keywords
 
@@ -50,6 +51,9 @@ from ruamel.yaml.comments import CommentedMap, CommentedSeq
 from ruamel.yaml.scalarstring import DoubleQuotedScalarString, LiteralScalarString
 
 PLACEHOLDER_GROUP = "__ALL_GROUPS__"
+# Private chats get the same persona under this key; the plugin tags every C2C message with it
+# (plugin/group_admin_adapter.py DM_PERSONA_KEY).
+DM_PERSONA_KEY = "__QQ_DM__"
 # A line of its own in the persona; replaced by the whole knowledge file.
 PLACEHOLDER_KNOWLEDGE = "{{KNOWLEDGE}}"
 CONFIG_NAME = "config.yaml"
@@ -358,6 +362,7 @@ def render_config(text: str, groups: list[str], owner: str, knowledge: str, llm:
     rendered = CommentedMap()
     for gid in groups:
         rendered[DoubleQuotedScalarString(gid)] = copy.deepcopy(persona)
+    rendered[DoubleQuotedScalarString(DM_PERSONA_KEY)] = copy.deepcopy(persona)
     if getattr(overrides, "ca", None) is not None and overrides.ca.comment:
         rendered.ca.comment = overrides.ca.comment
     qq["channel_overrides"] = rendered

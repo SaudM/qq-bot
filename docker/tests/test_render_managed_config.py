@@ -87,8 +87,8 @@ def test_config_acl_filled_by_structure(rendered):
 def test_every_group_gets_the_same_persona(rendered):
     persona = template("config.yaml")["platforms"]["qqbot"]["channel_overrides"][rmc.PLACEHOLDER_GROUP]
     overrides = load(rendered["config.yaml"])["platforms"]["qqbot"]["channel_overrides"]
-    assert list(overrides) == [G1, G2]
-    assert overrides[G1] == overrides[G2]
+    assert list(overrides) == [G1, G2, rmc.DM_PERSONA_KEY]  # private chats share the persona
+    assert overrides[G1] == overrides[G2] == overrides[rmc.DM_PERSONA_KEY]
     assert set(overrides[G1]) == set(persona)  # only system_prompt changes
     assert overrides[G1]["system_prompt"].startswith("# 身份\n")
     assert overrides[G1]["system_prompt"].endswith(persona["system_prompt"].rsplit("# 规则\n", 1)[1])
@@ -374,7 +374,7 @@ def test_numeric_looking_openid_stays_a_string():
     out = rmc.render_all(TEMPLATES, {**ENV, rmc.ENV_GROUPS: "12345E10,0012"})
     q = load(out["config.yaml"])["platforms"]["qqbot"]
     assert q["group_allow_from"] == ["12345E10", "0012"]
-    assert list(q["channel_overrides"]) == ["12345E10", "0012"]
+    assert list(q["channel_overrides"]) == ["12345E10", "0012", rmc.DM_PERSONA_KEY]
 
 
 @pytest.mark.parametrize("name", [rmc.ENV_GROUPS, rmc.ENV_OWNER, rmc.ENV_KEYWORDS])
