@@ -1,0 +1,69 @@
+# 给 AI agent 的说明
+
+这个仓库是灵眸 QQ 群机器人「灵眸小助手」（Hermes Agent + 群管理插件 + Docker 发布包）。你可能是来**打包部署**的，也可能是来**改代码**的，两种情况都先读完这份。
+
+## 一、打包部署：让服务器上的效果和负责人验收过的一样
+
+机器人的效果由四样东西决定，**只有第 1 样跟着代码走**：
+
+| | 内容 | 在哪 | 谁来做 |
+|---|---|---|---|
+| 1 | 插件代码、人设、欢迎语和按钮、追问规则、面板指令对照 | 镜像（仓库） | 出包就带上 |
+| 2 | AppID 和密钥、群 openid、群主 openid、关键词、拒绝名单、`LLM_*` | 服务器部署目录的 `.env` | 部署方 |
+| 3 | 群管理员、主动发言、消息范围、IP 白名单、私聊开关 | QQ 开放平台网页（q.qq.com） | 有后台权限的人，**agent 做不了** |
+| 4 | 指令面板、私聊底部菜单 | QQ 平台上，按机器人存 | 用这个机器人的凭据跑 `scripts/sync_qq_menus.py` |
+
+2、3、4 漏了，就会「代码合了、功能没上线」。逐项核对的依据是 **[deploy/发布检查清单.md](deploy/发布检查清单.md)**。
+
+### 按顺序做，每步把结果贴回给人
+
+1. **读文档**：`README.md`、`deploy/发布检查清单.md`。
+2. **出包发布**：拉取最新的 `main`，用 `scripts/deploy.sh`（或 `scripts/release.sh` 加部署说明里的步骤）发布。发布后确认 `.env` 里的 `IMAGE_TAG` 对应这次的提交。
+3. **核对 `.env`**（清单第二节）：
+   - `QQBOT_OWNER_OPENID`、`QQBOT_GROUP_OPENIDS`、`QQ_ALLOWED_USERS`、`QQBOT_HOME_CHANNEL` 必须是**这台服务器上这个机器人**看到的 openid。QQ 给每个机器人分配的 openid 都不一样，不能抄别的机器人的值，也不能抄负责人本机的值。
+   - 群主点审批按钮提示「无操作权限」，或者收不到审批通知，就是群主 openid 不对。查：
+     ```bash
+     docker compose logs --since 24h | grep -E "Review button click refused|Owner review button|inbound message"
+     ```
+     有 `Review button click refused: ... operator=XXXX` 的，把 `QQBOT_OWNER_OPENID` 改成 `XXXX`；没有的，从群主私聊或 @ 机器人那条 `inbound message: user=...` 里取。改完 `docker compose up -d`。
+   - 服务器走代理（设了 `HTTP_PROXY` / `HTTPS_PROXY`）时加 `NO_PROXY=.qq.com`。
+4. **QQ 开放平台**（清单第一节）：你做不了，把要设的几项列出来交给人，等人确认设好了再往下。
+5. **同步指令面板和私聊菜单**（清单第三节），用这个机器人的凭据：
+   ```bash
+   python3 scripts/sync_qq_menus.py --env <服务器上的 .env> --dry-run
+   python3 scripts/sync_qq_menus.py --env <服务器上的 .env>
+   python3 scripts/sync_qq_menus.py --env <服务器上的 .env> --dry-run   # 应该显示「和线上一致，不用改」
+   ```
+6. **发布后验收**（清单第四节）：贴出下面这条命令的输出，再把清单里的群内测试列给人测，收回结果。
+   ```bash
+   docker compose logs --since 30m | grep -E 'Using user plugin adapter|QQ group admin: config loaded|Ready, session_id|message setting'
+   ```
+
+### 负责人本地验收时的配置（照这个对齐）
+
+| 项 | 本地的值 |
+|---|---|
+| QQ 消息范围 | **仅@机器人的消息**（见下面「还没合并的功能」） |
+| 机器人在群里 | 群管理员；「主动在群聊内发言」打开 |
+| IP 白名单 | 关闭 |
+| 按钮 / Markdown | 能发（发不了时插件会自动改发文字，日志里有 `sending without buttons`） |
+| `QQ_ALLOW_ALL_USERS` | `true` |
+| `NO_PROXY` | `.qq.com`（本机走代理） |
+| 指令面板 / 私聊菜单 | 已同步：群面板 6 项，私聊菜单 3 项（官方文档 / 官方网址 / 官方社区） |
+| 关键词、拒绝名单 | 向机器人负责人要，不在仓库里 |
+
+**还没合并的功能**：负责人本机另外跑着「连续聊天」（@ 过之后 5 分钟内不用再 @、回答带群聊记录）和「私聊用灵眸人设」，代码还在负责人的分支上，没进 `main`。这两项合并之前，服务器上没有这些效果是正常的；而且消息范围**必须**设成「仅@机器人的消息」，设成「获取群内全部消息」时当前版本在群里不回话。
+
+### 规则
+
+- 不在输出、日志、提交、PR 里写 AppSecret、API key 等密钥。`.env` 不进仓库。
+- 拿不准的（比如该填哪个 openid、某项设置要不要改）停下来问人，不要猜。
+- 同一个机器人（同一个 AppID）同一时间只能跑一份，启动前确认没有别的实例在跑。
+
+## 二、改代码
+
+- 开工前先 `git fetch`，从最新的 `origin/main` 切分支（一个 issue 一个分支），提 PR 到 `main`，不直接推 `main`。
+- PR 正文按 `.github/pull_request_template.md` 写，尤其是「发布时要做的事」：有没有新的 `.env` 变量、要不要改 QQ 开放平台、要不要重新同步面板菜单、要人工验收什么。新增了这类事项，同时更新 `deploy/发布检查清单.md` 和本文的「本地验收时的配置」。
+- 测试一律用假值，不写真实的群号、openid、关键词、密钥。
+- 跑测试：本机用 Hermes 的 Python 跑 `python -m pytest -q plugin/tests docker/tests`（插件依赖 Hermes 的模块）；出包时 `scripts/release.sh` 会在镜像里再跑一遍。
+- 插件只复写内置 QQ 适配器的最小钩子，不整段拷贝内置代码。
