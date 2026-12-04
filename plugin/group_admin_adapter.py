@@ -129,6 +129,21 @@ class GroupAdminQQAdapter(QQAdapter):
             content = ga.resolve_command_alias(content, self._ga_config().command_aliases) or content
         await super()._handle_group_message(d, msg_id, content, author, timestamp)
 
+    async def _ingest(self, d, msg_id, content, attachments, timestamp, *, chat_id, qq_chat_type,
+                      verbose=False, **source_kwargs) -> None:
+        """Mask API keys (``sk-...``) before a message reaches Hermes (issue #23): the text, the
+        quoted message and the raw event Hermes keeps, so a key a user pastes by mistake is not
+        stored in the session or sent to the model. Logs only how many were masked."""
+        clean_d, in_event = ga.redact_event(d) if isinstance(d, dict) else (d, 0)
+        # The text is the event's content (maybe without the @-prefix): count it once, plus the quote.
+        in_quote = in_event - (ga.count_secrets(d.get("content")) if isinstance(d, dict) else 0)
+        masked = ga.count_secrets(content) + in_quote
+        if masked:
+            logger.info("[%s] Masked %d API key(s) in a %s message before handing it over", self._log_tag,
+                        masked, qq_chat_type)
+        await super()._ingest(clean_d, msg_id, ga.redact_secrets(content), attachments, timestamp,
+                              chat_id=chat_id, qq_chat_type=qq_chat_type, verbose=verbose, **source_kwargs)
+
     async def _handle_c2c_message(self, d, msg_id, content, author, timestamp) -> None:
         content = ga.resolve_command_alias(content, self._ga_config().command_aliases) or content
         command = ga.parse_owner_command(content)

@@ -459,6 +459,30 @@ def redact_secrets(text: Any) -> str:
     return _SECRET_RE.sub("sk-***", str(text or ""))
 
 
+def count_secrets(text: Any) -> int:
+    return len(_SECRET_RE.findall(str(text or "")))
+
+
+def redact_event(d: dict) -> tuple:
+    """``(copy of the QQ message event with keys masked, how many)``: ``content`` and the quoted
+    message's ``msg_elements[].content``. The original dict is not changed."""
+    masked = 0
+    out = dict(d)
+    if isinstance(d.get("content"), str):
+        masked += count_secrets(d["content"])
+        out["content"] = redact_secrets(d["content"])
+    elements = d.get("msg_elements")
+    if isinstance(elements, list):
+        new_elements = []
+        for element in elements:
+            if isinstance(element, dict) and isinstance(element.get("content"), str):
+                masked += count_secrets(element["content"])
+                element = {**element, "content": redact_secrets(element["content"])}
+            new_elements.append(element)
+        out["msg_elements"] = new_elements
+    return out, masked
+
+
 def excerpt(text: Any, limit: int = EXCERPT_CHARS) -> str:
     """One line, secrets masked, at most *limit* characters."""
     one_line = " ".join(redact_secrets(text).split())
