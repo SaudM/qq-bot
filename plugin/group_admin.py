@@ -441,24 +441,169 @@ def parse_button_data(data: str) -> Optional[OwnerCommand]:
     return OwnerCommand(op=op, word=_OP_WORDS[op], number=int(match.group(2)))
 
 
+# ── "已解决 / 转人工" feedback under answers (issue #5) ──
+
+FEEDBACK_FILENAME = "qq_support_feedback.jsonl"
+FEEDBACK_PREFIX = "qa:"
+FEEDBACK_TTL_SECONDS = 3600
+FEEDBACK_MAX_RECORDS = 500
+EXCERPT_CHARS = 200
+_FEEDBACK_DATA_RE = re.compile(r"^qa:(ok|human):([0-9a-f]{8})$")
+# API keys a user may paste by mistake: "sk-" followed by 16+ key characters.
+_SECRET_RE = re.compile(r"sk-[A-Za-z0-9_\-]{16,}")
+ESCALATED_REPLY = "已为你通知群管理员处理，请稍候～如需补充，请附上报错文本和请求 ID，切勿发送完整的 API Key。"
+EXPIRED_REPLY = "该对话已过期，请直接 @管理员。"
+
+
+def redact_secrets(text: Any) -> str:
+    return _SECRET_RE.sub("sk-***", str(text or ""))
+
+
+def excerpt(text: Any, limit: int = EXCERPT_CHARS) -> str:
+    """One line, secrets masked, at most *limit* characters."""
+    one_line = " ".join(redact_secrets(text).split())
+    return one_line if len(one_line) <= limit else one_line[:limit - 1] + "…"
+
+
+def feedback_data(kind: str, qa_id: str) -> str:
+    return f"{FEEDBACK_PREFIX}{kind}:{qa_id}"
+
+
+def parse_feedback_data(data: str) -> Optional[tuple]:
+    """``("ok" | "human", qa_id)`` or None."""
+    match = _FEEDBACK_DATA_RE.match(str(data or ""))
+    return (match.group(1), match.group(2)) if match else None
+
+
+def feedback_row(qa_id: str, allowed_openids) -> dict:
+    """One keyboard row: [👍 已解决] [🙋 没解决，转人工], callback buttons only *allowed_openids* may click."""
+    who = [o for o in dict.fromkeys(allowed_openids) if o]
+
+    def button(kind: str, label: str, visited: str, style: int) -> dict:
+        return {"id": f"qa-{kind}", "group_id": f"qa-{qa_id}",
+                "render_data": {"label": label, "visited_label": visited, "style": style},
+                "action": {"type": 1, "data": feedback_data(kind, qa_id), "click_limit": 1,
+                           "permission": {"type": 0, "specify_user_ids": who},
+                           "unsupport_tips": "没解决的话请直接 @管理员"}}
+    return {"buttons": [button("ok", "👍 已解决", "已解决", 1), button("human", "🙋 没解决，转人工", "已转人工", 0)]}
+
+
+class SupportStore:
+    """Recent answered questions, so a feedback click can find what it is about. Memory only, at
+    most ``FEEDBACK_MAX_RECORDS``, each kept ``FEEDBACK_TTL_SECONDS``; texts are stored as excerpts
+    with secrets masked."""
+
+    def __init__(self, ttl: int = FEEDBACK_TTL_SECONDS, max_records: int = FEEDBACK_MAX_RECORDS):
+        self.ttl, self.max_records = ttl, max_records
+        self._records: dict = {}
+
+    def add(self, group_openid: str, member_openid: str, name: str, question: str, answer: str,
+            now: float) -> str:
+        import secrets
+        qa_id = secrets.token_hex(4)
+        while qa_id in self._records:
+            qa_id = secrets.token_hex(4)
+        self._records[qa_id] = {
+            "qa_id": qa_id, "group_openid": group_openid, "member_openid": member_openid, "username": name,
+            "question": excerpt(question), "question_len": len(str(question or "")),
+            "answer": excerpt(answer), "created_at": now, "resolved": False, "escalated": False}
+        while len(self._records) > self.max_records:
+            self._records.pop(next(iter(self._records)))  # oldest first
+        return qa_id
+
+    def get(self, qa_id: str, now: float) -> Optional[dict]:
+        record = self._records.get(qa_id)
+        if record is not None and now - record["created_at"] > self.ttl:
+            del self._records[qa_id]
+            return None
+        return record
+
+
+def format_ticket(record: dict, group_label: str, when: str) -> str:
+    """Private ticket to the owner after "没解决，转人工"."""
+    return "\n".join([
+        "🙋 转人工工单",
+        f"群：{group_label}",
+        f"提问人：{who(record)}",
+        f"时间：{when}",
+        f"问题：{record.get('question') or '（无）'}",
+        f"机器人的回答：{record.get('answer') or '（无）'}",
+        "请到群里跟进。",
+    ])
+
+
+def append_feedback(path: Path, row: dict) -> None:
+    """One JSON line per click; created with mode 0600. Never raises (logged instead)."""
+    import os
+    try:
+        fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_APPEND, 0o600)
+        with os.fdopen(fd, "a", encoding="utf-8") as fh:
+            fh.write(json.dumps(row, ensure_ascii=False) + "\n")
+    except Exception as exc:
+        logger.warning("QQ group admin: could not write feedback to %s: %s", path, exc)
+
+
+# ── Display names (issue #11) ──
+
+NAME_MAX = 24
+# Markdown / markup characters a nickname could use to fake a link or break a notice.
+_NAME_UNSAFE_RE = re.compile(r"[\[\]<>*_`#|~\\!]")
+# Round brackets are kept, as full-width ones: "小贪吃（二号）" stays readable, and a Markdown link
+# needs an ASCII "](" so it cannot form.
+_NAME_PARENS = str.maketrans({"(": "（", ")": "）"})
+
+
+# QQ turns bare web addresses into clickable links (checked 2026-12-03), so a nickname must not
+# keep one: the scheme is dropped and a dot between two letters/digits becomes "·".
+_NAME_SCHEME_RE = re.compile(r"(?i)(?<![a-z0-9+.-])[a-z][a-z0-9+.-]*://")
+_NAME_DOT_RE = re.compile(r"(?<=\w)\.(?=\w)")
+
+
+def clean_name(text: Any, limit: int = NAME_MAX) -> str:
+    """A nickname safe to put in a notice: one line, no markup characters, no clickable web address,
+    at most *limit* chars."""
+    name = _NAME_UNSAFE_RE.sub("", unicodedata.normalize("NFKC", str(text or ""))).translate(_NAME_PARENS)
+    name = _NAME_DOT_RE.sub("·", _NAME_SCHEME_RE.sub("", name))
+    name = " ".join(name.split())
+    return name if len(name) <= limit else name[:limit - 1] + "…"
+
+
+def display_name(obj: Any) -> str:
+    """Group nickname, then QQ nickname, from an event's author / mention / join request."""
+    if not isinstance(obj, dict):
+        return ""
+    for key in ("member_nickname", "nick", "username"):
+        name = clean_name(obj.get(key))
+        if name:
+            return name
+    return ""
+
+
+def who(entry: dict) -> str:
+    """``昵称（openid 前 8 位）`` for notices to the owner; the openid tells same-named people apart."""
+    name = clean_name(entry.get("username")) or "（无昵称）"
+    openid = str(entry.get("member_openid") or "")
+    return f"{name}（{openid[:8]}）" if openid else name
+
+
 # ── Notification text ──
 
 def format_reject_notice(entry: dict, item: str, group_label: str) -> str:
     """Private notice to the owner after an automatic decline."""
-    return (f"已自动拒绝入群申请：申请人 {entry.get('username') or '（无昵称）'}，"
+    return (f"已自动拒绝入群申请：申请人 {who(entry)}，"
             f"命中拒绝名单：{item}，群：{group_label}")
 
 
 def format_auto_approved_reject_notice(entry: dict, item: str, group_label: str) -> str:
     """Private notice when QQ already let someone in who is on the reject list."""
     return (f"QQ 已自动通过入群申请，但命中拒绝名单，已经拒绝不了，请手动处理（踢出）：申请人 "
-            f"{entry.get('username') or '（无昵称）'}，命中拒绝名单：{item}，群：{group_label}")
+            f"{who(entry)}，命中拒绝名单：{item}，群：{group_label}")
 
 
 def format_owner_notice(number: int, entry: dict, group_label: str, note: str = "") -> str:
     """Private notice to the owner for a request that needs a manual decision. *note* goes right
     above the reply line (e.g. why an automatic decline did not happen)."""
-    lines = [f"编号：{number}", f"申请人：{entry.get('username') or '（无昵称）'}"]
+    lines = [f"编号：{number}", f"申请人：{who(entry)}"]
     qa = entry.get("review_qa_list") or []
     if qa:
         lines.append("问答：")
@@ -496,7 +641,7 @@ def entry_from_event(event: dict) -> dict:
         "group_openid": str(event.get("group_openid") or ""),
         "member_openid": str(event.get("member_openid") or ""),
         "join_request_id": str(event.get("join_request_id") or ""),
-        "username": str(event.get("username") or ""),
+        "username": display_name(event),
         "apply_source": str(event.get("apply_source") or ""),
         "invited_by": str(event.get("invited_by") or ""),
         "risk_tips": str(event.get("risk_tips") or "").strip(),
