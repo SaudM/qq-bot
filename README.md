@@ -70,6 +70,8 @@ scripts/sync_qq_menus.py                    把 config/qq_menus.yaml 同步到 Q
 
 ## 快速部署
 
+**每次部署、换机器人之前先看 [deploy/发布检查清单.md](deploy/发布检查清单.md)**：QQ 开放平台的设置、`.env` 里的 openid、指令面板和私聊菜单都按机器人单独配置，不在镜像里，漏了就会「代码合了、功能没上线」。
+
 见 [deploy/部署说明.md](deploy/部署说明.md)。大致步骤：
 
 ```bash

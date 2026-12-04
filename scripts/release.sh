@@ -240,7 +240,8 @@ mv "$IMAGE_TGZ.partial" "$IMAGE_TGZ"
 
 STAGE="$WORK/bundle/$PKG"
 mkdir -p "$STAGE"
-cp "$WORK/src/deploy/docker-compose.yml" "$WORK/src/deploy/.env.example" "$WORK/src/deploy/部署说明.md" "$STAGE/"
+cp "$WORK/src/deploy/docker-compose.yml" "$WORK/src/deploy/.env.example" "$WORK/src/deploy/部署说明.md" \
+   "$WORK/src/deploy/发布检查清单.md" "$STAGE/"
 cp "$IMAGE_TGZ" "$STAGE/"
 BASE_IMAGE="$(sed -n 's/^ARG HERMES_IMAGE=//p' "$WORK/src/Dockerfile")"
 cat >"$STAGE/VERSION" <<EOF

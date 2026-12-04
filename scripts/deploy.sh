@@ -439,6 +439,7 @@ loaded_arch="$(docker image inspect -f '{{.Os}}/{{.Architecture}}' "lingmou-qqbo
 
 mkdir -p "${deploy_dir}/data"
 cp -f docker-compose.yml .env.example 部署说明.md VERSION "${deploy_dir}/"
+if [ -f 发布检查清单.md ]; then cp -f 发布检查清单.md "${deploy_dir}/"; fi
 
 # 如显式传入 --push-env，则迁移 .env（若远端已有则先备份）
 if [ "$has_push_env" = "1" ] && [ -f "${staging}/.env.upload" ]; then
