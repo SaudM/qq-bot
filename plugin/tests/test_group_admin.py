@@ -1418,8 +1418,9 @@ def test_owner_notice_carries_approve_and_decline_buttons():
         [row] = kb.to_dict()["content"]["rows"]
         assert [(b["render_data"]["label"], b["action"]["type"], b["action"]["data"]) for b in row["buttons"]] == [
             ("✅ 通过", 1, "ga:approve:1"), ("❌ 拒绝", 1, "ga:decline:1")]
-        for b in row["buttons"]:  # only the owner may click, enforced by QQ (issue #2)
-            assert b["action"]["permission"] == {"type": 0, "specify_user_ids": [OWNER]}
+        for b in row["buttons"]:  # anyone may click at QQ's side (issue #31); the handler checks the owner
+            assert b["action"]["permission"] == {"type": 2}
+            assert b["action"]["unsupport_tips"] == "请回复：通过 1 / 拒绝 1"
             assert b["action"]["click_limit"] == 1 and b["group_id"] == "ga-1"
         assert env.c2c[0][1].splitlines()[-1] == "回复：通过 1 / 拒绝 1"  # text command still offered
 
