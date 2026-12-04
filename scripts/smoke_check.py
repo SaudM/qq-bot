@@ -66,8 +66,8 @@ check("sync: plugins/platforms/qqbot/ == image copy (no extra / stale files)", i
       f"{len(data_tree)} files" if img_tree == data_tree else f"image={sorted(img_tree)} data={sorted(data_tree)}")
 check("sync: plugin ships without tests/", not any(k.startswith("tests/") for k in data_tree))
 data_overrides = yaml.safe_load((DATA / "config.yaml").read_text(encoding="utf-8"))["platforms"]["qqbot"]["channel_overrides"]
-check("sync: placeholder key replaced by the env groups", rmc.PLACEHOLDER_GROUP not in data_overrides
-      and sorted(data_overrides) == sorted(GROUPS))
+check("sync: placeholder key replaced by the env groups + the private-chat key", rmc.PLACEHOLDER_GROUP not in data_overrides
+      and sorted(data_overrides) == sorted(GROUPS + [rmc.DM_PERSONA_KEY]))
 for rel, want in SENTINELS.items():
     p = DATA / rel
     if want.startswith("line:"):
@@ -115,10 +115,11 @@ if qq is not None:
     for key, want in (("group_allow_from", GROUPS), ("group_allowed_chats", GROUPS),
                       ("allow_admin_from", [OWNER]), ("group_allow_admin_from", [OWNER])):
         check(f"gateway: {key} == env", extra.get(key) == want, str(extra.get(key)))
-    check("gateway: channel_overrides has exactly the env groups", sorted(qq.channel_overrides) == sorted(GROUPS),
-          str(sorted(qq.channel_overrides)))
-    check("gateway: every group gets the rendered persona",
-          all(getattr(qq.channel_overrides.get(g), "system_prompt", None) == PERSONA for g in GROUPS),
+    check("gateway: channel_overrides has exactly the env groups + the private-chat key",
+          sorted(qq.channel_overrides) == sorted(GROUPS + [rmc.DM_PERSONA_KEY]), str(sorted(qq.channel_overrides)))
+    check("gateway: every group and private chats get the rendered persona",
+          all(getattr(qq.channel_overrides.get(g), "system_prompt", None) == PERSONA
+              for g in GROUPS + [rmc.DM_PERSONA_KEY]),
           f"{len(PERSONA)} chars, starts {PERSONA[:12]!r}")
     check("gateway: persona carries knowledge.md, no placeholder left",
           KNOWLEDGE in PERSONA and rmc.PLACEHOLDER_KNOWLEDGE not in PERSONA, f"knowledge {len(KNOWLEDGE)} chars")
