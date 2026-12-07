@@ -70,7 +70,7 @@ def test_templates_have_empty_deploy_fields():
     assert list(q["channel_overrides"]) == [rmc.PLACEHOLDER_GROUP]
     ga = template("qq_group_admin.yaml")
     assert ga["owner_openid"] == "" and ga["groups"] == [] and ga["approve_keywords"] == []
-    assert ga["reject_keywords"] == []
+    assert ga["reject_keywords"] == [] and ga["open_groups"] == []
 
 
 # ── config.yaml ──
@@ -330,6 +330,61 @@ def test_template_with_committed_reject_value_is_refused(tmp_path):
         rmc.render_all(tmp_path, ENV)
 
 
+# ── open-review groups (#37) ──
+
+def test_open_groups_optional_and_filled_from_env():
+    for value in (None, "", "  ", " , ,"):
+        env = dict(ENV) if value is None else {**ENV, rmc.ENV_OPEN_GROUPS: value}
+        assert load(rmc.render_all(TEMPLATES, env)["qq_group_admin.yaml"])["open_groups"] == [], value
+    out = rmc.render_all(TEMPLATES, {**ENV, rmc.ENV_OPEN_GROUPS: f" {G2} ,,{G2}"})
+    assert load(out["qq_group_admin.yaml"])["open_groups"] == [G2]
+    assert load(out["qq_group_admin.yaml"])["groups"] == [G1, G2]
+    assert out["config.yaml"] == rmc.render_all(TEMPLATES, ENV)["config.yaml"]  # ACL and persona unchanged
+
+
+@pytest.mark.parametrize("value, needle", [
+    ("FAKEGROUP0000000000000000000000C3", "1 个群没写进 QQBOT_GROUP_OPENIDS"),
+    (f"{G1},bad openid!", "1 个值不是合法的 openid"),
+])
+def test_open_groups_outside_groups_or_malformed_are_refused(value, needle):
+    with pytest.raises(rmc.RenderError, match=needle):
+        rmc.read_all_inputs({**ENV, rmc.ENV_OPEN_GROUPS: value})
+
+
+def test_open_group_problem_reported_with_llm_problems():
+    env = {k: v for k, v in ENV.items() if k != rmc.ENV_LLM_MODEL}
+    with pytest.raises(rmc.RenderError) as exc:
+        rmc.read_all_inputs({**env, rmc.ENV_OPEN_GROUPS: "FAKEGROUP0000000000000000000000C3"})
+    assert rmc.ENV_OPEN_GROUPS in str(exc.value) and rmc.ENV_LLM_MODEL in str(exc.value)
+
+
+def test_template_with_committed_open_group_is_refused(tmp_path):
+    for name in ("config.yaml", "qq_group_admin.yaml", rmc.KNOWLEDGE_NAME):
+        (tmp_path / name).write_text((TEMPLATES / name).read_text(encoding="utf-8"), encoding="utf-8")
+    ga_file = tmp_path / "qq_group_admin.yaml"
+    ga_file.write_text(ga_file.read_text(encoding="utf-8").replace("open_groups: []", f'open_groups: ["{G1}"]'),
+                       encoding="utf-8")
+    with pytest.raises(rmc.RenderError, match="open_groups 应该是空列表"):
+        rmc.render_all(tmp_path, ENV)
+
+
+def test_plugin_parses_rendered_open_groups(tmp_path):
+    ga_path = HERE.parent / "plugin" / "group_admin.py"
+    if not ga_path.is_file():
+        ga_path = HERE.parents[1] / "plugin" / "group_admin.py"
+    spec = importlib.util.spec_from_file_location("ga_under_render_open_test", ga_path)
+    ga = importlib.util.module_from_spec(spec)
+    sys.modules[spec.name] = ga
+    try:
+        spec.loader.exec_module(ga)
+    except ImportError:
+        pytest.skip("plugin imports Hermes modules that are not on this interpreter")
+    (tmp_path / "qq_group_admin.yaml").write_text(
+        rmc.render_all(TEMPLATES, {**ENV, rmc.ENV_OPEN_GROUPS: G2})["qq_group_admin.yaml"], encoding="utf-8")
+    cfg = ga.ConfigFile(tmp_path / "qq_group_admin.yaml").get()
+    assert cfg.active and cfg.is_open(G2) and not cfg.is_open(G1)
+
+
 def test_plugin_parses_rendered_group_admin(rendered, tmp_path):
     """The plugin's own parser must accept what we write (only when the plugin is importable)."""
     ga_path = HERE.parent / "plugin" / "group_admin.py"
@@ -430,7 +485,7 @@ def test_main_success_logs_counts_not_values(tmp_path, capsys):
     }
     assert rmc.main(["--templates", str(TEMPLATES), "--out", str(out)], env=env) == 0
     printed = capsys.readouterr()
-    assert "2 个群" in printed.out and "2 个关键词" in printed.out and "2 项拒绝名单" in printed.out
+    assert "2 个群（其中 0 个开放审批）" in printed.out and "2 个关键词" in printed.out and "2 项拒绝名单" in printed.out
     assert LLM_MODEL in printed.out and "备用 1 个" in printed.out
     for secret_ish in (G1, G2, OWNER, "order_", "10000000001", "fake.reject@example.invalid", LLM_KEY, FB_KEY):
         assert secret_ish not in printed.out + printed.err

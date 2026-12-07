@@ -31,8 +31,10 @@ FORWARD = "forward"
 AUTO_REJECT_REASON = "未通过审核"
 
 # "通过 3" / "拒绝 3": whole message, optional spaces around and between, ASCII digits only.
-_OWNER_COMMAND_RE = re.compile(r"^\s*(通过|拒绝)\s*([0-9]+)\s*$")
-_OWNER_OPS = {"通过": "approve", "拒绝": "decline"}
+_OWNER_COMMAND_RE = re.compile(r"^\s*(通过|拒绝|踢出拉黑|踢出|忽略)\s*([0-9]+)\s*$")
+_OWNER_OPS = {"通过": "approve", "拒绝": "decline", "踢出": "kick", "踢出拉黑": "ban", "忽略": "ignore"}
+REVIEW_OPS = ("approve", "decline")  # N is a pending join request
+KICK_OPS = ("kick", "ban", "ignore")  # N is a pending removal (issue #7)
 
 
 @dataclass(frozen=True)
@@ -55,6 +57,7 @@ class FollowupRule:
 class GroupAdminConfig:
     owner_openid: str = ""
     groups: frozenset = frozenset()
+    open_groups: frozenset = frozenset()  # join requests pass without a keyword (reject list still applies)
     approve_keywords: tuple = ()
     reject_keywords: tuple = ()
     welcome_text: str = ""
@@ -71,6 +74,11 @@ class GroupAdminConfig:
 
     def covers(self, group_openid: str) -> bool:
         return self.active and str(group_openid or "") in self.groups
+
+    def is_open(self, group_openid: str) -> bool:
+        """An open-review group: applicants need no keyword. Only counts for groups in ``groups``."""
+        group = str(group_openid or "")
+        return group in self.open_groups and group in self.groups
 
 
 EMPTY_CONFIG = GroupAdminConfig()
@@ -367,6 +375,7 @@ def parse_config(data: Any) -> GroupAdminConfig:
         chat_context_messages=context,
         owner_openid=str(data.get("owner_openid") or "").strip(),
         groups=frozenset(_str_list(data.get("groups"), "groups")),
+        open_groups=frozenset(_str_list(data.get("open_groups"), "open_groups")),
         approve_keywords=tuple(_str_list(data.get("approve_keywords"), "approve_keywords")),
         reject_keywords=tuple(_str_list(data.get("reject_keywords"), "reject_keywords")),
         welcome_text=welcome.strip("\n"),
@@ -399,9 +408,10 @@ class ConfigFile:
             with open(self.path, encoding="utf-8-sig") as fh:
                 self._config = parse_config(fast_safe_load(fh))
             logger.info(
-                "QQ group admin: config loaded from %s (active=%s, groups=%d, keywords=%d, rejects=%d, "
+                "QQ group admin: config loaded from %s (active=%s, groups=%d, open_groups=%d, keywords=%d, rejects=%d, "
                 "welcome_button_rows=%d, followup_rules=%d)",
-                self.path, self._config.active, len(self._config.groups), len(self._config.approve_keywords),
+                self.path, self._config.active, len(self._config.groups), len(self._config.open_groups),
+                len(self._config.approve_keywords),
                 len(self._config.reject_keywords), len(self._config.welcome_buttons), len(self._config.followups))
         except Exception as exc:
             logger.warning("QQ group admin: invalid config %s (%s); review/welcome inactive", self.path, exc)
@@ -475,17 +485,18 @@ def find_reject(event: dict, rejects) -> Optional[int]:
     return None
 
 
-def decide_join_request(event: dict, keywords, rejects=()) -> str:
+def decide_join_request(event: dict, keywords, rejects=(), open_group: bool = False) -> str:
     """a) auto_approved present -> ALREADY_APPROVED (the adapter still checks the reject list, to warn
     the owner); b) reject-list hit -> REJECT, even with a correct answer or risk tips;
-    c) risk_tips -> FORWARD regardless of answers; d) keyword hit -> APPROVE; e) otherwise FORWARD."""
+    c) risk_tips -> FORWARD regardless of answers; d) open group (no keyword needed) or keyword hit
+    -> APPROVE; e) otherwise FORWARD."""
     if event.get("auto_approved") is not None:
         return ALREADY_APPROVED
     if find_reject(event, rejects) is not None:
         return REJECT
     if str(event.get("risk_tips") or "").strip():
         return FORWARD
-    if matches_keywords(event, keywords):
+    if open_group or matches_keywords(event, keywords):
         return APPROVE
     return FORWARD
 
@@ -494,8 +505,8 @@ def decide_join_request(event: dict, keywords, rejects=()) -> str:
 
 @dataclass(frozen=True)
 class OwnerCommand:
-    op: str  # "approve" | "decline"
-    word: str  # "通过" | "拒绝"
+    op: str  # REVIEW_OPS or KICK_OPS
+    word: str  # "通过" | "拒绝" | "踢出" | "踢出拉黑" | "忽略"
     number: int
 
 
@@ -509,7 +520,7 @@ def parse_owner_command(text: str) -> Optional[OwnerCommand]:
 
 # Buttons on the owner notice (issue #2): callback data "ga:approve:3" / "ga:decline:3".
 BUTTON_PREFIX = "ga:"
-_BUTTON_DATA_RE = re.compile(r"^ga:(approve|decline):([0-9]+)$")
+_BUTTON_DATA_RE = re.compile(r"^ga:(approve|decline|kick|ban|ignore):([0-9]+)$")
 _OP_WORDS = {op: word for word, op in _OWNER_OPS.items()}
 
 
@@ -706,10 +717,15 @@ def format_reject_notice(entry: dict, item: str, group_label: str) -> str:
             f"命中拒绝名单：{item}，群：{group_label}")
 
 
-def format_auto_approved_reject_notice(entry: dict, item: str, group_label: str) -> str:
-    """Private notice when QQ already let someone in who is on the reject list."""
-    return (f"QQ 已自动通过入群申请，但命中拒绝名单，已经拒绝不了，请手动处理（踢出）：申请人 "
+def format_auto_approved_reject_notice(entry: dict, item: str, group_label: str, number: int = 0) -> str:
+    """Private notice when QQ already let someone in who is on the reject list. With *number* (a
+    pending removal, issue #7) it ends with the reply line for the 踢出 / 踢出拉黑 / 忽略 commands."""
+    text = (f"QQ 已自动通过入群申请，但命中拒绝名单，已经拒绝不了：申请人 "
             f"{who(entry)}，命中拒绝名单：{item}，群：{group_label}")
+    if not number:
+        return text + "。请手动处理（踢出）。"
+    return (f"{text}\n编号：{number}。机器人不会自动踢人，请选择：\n"
+            f"回复：踢出 {number} / 踢出拉黑 {number} / 忽略 {number}")
 
 
 def format_owner_notice(number: int, entry: dict, group_label: str, note: str = "") -> str:
@@ -854,6 +870,230 @@ class PendingStore:
 
     def numbers(self) -> list:
         return sorted(int(k) for k in self._load()["pending"])
+
+
+# ── Pending removals (issue #7): people QQ let in although they are on the reject list ──
+
+KICK_FILENAME = "qq_group_admin_kick.json"
+KICK_MAX_ENTRIES = 200
+
+
+class KickStore:
+    """``{"next_id": int, "pending": {"<id>": {group_openid, member_openid, username, reject_index,
+    created_at}}}`` in a JSON file (mode 600) next to the pending requests, so the buttons still work
+    after a restart. Numbers start at 1 and are never reused; the same member in the same group keeps
+    one number. Only the newest ``KICK_MAX_ENTRIES`` are kept."""
+
+    def __init__(self, path: Path):
+        self.path = Path(path)
+        self._data: Optional[dict] = None
+
+    def _load(self) -> dict:
+        if self._data is not None:
+            return self._data
+        data = {"next_id": 1, "pending": {}}
+        try:
+            with open(self.path, encoding="utf-8") as fh:
+                raw = json.load(fh)
+            if isinstance(raw, dict) and isinstance(raw.get("pending"), dict):
+                data["pending"] = {str(k): v for k, v in raw["pending"].items() if isinstance(v, dict)}
+                data["next_id"] = max(int(raw.get("next_id") or 1),
+                                      max((int(k) for k in data["pending"] if k.isdigit()), default=0) + 1)
+        except FileNotFoundError:
+            pass
+        except Exception as exc:
+            logger.warning("QQ group admin: unreadable kick file %s (%s); starting empty", self.path, exc)
+        self._data = data
+        return data
+
+    def _save(self) -> None:
+        from utils import atomic_json_write
+        atomic_json_write(self.path, self._load(), indent=2, mode=0o600)
+
+    def add(self, group_openid: str, member_openid: str, username: str, reject_index: int) -> int:
+        data = self._load()
+        for key, entry in data["pending"].items():
+            if entry.get("group_openid") == group_openid and entry.get("member_openid") == member_openid:
+                entry.update(username=username, reject_index=reject_index, created_at=int(time.time()))
+                self._save()
+                return int(key)
+        number = data["next_id"]
+        data["next_id"] = number + 1
+        data["pending"][str(number)] = {"group_openid": group_openid, "member_openid": member_openid,
+                                        "username": username, "reject_index": reject_index,
+                                        "created_at": int(time.time())}
+        for old in sorted(data["pending"], key=int)[:-KICK_MAX_ENTRIES]:
+            del data["pending"][old]
+        self._save()
+        return number
+
+    def get(self, number: int) -> Optional[dict]:
+        return self._load()["pending"].get(str(number))
+
+    def pop(self, number: int) -> Optional[dict]:
+        entry = self._load()["pending"].pop(str(number), None)
+        if entry is not None:
+            self._save()
+        return entry
+
+    def numbers(self) -> list:
+        return sorted(int(k) for k in self._load()["pending"])
+
+
+class QQApiError(RuntimeError):
+    """A QQ REST call that failed; ``code`` is QQ's error code when the body had one."""
+
+    def __init__(self, message: str, code: Any = None):
+        super().__init__(message)
+        self.code = code
+
+
+# QQ error codes for removing / blacklisting members, with what the owner should do.
+KICK_ERROR_HINTS = {
+    40103012: "群主关闭了机器人的「移除群成员」权限，请在 QQ 群设置 → 机器人里打开后再试。",
+    40103011: "机器人在 QQ 开放平台（q.qq.com）上的「移除群成员」开关没打开，请打开并保存后再试。",
+    11253: "这个机器人还没开通拉黑接口（QQ 目前只对受邀的机器人开放），请在群设置里手动拉黑。",
+}
+
+
+def explain_kick_error(exc: BaseException) -> str:
+    try:
+        code = int(getattr(exc, "code", None))
+    except (TypeError, ValueError):
+        code = None
+    return KICK_ERROR_HINTS.get(code) or str(exc) or exc.__class__.__name__
+
+
+# ── Owner broadcast (issue #13): 公告 / 公告全体 <正文> → preview → 确认发送 <码> ──
+
+BROADCAST_FILENAME = "qq_group_admin_broadcast.json"
+BROADCAST_MAX_CHARS = 1000
+BROADCAST_CONFIRM_SECONDS = 120
+BROADCAST_GAP_SECONDS = 0.5  # between groups, to stay clear of rate limits
+AT_EVERYONE_TAG = "<qqbot-at-everyone />"
+_BROADCAST_RE = re.compile(r"^\s*公告(全体)?(?:[\s:：]+(.*))?$", re.DOTALL)
+_CONFIRM_RE = re.compile(r"^\s*确认发送\s*([A-Za-z0-9]+)\s*$")
+_CANCEL_RE = re.compile(r"^\s*取消\s*$")
+_BARE_CODE_RE = re.compile(r"^\s*([A-Za-z0-9]+)\s*$")
+_CODE_ALPHABET = "23456789ABCDEFGHJKMNPQRSTUVWXYZ"  # no 0/O, 1/I/L
+_CODE_LENGTH = 4
+BROADCAST_USAGE = "发公告：私聊我「公告 正文」；要 @全体成员 用「公告全体 正文」。正文不超过 1000 字。"
+
+
+@dataclass(frozen=True)
+class BroadcastRequest:
+    at_all: bool
+    body: str  # stripped; may be empty (the adapter replies with the usage)
+
+
+def parse_broadcast_command(text: str) -> Optional[BroadcastRequest]:
+    """``公告 <正文>`` / ``公告全体 <正文>`` (space or colon after the word). ``公告`` alone gives an
+    empty body; words that merely start with 公告 (``公告怎么发``) are not a command."""
+    m = _BROADCAST_RE.match(text or "")
+    if not m:
+        return None
+    return BroadcastRequest(at_all=bool(m.group(1)), body=(m.group(2) or "").strip())
+
+
+def parse_broadcast_reply(text: str) -> Optional[tuple]:
+    """``("confirm", CODE)`` for ``确认发送 <码>`` (code upper-cased), ``("cancel", "")`` for ``取消``,
+    ``("code", CODE)`` for a bare code (it confirms only when it equals the waiting draft's code)."""
+    text = unicodedata.normalize("NFKC", text or "")
+    m = _CONFIRM_RE.match(text)
+    if m:
+        return "confirm", m.group(1).upper()
+    if _CANCEL_RE.match(text):
+        return "cancel", ""
+    m = _BARE_CODE_RE.match(text)
+    if m and len(m.group(1)) == _CODE_LENGTH:
+        return "code", m.group(1).upper()
+    return None
+
+
+def new_confirm_code() -> str:
+    import secrets
+    return "".join(secrets.choice(_CODE_ALPHABET) for _ in range(_CODE_LENGTH))
+
+
+def broadcast_problem(request: BroadcastRequest) -> str:
+    """Why this request cannot become a draft ("" when it can)."""
+    if not request.body:
+        return "公告正文是空的。" + BROADCAST_USAGE
+    if len(request.body) > BROADCAST_MAX_CHARS:
+        return f"公告正文有 {len(request.body)} 字，超过了 {BROADCAST_MAX_CHARS} 字，请删减后重发。"
+    return ""
+
+
+def broadcast_text(body: str, at_all: bool) -> str:
+    return f"{AT_EVERYONE_TAG}\n{body}" if at_all else body
+
+
+@dataclass(frozen=True)
+class BroadcastDraft:
+    code: str
+    at_all: bool
+    body: str
+    created: float
+
+    def expired(self, now: float) -> bool:
+        return now - self.created > BROADCAST_CONFIRM_SECONDS
+
+
+def format_broadcast_preview(draft: BroadcastDraft, group_count: int) -> str:
+    kind = "@全体成员 公告" if draft.at_all else "普通公告（不 @全体成员）"
+    minutes = BROADCAST_CONFIRM_SECONDS // 60
+    return "\n".join([
+        f"公告预览：将发到 {group_count} 个群，{kind}。",
+        "",
+        draft.body,
+        "",
+        f"{minutes} 分钟内回复「确认发送 {draft.code}」（或者只回 {draft.code}）发出，回复「取消」作废。",
+    ])
+
+
+def format_broadcast_result(at_all: bool, results) -> str:
+    """*results*: ``[(group_label, error or "")]`` in send order."""
+    failed = [(label, err) for label, err in results if err]
+    lines = [f"{'@全体成员 公告' if at_all else '公告'}已发送：成功 {len(results) - len(failed)} 个群，"
+             f"失败 {len(failed)} 个群。"]
+    lines += [f"- {label}：{excerpt(err, 120)}" for label, err in failed]
+    return "\n".join(lines)
+
+
+def beijing_date(now: float) -> str:
+    """QQ counts the daily @全体成员 quota by Beijing time, whatever the container's TZ is."""
+    return time.strftime("%Y-%m-%d", time.gmtime(now + 8 * 3600))
+
+
+class AtAllQuota:
+    """``{"<group_openid>": "YYYY-MM-DD"}``: the Beijing date of the last successful @全体成员 per
+    group (QQ allows one per group per day), kept in a JSON file so a restart does not reset it."""
+
+    def __init__(self, path: Path):
+        self.path = Path(path)
+        self._data: Optional[dict] = None
+
+    def _load(self) -> dict:
+        if self._data is None:
+            self._data = {}
+            try:
+                with open(self.path, encoding="utf-8") as fh:
+                    raw = json.load(fh)
+                if isinstance(raw, dict):
+                    self._data = {str(k): str(v) for k, v in raw.items()}
+            except FileNotFoundError:
+                pass
+            except Exception as exc:
+                logger.warning("QQ group admin: unreadable broadcast file %s (%s); starting empty", self.path, exc)
+        return self._data
+
+    def used_today(self, group_openid: str, now: float) -> bool:
+        return self._load().get(group_openid) == beijing_date(now)
+
+    def mark(self, group_openid: str, now: float) -> None:
+        self._load()[group_openid] = beijing_date(now)
+        from utils import atomic_json_write
+        atomic_json_write(self.path, self._load(), indent=2, mode=0o600)
 
 
 def default_paths() -> tuple:

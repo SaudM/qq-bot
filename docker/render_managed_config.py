@@ -9,6 +9,8 @@ Inputs (environment, normally from the compose ``env_file: .env``):
     QQBOT_OWNER_OPENID      the group owner's openid (exactly one)
     QQBOT_APPROVE_KEYWORDS  join-request auto-approve keywords, comma separated (one or more)
     QQBOT_REJECT_KEYWORDS   optional: join-request auto-reject list, comma separated (may be empty)
+    QQBOT_OPEN_GROUP_OPENIDS optional: groups (each also in QQBOT_GROUP_OPENIDS) whose join requests
+                            pass without a keyword unless the reject list or risk tips say otherwise
     LLM_BASE_URL            primary LLM API base URL (http:// or https://)
     LLM_MODEL               primary LLM model name
     LLM_API_KEY             primary LLM API key (validated non-empty; referenced via ${LLM_API_KEY})
@@ -30,7 +32,7 @@ What gets filled in (by structure, via ruamel round-trip so comments and the per
                  ``__ALL_GROUPS__`` is replaced by one copy per group plus one for private
                  chats (``__QQ_DM__``), after the line
                  ``{{KNOWLEDGE}}`` in its system_prompt is replaced by templates/knowledge.md
-    qq_group_admin.yaml  owner_openid, groups, approve_keywords, reject_keywords
+    qq_group_admin.yaml  owner_openid, groups, open_groups, approve_keywords, reject_keywords
 
 Any missing / empty / malformed variable, a missing or empty knowledge.md, or a persona without
 exactly one ``{{KNOWLEDGE}}`` line -> exit code 2, a Chinese message on stderr, and nothing written
@@ -88,6 +90,7 @@ ENV_GROUPS = "QQBOT_GROUP_OPENIDS"
 ENV_OWNER = "QQBOT_OWNER_OPENID"
 ENV_KEYWORDS = "QQBOT_APPROVE_KEYWORDS"
 ENV_REJECTS = "QQBOT_REJECT_KEYWORDS"  # optional
+ENV_OPEN_GROUPS = "QQBOT_OPEN_GROUP_OPENIDS"  # optional
 
 ENV_LLM_BASE_URL = "LLM_BASE_URL"
 ENV_LLM_MODEL = "LLM_MODEL"
@@ -248,11 +251,31 @@ def read_all_inputs(env: Mapping[str, str]) -> tuple[list[str], str, list[str], 
     except RenderError as exc:
         problems.extend(str(exc).splitlines())
         groups, owner, keywords = [], "", []
+    else:
+        try:
+            read_open_groups(env, groups)
+        except RenderError as exc:
+            problems.extend(str(exc).splitlines())
     llm = read_llm_config(env, problems)
     problems.extend(kb_rules.config_problems(env))
     if problems:
         raise RenderError("\n".join(problems))
     return groups, owner, keywords, llm
+
+
+def read_open_groups(env: Mapping[str, str], groups: list[str]) -> list[str]:
+    """The optional open-review groups; unset or blank means none. Each must also be in groups."""
+    open_groups = _split_list(env.get(ENV_OPEN_GROUPS, ""))
+    problems: list[str] = []
+    bad = [g for g in open_groups if not _OPENID_RE.match(g)]
+    if bad:
+        problems.append(f"{ENV_OPEN_GROUPS} 里有 {len(bad)} 个值不是合法的 openid（只能包含字母、数字、_ 和 -）")
+    missing = [g for g in open_groups if _OPENID_RE.match(g) and g not in groups]
+    if missing:
+        problems.append(f"{ENV_OPEN_GROUPS} 里有 {len(missing)} 个群没写进 {ENV_GROUPS}：开放审批的群也必须是机器人生效的群")
+    if problems:
+        raise RenderError("\n".join(problems))
+    return open_groups
 
 
 def read_rejects(env: Mapping[str, str]) -> list[str]:
@@ -396,7 +419,7 @@ def render_config(text: str, groups: list[str], owner: str, knowledge: str, llm:
 
 
 def render_group_admin(text: str, groups: list[str], owner: str, keywords: list[str],
-                       rejects: list[str] = ()) -> str:
+                       rejects: list[str] = (), open_groups: list[str] = ()) -> str:
     y = _yaml()
     ga = y.load(text)
     if not isinstance(ga, dict):
@@ -405,6 +428,7 @@ def render_group_admin(text: str, groups: list[str], owner: str, keywords: list[
         raise RenderError(f"模板 {GROUP_ADMIN_NAME} 的 owner_openid 应该是空字符串，群主只能从环境变量来")
     ga["owner_openid"] = DoubleQuotedScalarString(owner)
     _fill_seq(ga, "groups", groups, GROUP_ADMIN_NAME)
+    _fill_seq(ga, "open_groups", list(open_groups), GROUP_ADMIN_NAME)
     _fill_seq(ga, "approve_keywords", keywords, GROUP_ADMIN_NAME)
     _fill_seq(ga, "reject_keywords", list(rejects), GROUP_ADMIN_NAME)
     if not isinstance(ga.get("welcome_text"), str):
@@ -420,7 +444,8 @@ def render_all(templates: Path, env: Mapping[str, str]) -> dict[str, str]:
     return {
         CONFIG_NAME: render_config((templates / CONFIG_NAME).read_text(encoding="utf-8"), groups, owner, knowledge, llm),
         GROUP_ADMIN_NAME: render_group_admin(
-            (templates / GROUP_ADMIN_NAME).read_text(encoding="utf-8"), groups, owner, keywords, read_rejects(env)),
+            (templates / GROUP_ADMIN_NAME).read_text(encoding="utf-8"), groups, owner, keywords, read_rejects(env),
+            read_open_groups(env, groups)),
     }
 
 
@@ -445,13 +470,14 @@ def main(argv: list[str] | None = None, env: Mapping[str, str] | None = None) ->
         tmp.replace(args.out / name)
     groups, _owner, keywords, llm = read_all_inputs(effective_env)
     rejects = read_rejects(effective_env)
+    open_count = len(read_open_groups(effective_env, groups))
     fallback_count = 1 if llm.fallback is not None else 0
     kb_cfg = kb_rules.config_from_env(effective_env)
     kb_note = (f"知识库检索已开启（{len(kb_cfg.kb_ids)} 个知识库，{kb_cfg.mode}）" if kb_cfg.enabled
                else "知识库检索未开启")
     # Never print openids, keywords, reject items, or API keys to logs.
     print(f"[lingmou-render] 已生成 {CONFIG_NAME}、{GROUP_ADMIN_NAME}：模型 {llm.primary.model}（{llm.primary.base_url}，"
-          f"备用 {fallback_count} 个），{len(groups)} 个群，1 个群主，{len(keywords)} 个关键词，"
+          f"备用 {fallback_count} 个），{len(groups)} 个群（其中 {open_count} 个开放审批），1 个群主，{len(keywords)} 个关键词，"
           f"{len(rejects)} 项拒绝名单，人设已接入 {KNOWLEDGE_NAME}，{kb_note}")
     return 0
 

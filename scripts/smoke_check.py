@@ -50,12 +50,13 @@ _spec.loader.exec_module(rmc)
 
 GROUPS, OWNER, KEYWORDS, LLM = rmc.read_all_inputs(os.environ)
 REJECTS = rmc.read_rejects(os.environ)
+OPEN_GROUPS = rmc.read_open_groups(os.environ, GROUPS)
 expected = rmc.render_all(APP / "templates", os.environ)
 # The persona every group must get: the template's, with the {{KNOWLEDGE}} line replaced by knowledge.md.
 rendered_cfg = yaml.safe_load(expected["config.yaml"])
 PERSONA = next(iter(rendered_cfg["platforms"]["qqbot"]["channel_overrides"].values()))["system_prompt"]
 KNOWLEDGE = rmc.read_knowledge(APP / "templates")
-print(f"(fake env: model={LLM.primary.model}, {len(GROUPS)} groups, {len(KEYWORDS)} keywords, {len(REJECTS)} rejects)")
+print(f"(fake env: model={LLM.primary.model}, {len(GROUPS)} groups, {len(OPEN_GROUPS)} open groups, {len(KEYWORDS)} keywords, {len(REJECTS)} rejects)")
 
 # ── 1. managed files rendered + synced into /opt/data ──
 for name in ("config.yaml", "qq_group_admin.yaml"):
@@ -147,6 +148,8 @@ check("plugin: group-admin owner/groups/keywords == env",
       f"owner={gcfg.owner_openid} groups={sorted(gcfg.groups)} keywords={list(gcfg.approve_keywords)}")
 check("plugin: group-admin reject list == env (optional, may be empty)", list(gcfg.reject_keywords) == REJECTS,
       f"{len(gcfg.reject_keywords)} items")
+check("plugin: open-review groups == env (optional, may be empty)", set(gcfg.open_groups) == set(OPEN_GROUPS),
+      f"{len(gcfg.open_groups)} groups")
 kbm = import_module(factory.__module__.rsplit(".", 1)[0] + ".kb_retriever")
 kb_cfg = kbm.config_from_env(os.environ)
 check("plugin: LMU KB retrieval enabled from env (optional)", kb_cfg.enabled == bool(os.environ.get("LMU_KB_API_KEY")),

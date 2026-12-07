@@ -57,9 +57,12 @@ def full_width(text: str) -> str:
 
 
 def write_config(path: Path, *, groups=(GROUP,), keywords=("order_",), owner=OWNER, welcome=WELCOME,
-                 rejects=()) -> None:
+                 rejects=(), open_groups=()) -> None:
     lines = [f'owner_openid: "{owner}"', "groups:" + ("" if groups else " []")]
     lines += [f'  - "{g}"' for g in groups]
+    if open_groups:
+        lines.append("open_groups:")
+        lines += [f'  - "{g}"' for g in open_groups]
     lines.append("approve_keywords:" + ("" if keywords else " []"))
     lines += [f'  - "{k}"' for k in keywords]
     lines.append("reject_keywords:" + ("" if rejects else " []"))
@@ -85,9 +88,19 @@ class FakeHttpClient:
     def __init__(self, status_code=200, payload=None):
         self.calls = []
         self.status_code, self.payload = status_code, payload
+        self.by_suffix = {}  # URL suffix -> (status_code, payload), checked before the default
 
     async def post(self, url, headers=None, json=None, timeout=None):
         self.calls.append({"url": url, "json": json})
+        for suffix, (status, payload) in self.by_suffix.items():
+            if url.endswith(suffix):
+                return FakeResponse(status, payload)
+        return FakeResponse(self.status_code, self.payload)
+
+    async def request(self, method, url, headers=None, json=None, timeout=None):
+        self.calls.append({"method": method, "url": url, "json": json})
+        if isinstance(self.status_code, Exception):
+            raise self.status_code
         return FakeResponse(self.status_code, self.payload)
 
 
@@ -389,10 +402,11 @@ def test_flow_auto_approved_reject_hit_warns_owner_without_api_call():
         env = Env(Path(t), rejects=REJECTS)
         env.event("GROUP_JOIN_REQUEST", join_request(auto_approved={"strategy_id": "st_1"},
                                                      verify_info={"verify_message": REJ_PHONE}))
-        assert env.http.calls == [] and not env.pending_path.exists()
+        assert env.http.calls == [] and not env.pending_path.exists()  # nobody is removed before a click
         [(to, text, _)] = env.c2c
-        assert to == OWNER and "已经拒绝不了，请手动处理（踢出）" in text
+        assert to == OWNER and "已经拒绝不了" in text and "编号：1" in text
         assert f"命中拒绝名单：{REJ_PHONE}" in text and "申请人 小明" in text
+        assert text.splitlines()[-1] == "回复：踢出 1 / 踢出拉黑 1 / 忽略 1"
 
 
 def test_flow_auto_approved_without_hit_still_only_logs():
@@ -413,6 +427,71 @@ def test_config_counts_rejects_and_old_config_without_field_is_fine(caplog):
                                    encoding="utf-8")
         cfg = env.adapter._ga_config()
         assert cfg.active and cfg.reject_keywords == ()
+
+
+# ── Open-review groups (#37): no keyword needed, reject list and risk tips still apply ──
+
+NO_KEYWORD = {"verify_message": "你好，想了解一下"}
+
+
+def test_decide_open_group_approves_without_keyword_but_keeps_reject_risk_and_auto():
+    d = join_request(verify_info=NO_KEYWORD)
+    assert ga.decide_join_request(d, ["order_"], REJECTS, open_group=True) == ga.APPROVE
+    assert ga.decide_join_request(join_request(verify_info=None), [], open_group=True) == ga.APPROVE
+    assert ga.decide_join_request(_msg(f"你好 {REJ_MAIL}"), ["order_"], REJECTS, open_group=True) == ga.REJECT
+    assert ga.decide_join_request({**d, "risk_tips": "top_tips"}, ["order_"], open_group=True) == ga.FORWARD
+    assert ga.decide_join_request({**d, "auto_approved": {}}, ["order_"], open_group=True) == ga.ALREADY_APPROVED
+    assert ga.decide_join_request(d, ["order_"], REJECTS) == ga.FORWARD  # not open: unchanged
+
+
+def test_flow_open_group_approves_no_keyword_while_other_group_still_forwards(caplog):
+    with tmpdir() as t:
+        caplog.set_level(logging.INFO)
+        env = Env(Path(t), groups=(GROUP, OTHER_GROUP), open_groups=(OTHER_GROUP,), rejects=REJECTS)
+        env.event("GROUP_JOIN_REQUEST", join_request(group_openid=OTHER_GROUP, verify_info=NO_KEYWORD))
+        [call] = env.http.calls
+        assert call["url"].endswith(f"/v2/groups/{OTHER_GROUP}/approval_join_request/{MEMBER}")
+        assert call["json"] == {"op": "approve", "join_request_id": "JRID-1"}
+        assert env.c2c == []
+        assert any("approved by open group" in r.getMessage() for r in caplog.records)
+        env.http.calls.clear()
+        env.event("GROUP_JOIN_REQUEST", join_request(join_request_id="JRID-2", verify_info=NO_KEYWORD))
+        assert env.http.calls == [] and len(env.c2c) == 1 and "编号：1" in env.c2c[0][1]
+
+
+def test_flow_open_group_reject_hit_declines_and_risk_tips_go_to_owner():
+    with tmpdir() as t:
+        env = Env(Path(t), open_groups=(GROUP,), rejects=REJECTS)
+        env.event("GROUP_JOIN_REQUEST", join_request(verify_info={"verify_message": f"你好 {REJ_MAIL}"}))
+        [call] = env.http.calls
+        assert call["json"]["op"] == "decline"
+        assert env.c2c == [(OWNER, f"已自动拒绝入群申请：申请人 小明，命中拒绝名单：{REJ_MAIL}，群：测试群", None)]
+        env.http.calls.clear(), env.c2c.clear()
+        env.event("GROUP_JOIN_REQUEST", join_request(join_request_id="JRID-2", apply_at="2026-12-01T18:00:00+08:00",
+                                                     verify_info=NO_KEYWORD, risk_tips="该用户存在风险"))
+        assert env.http.calls == []
+        [(to, text, _)] = env.c2c
+        assert to == OWNER and "风险提示：该用户存在风险" in text
+
+
+def test_flow_open_group_failed_approval_falls_back_to_owner():
+    with tmpdir() as t:
+        env = Env(Path(t), http_status=500, open_groups=(GROUP,))
+        env.event("GROUP_JOIN_REQUEST", join_request(verify_info=NO_KEYWORD))
+        assert len(env.http.calls) == 1 and len(env.c2c) == 1 and "编号：1" in env.c2c[0][1]
+
+
+def test_open_group_not_in_groups_is_ignored_and_config_logs_count(caplog):
+    with tmpdir() as t:
+        caplog.set_level(logging.INFO)
+        env = Env(Path(t), open_groups=(GROUP, OTHER_GROUP))
+        cfg = env.adapter._ga_config()
+        assert cfg.is_open(GROUP) and not cfg.is_open(OTHER_GROUP) and not cfg.covers(OTHER_GROUP)
+        assert any("open_groups=2" in r.getMessage() for r in caplog.records)
+        assert all(GROUP not in r.getMessage() for r in caplog.records if "config loaded" in r.getMessage())
+        env.event("GROUP_JOIN_REQUEST", join_request(group_openid=OTHER_GROUP, verify_info=NO_KEYWORD))
+        assert env.http.calls == [] and env.c2c == []  # not a configured group: ignored as before
+        assert not ga.parse_config({"owner_openid": OWNER, "groups": [GROUP]}).is_open(GROUP)
 
 
 # ── Owner command parsing ──
@@ -1408,7 +1487,7 @@ def _click(env, data, *, operator=OWNER, scene_code=2, interaction_id=None):
 def test_button_data_round_trip_and_rejects_other_data():
     assert ga.parse_button_data(ga.button_data("approve", 7)) == ga.OwnerCommand("approve", "通过", 7)
     assert ga.parse_button_data("ga:decline:12") == ga.OwnerCommand("decline", "拒绝", 12)
-    for bad in ("", "ga:approve:", "ga:approve:1x", "ga:kick:1", "approve:agent:main:x:allow-once"):
+    for bad in ("", "ga:approve:", "ga:approve:1x", "ga:remove:1", "approve:agent:main:x:allow-once"):
         assert ga.parse_button_data(bad) is None, bad
 
 
@@ -1676,6 +1755,378 @@ def test_register_swaps_adapter_and_keeps_bundled_registration():
     assert captured["adapter_factory"] is gaa.GroupAdminQQAdapter
     assert captured["allowed_users_env"] == "QQ_ALLOWED_USERS"
     assert captured["env_overrides"] and captured["setup_fn"] is not None
+
+
+# ── Kick buttons on the "auto-approved but on the reject list" notice (issue #7) ──
+
+REMOVE_URL = f"/v2/groups/{GROUP}/batch_remove_members"
+BLACKLIST_URL = f"/v2/groups/{GROUP}/member_blacklist"
+
+
+def _env_with_removal(tmp: Path, member=MEMBER, **kwargs) -> Env:
+    env = Env(tmp, rejects=REJECTS, **kwargs)
+    env.event("GROUP_JOIN_REQUEST", join_request(auto_approved={"strategy_id": "st_1"}, member_openid=member,
+                                                 verify_info={"verify_message": REJ_PHONE}))
+    return env
+
+
+def _last_reply(env) -> str:
+    return env.posts[-1][1]["markdown"]["content"]
+
+
+def test_kick_button_data_and_owner_text_commands_parse():
+    assert ga.parse_button_data("ga:kick:3") == ga.OwnerCommand("kick", "踢出", 3)
+    assert ga.parse_button_data("ga:ban:3") == ga.OwnerCommand("ban", "踢出拉黑", 3)
+    assert ga.parse_button_data("ga:ignore:3") == ga.OwnerCommand("ignore", "忽略", 3)
+    assert ga.parse_owner_command("踢出 3") == ga.OwnerCommand("kick", "踢出", 3)
+    assert ga.parse_owner_command(" 踢出拉黑3 ") == ga.OwnerCommand("ban", "踢出拉黑", 3)
+    assert ga.parse_owner_command("忽略 3") == ga.OwnerCommand("ignore", "忽略", 3)
+
+
+def test_kick_notice_carries_three_buttons_and_logs_only_list_number(caplog):
+    with tmpdir() as t, caplog.at_level(logging.INFO):
+        env = _env_with_removal(Path(t))
+        [kb] = env.keyboards
+        [row] = kb.to_dict()["content"]["rows"]
+        assert [(b["render_data"]["label"], b["action"]["data"]) for b in row["buttons"]] == [
+            ("🚫 踢出", "ga:kick:1"), ("⛔ 踢出并拉黑", "ga:ban:1"), ("忽略", "ga:ignore:1")]
+        for b in row["buttons"]:
+            assert b["action"]["permission"] == {"type": 2} and b["action"]["click_limit"] == 1
+            assert b["group_id"] == "ga-kick-1"
+            assert b["action"]["unsupport_tips"] == "请回复：踢出 1 / 踢出拉黑 1 / 忽略 1"
+        assert "reject list #3" in caplog.text and REJ_PHONE not in caplog.text
+
+
+def test_kick_notice_falls_back_to_plain_text_when_buttons_fail():
+    with tmpdir() as t:
+        env = Env(Path(t), rejects=REJECTS)
+        env.keyboard_error = RuntimeError("QQ Bot API error [400] no permission for keyboard")
+        env.event("GROUP_JOIN_REQUEST", join_request(auto_approved={"strategy_id": "st_1"},
+                                                     verify_info={"verify_message": REJ_QQ}))
+        assert env.keyboards == [None] and env.c2c[0][1].endswith("回复：踢出 1 / 踢出拉黑 1 / 忽略 1")
+
+
+def test_kick_click_removes_member_only():
+    with tmpdir() as t:
+        env = _env_with_removal(Path(t))
+        iid = _click(env, "ga:kick:1")
+        assert env.acks == [(iid, 0)]
+        [call] = env.http.calls
+        assert call["url"].endswith(REMOVE_URL) and call["json"] == {"member_openids": [MEMBER]}
+        assert "已踢出 1" in _last_reply(env) and env.adapter._ga_kicks.numbers() == []
+
+
+def test_ban_click_removes_then_blacklists():
+    with tmpdir() as t:
+        env = _env_with_removal(Path(t))
+        _click(env, "ga:ban:1")
+        assert [c["url"].rsplit("/", 1)[-1] for c in env.http.calls] == ["batch_remove_members", "member_blacklist"]
+        assert env.http.calls[1]["json"] == {"op": "add", "member_openids": [MEMBER]}
+        assert "已踢出并拉黑 1" in _last_reply(env)
+
+
+def test_ban_when_blacklist_not_available_still_reports_the_kick():
+    with tmpdir() as t:
+        env = _env_with_removal(Path(t))
+        env.http.by_suffix[BLACKLIST_URL] = (403, {"code": 11253, "message": "no permission"})
+        _click(env, "ga:ban:1")
+        reply = _last_reply(env)
+        assert "已踢出 1" in reply and "拉黑失败" in reply and "手动拉黑" in reply
+        assert env.adapter._ga_kicks.numbers() == []
+
+
+def test_ban_reports_fail_openids():
+    with tmpdir() as t:
+        env = _env_with_removal(Path(t))
+        env.http.by_suffix[BLACKLIST_URL] = (200, {"fail_openids": [MEMBER]})
+        _click(env, "ga:ban:1")
+        assert "拉黑失败" in _last_reply(env)
+
+
+def test_ignore_click_calls_nothing():
+    with tmpdir() as t:
+        env = _env_with_removal(Path(t))
+        _click(env, "ga:ignore:1")
+        assert env.http.calls == [] and "已忽略 1" in _last_reply(env) and env.adapter._ga_kicks.numbers() == []
+
+
+def test_kick_refused_for_non_owner_and_group_scene():
+    with tmpdir() as t:
+        env = _env_with_removal(Path(t))
+        a = _click(env, "ga:kick:1", operator=OTHER_USER)
+        b = _click(env, "ga:ban:1", operator=OWNER, scene_code=1)
+        assert env.acks == [(a, 4), (b, 4)] and env.http.calls == [] and env.adapter._ga_kicks.numbers() == [1]
+
+
+def test_owner_is_never_recorded_or_removed():
+    with tmpdir() as t:
+        env = _env_with_removal(Path(t), member=OWNER)
+        assert env.adapter._ga_kicks.numbers() == [] and env.keyboards == [None]
+        assert "请手动处理" in env.c2c[0][1]
+        # a stale record pointing at the owner (e.g. owner_openid changed) is refused too
+        env.adapter._ga_kicks.add(GROUP, OWNER, "群主", 0)
+        _click(env, "ga:kick:1")
+        assert env.http.calls == [] and "群主本人" in _last_reply(env)
+
+
+def test_kick_permission_error_is_explained_and_kept_for_retry():
+    with tmpdir() as t:
+        env = _env_with_removal(Path(t))
+        env.http.by_suffix[REMOVE_URL] = (403, {"code": 40103012, "message": "群主已经关闭操作权限"})
+        _click(env, "ga:kick:1")
+        assert "移除群成员" in _last_reply(env) and env.adapter._ga_kicks.numbers() == [1]
+        env.http.by_suffix.clear()
+        _click(env, "ga:kick:1")
+        assert "已踢出 1" in _last_reply(env)
+
+
+def test_kick_body_error_code_with_http_200_is_a_failure():
+    with tmpdir() as t:
+        env = _env_with_removal(Path(t))
+        env.http.by_suffix[REMOVE_URL] = (200, {"code": 40103011, "message": "机器人已经关闭操作权限"})
+        _click(env, "ga:kick:1")
+        assert "失败" in _last_reply(env) and env.adapter._ga_kicks.numbers() == [1]
+
+
+def test_repeated_kick_click_is_idempotent():
+    with tmpdir() as t:
+        env = _env_with_removal(Path(t))
+        first = _click(env, "ga:kick:1")
+        _click(env, "ga:kick:1", interaction_id=first)
+        _click(env, "ga:ban:1")
+        assert len(env.http.calls) == 1 and "可能已处理" in _last_reply(env)
+
+
+def test_kick_record_survives_restart_and_text_command_works():
+    with tmpdir() as t:
+        env = _env_with_removal(Path(t))
+        kick_file = Path(t) / ga.KICK_FILENAME
+        assert kick_file.exists() and (kick_file.stat().st_mode & 0o777) == 0o600
+        env.adapter = env.make_adapter()  # a fresh adapter reads the file again
+        assert env.adapter._ga_kicks.get(1)["member_openid"] == MEMBER
+        env2 = Env(Path(t), rejects=REJECTS)
+        env2.c2c_message("踢出 1")
+        assert env2.http.calls[0]["url"].endswith(REMOVE_URL) and "已踢出 1" in env2.c2c[-1][1]
+
+
+def test_same_member_keeps_one_number():
+    with tmpdir() as t:
+        store = ga.KickStore(Path(t) / "k.json")
+        assert store.add(GROUP, MEMBER, "a", 0) == 1
+        assert store.add(GROUP, MEMBER, "b", 1) == 1
+        assert store.add(OTHER_GROUP, MEMBER, "a", 0) == 2
+        store.pop(2)
+        assert ga.KickStore(Path(t) / "k.json").add(GROUP, OTHER_USER, "c", 0) == 3  # never reused
+
+
+# ── Owner broadcast (issue #13) ──
+
+import dataclasses  # noqa: E402
+
+import pytest  # noqa: E402
+
+
+@pytest.fixture()
+def no_gap(monkeypatch):
+    monkeypatch.setattr(ga, "BROADCAST_GAP_SECONDS", 0)
+
+
+def _code(text):
+    return text.split("确认发送 ", 1)[1].split("」", 1)[0]
+
+
+def test_parse_broadcast_command_forms():
+    assert ga.parse_broadcast_command("公告 今晚维护") == ga.BroadcastRequest(False, "今晚维护")
+    assert ga.parse_broadcast_command("  公告：第一行\n第二行 ") == ga.BroadcastRequest(False, "第一行\n第二行")
+    assert ga.parse_broadcast_command("公告全体 官方升级") == ga.BroadcastRequest(True, "官方升级")
+    assert ga.parse_broadcast_command("公告") == ga.BroadcastRequest(False, "")
+    assert ga.parse_broadcast_command("公告全体") == ga.BroadcastRequest(True, "")
+    for text in ("公告怎么发", "发个公告 x", "", "公告全体成员都看", "群公告 x"):
+        assert ga.parse_broadcast_command(text) is None, text
+
+
+def test_parse_broadcast_reply_and_problems():
+    assert ga.parse_broadcast_reply("确认发送 ab3k") == ("confirm", "AB3K")
+    assert ga.parse_broadcast_reply("确认发送ＡＢ３Ｋ") == ("confirm", "AB3K")  # full-width folded
+    assert ga.parse_broadcast_reply(" 取消 ") == ("cancel", "")
+    assert ga.parse_broadcast_reply(" axbd ") == ("code", "AXBD")
+    for text in ("确认发送", "确认 AB3K", "取消吧", "好的", "ABC", "ABCDE", "AB CD"):
+        assert ga.parse_broadcast_reply(text) is None, text
+    assert "空的" in ga.broadcast_problem(ga.BroadcastRequest(False, ""))
+    assert "超过了 1000 字" in ga.broadcast_problem(ga.BroadcastRequest(False, "字" * 1001))
+    assert ga.broadcast_problem(ga.BroadcastRequest(True, "字" * 1000)) == ""
+    code = ga.new_confirm_code()
+    assert len(code) == 4 and set(code) <= set(ga._CODE_ALPHABET)
+    assert ga.broadcast_text("正文", True) == "<qqbot-at-everyone />\n正文" and ga.broadcast_text("正文", False) == "正文"
+
+
+def test_beijing_date_and_quota_survives_restart():
+    assert ga.beijing_date(0) == "1970-01-01" and ga.beijing_date(16 * 3600) == "1970-01-02"
+    with tmpdir() as t:
+        path = Path(t) / ga.BROADCAST_FILENAME
+        q = ga.AtAllQuota(path)
+        now = 1_800_000_000
+        assert not q.used_today(GROUP, now)
+        q.mark(GROUP, now)
+        again = ga.AtAllQuota(path)
+        assert again.used_today(GROUP, now) and not again.used_today(GROUP, now + 86400)
+        assert not again.used_today(OTHER_GROUP, now)
+        assert oct(path.stat().st_mode & 0o777) == "0o600"
+
+
+def test_non_owner_broadcast_goes_to_agent_and_sends_nothing():
+    with tmpdir() as t:
+        env = Env(Path(t))
+        msg_id = env.c2c_message("公告 假公告", user=OTHER_USER)
+        assert env.ingested == [(msg_id, "公告 假公告", OTHER_USER)]
+        assert env.c2c == [] and env.group_sends == [] and env.adapter._ga_draft is None
+
+
+def test_owner_broadcast_previews_first_then_confirm_sends_to_every_group(no_gap, caplog):
+    with tmpdir() as t:
+        caplog.set_level(logging.INFO)
+        env = Env(Path(t), groups=(GROUP, OTHER_GROUP))
+        env.c2c_message("公告 今晚 22:00 维护")
+        assert env.group_sends == [] and env.ingested == []
+        [(to, preview, _)] = env.c2c
+        assert to == OWNER and "将发到 2 个群，普通公告" in preview and "今晚 22:00 维护" in preview
+        code = _code(preview)
+        env.c2c.clear()
+        env.c2c_message(f"确认发送 {code.lower()}")
+        assert sorted(g for g, _, _ in env.group_sends) == sorted([GROUP, OTHER_GROUP])
+        assert all(text == "今晚 22:00 维护" and reply_to is None for _, text, reply_to in env.group_sends)
+        [(to, summary, _)] = env.c2c
+        assert to == OWNER and summary == "公告已发送：成功 2 个群，失败 0 个群。"
+        assert env.adapter._ga_draft is None and env.ingested == []
+        logs = "\n".join(r.getMessage() for r in caplog.records)
+        assert "今晚 22:00 维护" not in logs and "ok=2 failed=0" in logs
+        env.c2c.clear()
+        env.c2c_message(f"确认发送 {code}")  # the same code again: nothing left to send
+        assert len(env.group_sends) == 2 and "没有待确认的公告" in env.c2c[0][1]
+
+
+def test_wrong_code_cancel_and_timeout_send_nothing():
+    with tmpdir() as t:
+        env = Env(Path(t))
+        env.c2c_message("公告 一")
+        code = _code(env.c2c[-1][1])
+        env.c2c_message("确认发送 ZZZZ" if code != "ZZZZ" else "确认发送 YYYY")
+        assert "确认码不对" in env.c2c[-1][1] and env.adapter._ga_draft is not None
+        env.c2c_message("取消")
+        assert env.c2c[-1][1] == "公告已取消，没有发送。" and env.adapter._ga_draft is None
+        env.c2c_message("取消")  # no draft: an ordinary message for the agent
+        assert [i[1] for i in env.ingested] == ["取消"]
+        env.c2c_message("公告 二")
+        env.adapter._ga_draft = dataclasses.replace(env.adapter._ga_draft, created=time.time() - 121)
+        env.c2c_message(f"确认发送 {env.adapter._ga_draft.code}")
+        assert "超时作废" in env.c2c[-1][1] and env.adapter._ga_draft is None
+        assert env.group_sends == []
+
+
+def test_new_broadcast_replaces_the_old_draft_and_bad_bodies_make_none():
+    with tmpdir() as t:
+        env = Env(Path(t))
+        env.c2c_message("公告 旧的")
+        old = _code(env.c2c[-1][1])
+        env.c2c_message("公告 新的")
+        new = env.adapter._ga_draft
+        assert new.body == "新的"
+        if old != new.code:
+            env.c2c_message(f"确认发送 {old}")
+            assert "确认码不对" in env.c2c[-1][1]
+        env.adapter._ga_draft = None
+        env.c2c_message("公告")
+        assert "空的" in env.c2c[-1][1] and env.adapter._ga_draft is None
+        env.c2c_message("公告 " + "字" * 1001)
+        assert "超过了 1000 字" in env.c2c[-1][1] and env.adapter._ga_draft is None
+        assert env.group_sends == [] and env.ingested == []
+
+
+def test_at_all_broadcast_uses_quota_once_per_group_per_day(no_gap):
+    with tmpdir() as t:
+        env = Env(Path(t), groups=(GROUP, OTHER_GROUP))
+        env.c2c_message("公告全体 官方升级")
+        assert "@全体成员 公告" in env.c2c[-1][1]
+        env.c2c_message(f"确认发送 {_code(env.c2c[-1][1])}")
+        assert {text for _, text, _ in env.group_sends} == {"<qqbot-at-everyone />\n官方升级"}
+        assert env.c2c[-1][1].startswith("@全体成员 公告已发送：成功 2 个群")
+        env.c2c_message("公告全体 第二次")
+        assert "2 个群今天已经 @全体成员 过" in env.c2c[-1][1] and env.adapter._ga_draft is None
+        restarted = env.make_adapter()  # quota is on disk
+        assert restarted._ga_at_all.used_today(GROUP, time.time())
+        env.c2c_message("公告 普通的还可以")
+        assert env.adapter._ga_draft is not None
+
+
+def test_broadcast_failure_is_reported_and_does_not_use_quota(no_gap):
+    with tmpdir() as t:
+        env = Env(Path(t), groups=(GROUP, OTHER_GROUP))
+        sent = []
+
+        async def flaky(group_openid, content, reply_to=None, keyboard=None):
+            if group_openid == OTHER_GROUP:
+                raise RuntimeError("QQ Bot API error [403] 主动消息失败, 无权限")
+            sent.append(group_openid)
+            return SendResult(success=True, message_id="m1")
+
+        env.adapter._send_group_text = flaky
+        env.c2c_message("公告全体 升级")
+        env.c2c_message(f"确认发送 {_code(env.c2c[-1][1])}")
+        summary = env.c2c[-1][1]
+        assert sent == [GROUP]
+        assert summary.startswith("@全体成员 公告已发送：成功 1 个群，失败 1 个群。")
+        assert "- 测试群：QQ Bot API error [403] 主动消息失败, 无权限" in summary
+        assert env.adapter._ga_at_all.used_today(GROUP, time.time())
+        assert not env.adapter._ga_at_all.used_today(OTHER_GROUP, time.time())
+
+
+@pytest.mark.parametrize("status, expected", [(200, True), (204, True), (403, False), (404, False), (500, False)])
+def test_recall_group_message(status, expected, caplog):
+    with tmpdir() as t:
+        caplog.set_level(logging.INFO)
+        env = Env(Path(t), http_status=status)
+        assert asyncio.run(env.adapter._ga_recall_group_message(GROUP, "MSG/1")) is expected
+        [call] = env.http.calls
+        assert call["method"] == "DELETE"
+        assert call["url"] == f"https://api.sgroup.qq.com/v2/groups/{GROUP}/messages/MSG%2F1"
+        if not expected:
+            assert any(f"HTTP {status}" in r.getMessage() for r in caplog.records)
+
+
+def test_recall_network_error_or_missing_ids_returns_false():
+    with tmpdir() as t:
+        env = Env(Path(t), http_status=RuntimeError("timeout"))
+        assert asyncio.run(env.adapter._ga_recall_group_message(GROUP, "m1")) is False
+        assert asyncio.run(env.adapter._ga_recall_group_message("", "m1")) is False
+        assert asyncio.run(env.adapter._ga_recall_group_message(GROUP, "")) is False
+        assert len(env.http.calls) == 1
+
+
+def test_bare_code_confirms_only_the_waiting_draft(no_gap):
+    with tmpdir() as t:
+        env = Env(Path(t))
+        env.c2c_message("ABCD")  # no draft: an ordinary message
+        assert [i[1] for i in env.ingested] == ["ABCD"] and env.c2c == []
+        env.c2c_message("公告 只回确认码")
+        code = env.adapter._ga_draft.code
+        assert f"（或者只回 {code}）" in env.c2c[-1][1]
+        other = "ZZZZ" if code != "ZZZZ" else "YYYY"
+        env.c2c_message(other)  # not the code: goes to the agent, the draft stays
+        assert env.ingested[-1][1] == other and env.group_sends == [] and env.adapter._ga_draft is not None
+        env.c2c_message(f" {code.lower()} ")
+        assert [(g, text) for g, text, _ in env.group_sends] == [(GROUP, "只回确认码")]
+        assert env.c2c[-1][1] == "公告已发送：成功 1 个群，失败 0 个群。"
+        env.c2c_message(code)  # draft gone: an ordinary message again
+        assert env.ingested[-1][1] == code and len(env.group_sends) == 1
+
+
+def test_bare_code_after_timeout_reports_expiry():
+    with tmpdir() as t:
+        env = Env(Path(t))
+        env.c2c_message("公告 超时")
+        env.adapter._ga_draft = dataclasses.replace(env.adapter._ga_draft, created=time.time() - 121)
+        env.c2c_message(env.adapter._ga_draft.code)
+        assert "超时作废" in env.c2c[-1][1] and env.group_sends == []
 
 
 # ── LMU knowledge base (issue #16): the adapter side; the retriever itself is in test_kb_retriever.py ──
