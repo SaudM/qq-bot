@@ -7,7 +7,8 @@ adapter unchanged. Hooks used, none of which copy bundled logic:
   GROUP_MEMBER_ADD to the handlers below; on READY / RESUMED, fetch the join requests filed while
   offline (``join_request_list``) and run them through the same handler;
 - ``_handle_group_message``: log the group_openid of @-messages the group ACL drops;
-- ``_handle_c2c_message``: take the owner's "通过 N" / "拒绝 N" before the agent sees it;
+- ``_handle_c2c_message``: take the owner's "通过 N" / "拒绝 N" and "公告 …" / "确认发送 码" / "取消"
+  (issue #13) before the agent sees them;
 - ``_on_interaction``: take clicks on the owner notice's 通过 / 拒绝 buttons (``ga:...`` data); every
   other click goes to the bundled handler unchanged.
 """
@@ -70,6 +71,8 @@ class GroupAdminQQAdapter(QQAdapter):
         self._ga_kicks = ga.KickStore(Path(ga_pending_path or default_pending).parent / ga.KICK_FILENAME)
         self._ga_support = ga.SupportStore()
         self._ga_feedback_path = Path(ga_pending_path or default_pending).parent / ga.FEEDBACK_FILENAME
+        self._ga_at_all = ga.AtAllQuota(Path(ga_pending_path or default_pending).parent / ga.BROADCAST_FILENAME)
+        self._ga_draft: Optional[ga.BroadcastDraft] = None  # the owner's broadcast waiting for 确认发送
         self._ga_group_names: dict[str, str] = {}
         self._ga_tasks: set = set()
         self._ga_sync_running = False
@@ -230,14 +233,16 @@ class GroupAdminQQAdapter(QQAdapter):
 
     async def _handle_c2c_message(self, d, msg_id, content, author, timestamp) -> None:
         content = ga.resolve_command_alias(content, self._ga_config().command_aliases) or content
+        user_openid = str(author.get("user_openid", ""))
+        cfg = self._ga_config()
+        is_owner = bool(cfg.active and user_openid and user_openid == cfg.owner_openid
+                        and self._is_dm_intake_allowed(user_openid))
         command = ga.parse_owner_command(content)
-        if command is not None:
-            user_openid = str(author.get("user_openid", ""))
-            cfg = self._ga_config()
-            if cfg.active and user_openid and user_openid == cfg.owner_openid \
-                    and self._is_dm_intake_allowed(user_openid):
-                await self._ga_run_owner_command(command, user_openid, msg_id)
-                return
+        if command is not None and is_owner:
+            await self._ga_run_owner_command(command, user_openid, msg_id)
+            return
+        if is_owner and await self._ga_broadcast_step(cfg, content, user_openid, msg_id):
+            return
         await super()._handle_c2c_message(d, msg_id, content, author, timestamp)
 
     _GA_FOLLOWUPS_KEY = "_ga_followups"
@@ -364,7 +369,8 @@ class GroupAdminQQAdapter(QQAdapter):
         if key and self._dedup.is_duplicate(f"group-admin-request:{key}"):
             logger.debug("[%s] Join request from member_openid=%s already handled", self._log_tag, member_openid)
             return
-        decision = ga.decide_join_request(d, cfg.approve_keywords, cfg.reject_keywords)
+        open_group = cfg.is_open(group_openid)
+        decision = ga.decide_join_request(d, cfg.approve_keywords, cfg.reject_keywords, open_group)
         reject_index = ga.find_reject(d, cfg.reject_keywords)
         if decision == ga.ALREADY_APPROVED:
             strategy = (d.get("auto_approved") or {}).get("strategy_id", "") if isinstance(
@@ -381,11 +387,11 @@ class GroupAdminQQAdapter(QQAdapter):
             try:
                 await self._ga_review(group_openid, member_openid, d.get("join_request_id"), "approve")
             except Exception as exc:
-                logger.warning("[%s] Keyword approval failed for member_openid=%s (%s); forwarding to owner",
+                logger.warning("[%s] Auto approval failed for member_openid=%s (%s); forwarding to owner",
                                self._log_tag, member_openid, exc)
             else:
-                logger.info("[%s] Join request approved by keyword: group_openid=%s member_openid=%s",
-                            self._log_tag, group_openid, member_openid)
+                logger.info("[%s] Join request approved by %s: group_openid=%s member_openid=%s",
+                            self._log_tag, "open group" if open_group else "keyword", group_openid, member_openid)
                 self._ga_pending.discard_member(group_openid, member_openid)
                 return
         reason = "risk_tips" if str(d.get("risk_tips") or "").strip() else "no keyword match"
@@ -595,6 +601,91 @@ class GroupAdminQQAdapter(QQAdapter):
         reply = await self._ga_execute_owner_command(command)
         try:
             await self._send_c2c_text(owner_openid, reply, reply_to=msg_id)
+        except Exception as exc:
+            logger.warning("[%s] Could not reply to owner: %s", self._log_tag, exc)
+
+    # ── Owner broadcast (issue #13) ──
+
+    async def _ga_broadcast_step(self, cfg: ga.GroupAdminConfig, content: str, owner: str, msg_id: str) -> bool:
+        """One owner DM in the broadcast flow; True when it was ours (never handed to the agent).
+        公告 / 公告全体 <正文> makes a draft (replacing an older one) and previews it; 确认发送 <码>
+        (or the bare code) sends it to every configured group; 取消 drops it. Without a live draft,
+        确认发送 <码> is still ours (answered "nothing to confirm"); 取消 and a bare code go to the agent,
+        and so does a bare code that is not the draft's."""
+        now = time.time()
+        request = ga.parse_broadcast_command(content)
+        if request is not None:
+            reply = ga.broadcast_problem(request)
+            if not reply and request.at_all:
+                used = [g for g in sorted(cfg.groups) if self._ga_at_all.used_today(g, now)]
+                if used:
+                    reply = (f"有 {len(used)} 个群今天已经 @全体成员 过（每群每天只能 1 次），这次没有生成公告。"
+                             "请改用「公告 正文」发普通公告。")
+            if not reply:
+                self._ga_draft = ga.BroadcastDraft(ga.new_confirm_code(), request.at_all, request.body, now)
+                reply = ga.format_broadcast_preview(self._ga_draft, len(cfg.groups))
+                logger.info("[%s] Broadcast draft %s created: at_all=%s groups=%d chars=%d", self._log_tag,
+                            self._ga_draft.code, request.at_all, len(cfg.groups), len(request.body))
+            await self._ga_reply_owner(owner, reply, msg_id)
+            return True
+        parsed = ga.parse_broadcast_reply(content)
+        if parsed is None:
+            return False
+        kind, code = parsed
+        draft = self._ga_draft
+        if kind == "code":
+            if draft is None or code != draft.code:
+                return False
+            kind = "confirm"
+        if draft is not None and draft.expired(now):
+            self._ga_draft = None
+            await self._ga_reply_owner(owner, "公告已超时作废，没有发送。需要的话请重新发「公告 正文」。", msg_id)
+            return True
+        if kind == "cancel":
+            if draft is None:
+                return False
+            self._ga_draft = None
+            logger.info("[%s] Broadcast draft %s cancelled by owner", self._log_tag, draft.code)
+            await self._ga_reply_owner(owner, "公告已取消，没有发送。", msg_id)
+            return True
+        if draft is None:
+            await self._ga_reply_owner(owner, "没有待确认的公告（可能已发送、取消或超时）。", msg_id)
+            return True
+        if code != draft.code:
+            await self._ga_reply_owner(owner, f"确认码不对，公告没有发送。请回复「确认发送 {draft.code}」或「取消」。", msg_id)
+            return True
+        self._ga_draft = None
+        reply = await self._ga_send_broadcast(cfg, draft)
+        await self._ga_reply_owner(owner, reply, msg_id)
+        return True
+
+    async def _ga_send_broadcast(self, cfg: ga.GroupAdminConfig, draft: ga.BroadcastDraft) -> str:
+        """Active message to every configured group, ``BROADCAST_GAP_SECONDS`` apart; returns the
+        summary for the owner. A group's @全体成员 quota is only used up by a successful send."""
+        text = ga.broadcast_text(draft.body, draft.at_all)
+        results = []
+        for index, group_openid in enumerate(sorted(cfg.groups)):
+            if index:
+                await asyncio.sleep(ga.BROADCAST_GAP_SECONDS)
+            error = ""
+            try:
+                await self._send_group_text(group_openid, text)  # active message: no msg_id
+            except Exception as exc:
+                error = str(exc) or type(exc).__name__
+                logger.warning("[%s] Broadcast %s to group_openid=%s failed: %s", self._log_tag, draft.code,
+                               group_openid, exc)
+            else:
+                if draft.at_all:
+                    self._ga_at_all.mark(group_openid, time.time())
+            results.append((await self._ga_group_label(group_openid), error))
+        failed = sum(1 for _label, err in results if err)
+        logger.info("[%s] Broadcast %s sent: at_all=%s ok=%d failed=%d", self._log_tag, draft.code, draft.at_all,
+                    len(results) - failed, failed)
+        return ga.format_broadcast_result(draft.at_all, results)
+
+    async def _ga_reply_owner(self, owner: str, text: str, msg_id: str) -> None:
+        try:
+            await self._send_c2c_text(owner, text, reply_to=msg_id)
         except Exception as exc:
             logger.warning("[%s] Could not reply to owner: %s", self._log_tag, exc)
 
@@ -822,6 +913,32 @@ class GroupAdminQQAdapter(QQAdapter):
             except Exception:
                 detail = (resp.text or "")[:200]
             raise RuntimeError(f"HTTP {resp.status_code}: {detail}")
+
+    async def _ga_recall_group_message(self, group_openid: str, message_id: str) -> bool:
+        """DELETE /v2/groups/{group}/messages/{id} (issue #13). True on any 2xx (the body may be
+        empty); False, with a warning, on 403 / 404 (no permission, too old, already gone) or any
+        other failure. Never raises, so callers can tidy up best-effort."""
+        if not group_openid or not message_id:
+            return False
+        path = f"/v2/groups/{quote(group_openid, safe='')}/messages/{quote(str(message_id), safe='')}"
+        try:
+            client = self._require_http_client()
+            resp = await client.request("DELETE", f"{API_BASE}{path}", headers=await self._auth_headers(),
+                                        timeout=DEFAULT_API_TIMEOUT)
+        except Exception as exc:
+            logger.warning("[%s] Recall of message %s in group_openid=%s failed: %s", self._log_tag, message_id,
+                           group_openid, exc)
+            return False
+        if resp.status_code >= 400:
+            try:
+                detail = resp.json().get("message")
+            except Exception:
+                detail = (resp.text or "")[:200]
+            logger.warning("[%s] Recall of message %s in group_openid=%s refused: HTTP %d %s", self._log_tag,
+                           message_id, group_openid, resp.status_code, detail)
+            return False
+        logger.info("[%s] Recalled message %s in group_openid=%s", self._log_tag, message_id, group_openid)
+        return True
 
     _GA_NAME_TTL = 1800  # seconds a looked-up nickname is kept
     _GA_NAME_MISS_TTL = 300  # seconds a failed lookup is remembered, so QQ is not asked again and again

@@ -1,7 +1,7 @@
 # QQ 群管理插件配置（插件 platforms/qqbot 读取）
-# 本文件是模板：owner_openid、groups、approve_keywords、reject_keywords 在仓库里留空，容器每次启动时由启动钩子
-# 按 .env 里的 QQBOT_OWNER_OPENID、QQBOT_GROUP_OPENIDS、QQBOT_APPROVE_KEYWORDS、QQBOT_REJECT_KEYWORDS（选填）
-# 填好，写到 /opt/data/qq_group_admin.yaml。
+# 本文件是模板：owner_openid、groups、open_groups、approve_keywords、reject_keywords 在仓库里留空，容器每次启动时
+# 由启动钩子按 .env 里的 QQBOT_OWNER_OPENID、QQBOT_GROUP_OPENIDS、QQBOT_OPEN_GROUP_OPENIDS（选填）、
+# QQBOT_APPROVE_KEYWORDS、QQBOT_REJECT_KEYWORDS（选填）填好，写到 /opt/data/qq_group_admin.yaml。
 # 直接改服务器 /opt/data 里的那份没有用，下次启动会被覆盖；要改欢迎语，改这个模板后重新出包。
 # groups 为空时，入群审批、欢迎、群主「通过 N / 拒绝 N」命令都不起作用，所以启动钩子不允许它为空。
 
@@ -10,6 +10,10 @@ owner_openid: ""
 
 # 生效的群 openid 列表
 groups: []
+
+# 开放审批的群（选填，可以为空，每个也必须在 groups 里）：入群申请不看 approve_keywords，
+# 没命中拒绝名单、QQ 也没标风险提示的就自动通过。例如售前群。
+open_groups: []
 
 # 验证消息或任一问答答案包含其中任一关键词（子串、英文不区分大小写）即自动通过
 approve_keywords: []
