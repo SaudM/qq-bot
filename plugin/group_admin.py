@@ -941,8 +941,8 @@ class QQApiError(RuntimeError):
 
 # QQ error codes for removing / blacklisting members, with what the owner should do.
 KICK_ERROR_HINTS = {
-    40103012: "群主关闭了机器人的「移除群成员」权限，请在群设置 → 机器人里打开后再试。",
-    40103011: "机器人的「移除群成员」权限被关闭了，请在 QQ 开放平台或群设置里打开后再试。",
+    40103012: "群主关闭了机器人的「移除群成员」权限，请在 QQ 群设置 → 机器人里打开后再试。",
+    40103011: "机器人在 QQ 开放平台（q.qq.com）上的「移除群成员」开关没打开，请打开并保存后再试。",
     11253: "这个机器人还没开通拉黑接口（QQ 目前只对受邀的机器人开放），请在群设置里手动拉黑。",
 }
 
