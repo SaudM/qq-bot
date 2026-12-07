@@ -455,3 +455,52 @@ def test_main_missing_knowledge_exits_2_and_writes_nothing(tmp_path, capsys):
     err = capsys.readouterr().err
     assert f"缺少知识文件 {rmc.KNOWLEDGE_NAME}" in err and "重新出包" in err
     assert not out.exists()
+
+
+# ── LMU knowledge base (issue #16): validated here, never written ──
+
+KB_KEY = "sk-fake-kb-key-0000000000000000"
+KB_ENV = {"LMU_KB_API_URL": "https://kb.example.invalid", "LMU_KB_API_KEY": KB_KEY,
+          "LMU_KB_IDS": "a" * 24 + ",bbbbbbbbbbbbbbbbbbbbbbbb"}
+
+
+def test_kb_unset_or_complete_renders_the_same_files_without_the_key():
+    plain = rmc.render_all(TEMPLATES, ENV)
+    with_kb = rmc.render_all(TEMPLATES, {**ENV, **KB_ENV, "LMU_KB_MODE": "hybrid", "LMU_KB_MIN_SCORE": "0.5"})
+    assert with_kb == plain
+    assert all(KB_KEY not in text and "kb.example.invalid" not in text for text in with_kb.values())
+
+
+@pytest.mark.parametrize("patch, needle", [
+    ({"LMU_KB_API_KEY": ""}, "现在缺 LMU_KB_API_KEY"),
+    ({"LMU_KB_IDS": "", "LMU_KB_API_URL": ""}, "现在缺 LMU_KB_API_URL、LMU_KB_IDS"),
+    ({"LMU_KB_IDS": "short"}, "24 位小写十六进制"),
+    ({"LMU_KB_MODE": "x"}, "search_test 或 hybrid"),
+    ({"LMU_KB_TOP_K": "99"}, "LMU_KB_TOP_K 要在 1～10"),
+])
+def test_kb_half_filled_or_invalid_is_refused(patch, needle):
+    with pytest.raises(rmc.RenderError, match=needle):
+        rmc.read_all_inputs({**ENV, **KB_ENV, **patch})
+
+
+def test_kb_problem_reported_together_with_others():
+    env = {k: v for k, v in ENV.items() if k != rmc.ENV_OWNER}
+    with pytest.raises(rmc.RenderError) as exc:
+        rmc.read_all_inputs({**env, "LMU_KB_API_KEY": KB_KEY})
+    assert rmc.ENV_OWNER in str(exc.value) and "现在缺 LMU_KB_API_URL、LMU_KB_IDS" in str(exc.value)
+    assert KB_KEY not in str(exc.value)
+
+
+def test_main_logs_kb_state_but_never_the_key(tmp_path, capsys):
+    assert rmc.main(["--templates", str(TEMPLATES), "--out", str(tmp_path / "a")], env=ENV) == 0
+    assert "知识库检索未开启" in capsys.readouterr().out
+    assert rmc.main(["--templates", str(TEMPLATES), "--out", str(tmp_path / "b")], env={**ENV, **KB_ENV}) == 0
+    printed = capsys.readouterr()
+    assert "知识库检索已开启（2 个知识库，search_test）" in printed.out
+    assert KB_KEY not in printed.out + printed.err and "aaaaaaaaaaaaaaaaaaaaaaaa" not in printed.out
+    assert all(KB_KEY not in p.read_text(encoding="utf-8") for p in (tmp_path / "b").iterdir())
+    assert rmc.main(["--templates", str(TEMPLATES), "--out", str(tmp_path / "c")],
+                    env={**ENV, "LMU_KB_API_KEY": KB_KEY}) == 2
+    printed = capsys.readouterr()
+    assert "LMU_KB_API_URL" in printed.err and KB_KEY not in printed.out + printed.err
+    assert not (tmp_path / "c").exists()

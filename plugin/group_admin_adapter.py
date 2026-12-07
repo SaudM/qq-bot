@@ -8,6 +8,8 @@ adapter unchanged. Hooks used, none of which copy bundled logic:
   offline (``join_request_list``) and run them through the same handler;
 - ``_handle_group_message``: log the group_openid of @-messages the group ACL drops;
 - ``_handle_c2c_message``: take the owner's "通过 N" / "拒绝 N" before the agent sees it;
+- ``_ga_group_turn`` / ``_handle_c2c_message``: append LMU knowledge-base snippets (``<kb_context>``,
+  issue #16) to the end of a question when ``LMU_KB_*`` is configured; the persona is untouched;
 - ``_on_interaction``: take clicks on the owner notice's 通过 / 拒绝 buttons (``ga:...`` data); every
   other click goes to the bundled handler unchanged.
 """
@@ -16,6 +18,7 @@ from __future__ import annotations
 
 import asyncio
 import logging
+import os
 import re
 import time
 from pathlib import Path
@@ -27,6 +30,7 @@ from plugins.platforms.qqbot.constants import API_BASE, DEFAULT_API_TIMEOUT
 from plugins.platforms.qqbot.keyboards import parse_interaction_event
 
 from . import group_admin as ga
+from . import kb_retriever as kb
 
 logger = logging.getLogger(__name__)
 
@@ -80,6 +84,14 @@ class GroupAdminQQAdapter(QQAdapter):
         self._ga_name_lookup_warned = False
         logger.info("[%s] Using user plugin adapter GroupAdminQQAdapter (group review/welcome)", self._log_tag)
         self._ga_config()
+        self._kb = kb.LmuKbRetriever(kb.config_from_env(os.environ))
+        c = self._kb.cfg
+        if c.enabled:
+            logger.info("[%s] [KB] LMU knowledge base retrieval on: mode=%s kbs=%d top_k=%d min_score=%.2f "
+                        "timeout_ms=%d max_chars=%d", self._log_tag, c.mode, len(c.kb_ids), c.top_k, c.min_score,
+                        c.timeout_ms, c.max_chars)
+        else:
+            logger.info("[%s] [KB] LMU knowledge base retrieval off (LMU_KB_* not set)", self._log_tag)
 
     def _ga_config(self) -> ga.GroupAdminConfig:
         return self._ga_config_file.get()
@@ -194,7 +206,23 @@ class GroupAdminQQAdapter(QQAdapter):
             text = ga.with_context(question, self._ga_chat.recent(group_openid, cfg.chat_context_messages, now))
             self._ga_chat.open_window(group_openid, member, cfg.chat_window_seconds, now)
             self._ga_chat.record(group_openid, ga.display_name(author), question, now)
+            text = await self._ga_with_kb(question, text)
         await super()._handle_group_message(d, msg_id, text, author, timestamp)
+
+    async def _ga_with_kb(self, question: str, text: str) -> str:
+        """*text* plus the knowledge-base block for *question* (issue #16), or *text* unchanged. The
+        question is looked up with API keys masked; a failure never blocks the answer."""
+        try:
+            block = await self._kb.fetch_context_block(ga.redact_secrets(question))
+        except Exception:
+            logger.exception("[%s] [KB] lookup crashed; answering without it", self._log_tag)
+            block = ""
+        return f"{text}\n\n{block}" if block else text
+
+    @staticmethod
+    def _ga_question(text: Any) -> str:
+        """The bare question of an agent turn: no chat context above it, no snippets below it."""
+        return ga.question_part(kb.strip_kb_context(str(text or "")))
 
     async def _ga_bot_openid(self, group_openid: str) -> str:
         """The bot's own member_openid in *group_openid* (GET /v2/groups/{id}/bot_state), cached."""
@@ -237,6 +265,10 @@ class GroupAdminQQAdapter(QQAdapter):
                     and self._is_dm_intake_allowed(user_openid):
                 await self._ga_run_owner_command(command, user_openid, msg_id)
                 return
+        user_openid = str(author.get("user_openid", ""))
+        if content and not content.lstrip().startswith("/") and self._kb.enabled \
+                and user_openid and self._is_dm_intake_allowed(user_openid):
+            content = await self._ga_with_kb(content, content)
         await super()._handle_c2c_message(d, msg_id, content, author, timestamp)
 
     _GA_FOLLOWUPS_KEY = "_ga_followups"
@@ -252,7 +284,7 @@ class GroupAdminQQAdapter(QQAdapter):
         if getattr(source, "chat_type", "") == "group" and text_content:
             self._ga_chat.record(str(source.chat_id), BOT_SPEAKER, text_content, time.time())
         try:
-            prompts = self._ga_followup_prompts(ga.question_part(getattr(event, "text", "") or ""), text_content,
+            prompts = self._ga_followup_prompts(self._ga_question(getattr(event, "text", "")), text_content,
                                                 is_ephemeral_response)
             if prompts:
                 metadata = {**(metadata or {}), self._GA_FOLLOWUPS_KEY: prompts}
@@ -271,7 +303,7 @@ class GroupAdminQQAdapter(QQAdapter):
         """``(qa_id, allowed openids)`` for a final answer to a group question (issue #5), else None.
         Only the asker and the owner may click; slash commands and ephemeral replies get none."""
         source = getattr(event, "source", None)
-        question = ga.question_part(str(getattr(event, "text", "") or ""))
+        question = self._ga_question(getattr(event, "text", ""))
         if (ephemeral or getattr(source, "chat_type", "") != "group" or not answer or not answer.strip()
                 or not question.strip() or question.lstrip().startswith("/")):
             return None
