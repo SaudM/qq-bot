@@ -1,0 +1,16 @@
+# 踩过的坑
+
+| 现象 | 原因 | 处理 |
+|---|---|---|
+| 构建时 `failed to fetch oauth token: Post "https://auth.docker.io/token": EOF`，`[release] ERROR: test 阶段失败` | 本机走代理，buildx 拿 Docker Hub token 失败；`docker pull` 走 Docker Desktop 代理却能通 | `S/prefetch_base.sh` 按 digest 预拉基础镜像，再重跑 `scripts/deploy.sh`。这时服务器没被改动 |
+| `deploy.sh` 报「发布成功」，但线上还是旧镜像 | 旧版 `deploy.sh` 的远端脚本被 `docker compose exec` 吞了 stdin（#33，PR #35 已修） | 用最新 main 的脚本；`S/verify.sh` 会核对运行中的镜像 |
+| 清单里的 `docker compose logs \| grep 'Using user plugin adapter\|…'` 什么都搜不到 | 这几行只写进 `data/logs/agent.log`，不在容器标准输出 | 用 `S/verify.sh` |
+| 新群里 @ 机器人没反应，日志 `Group @-message dropped by group ACL ... group_openid=…` | 这个群没写进 `QQBOT_GROUP_OPENIDS` | 用日志里的 `group_openid` 加进去（`S/set_env.sh`），发布或 `docker compose up -d` |
+| `Join request sync failed ... [400] 机器人不是群管理员` | 群主还没把机器人设成管理员，或刚设还没生效 | 群主在群里设置；`S/group_state.sh` 看「入群申请接口」变成正常 |
+| 欢迎语 / 公告 `[400] 主动消息失败, 无权限` | 这个群没开「机器人主动在群聊内发言」（**每个群单独设**，不在 q.qq.com） | 群管理员：群管理 → 群成员中点机器人头像进入资料页 → 右上角设置。错过的欢迎语不会补发 |
+| 群主点审批按钮提示无权限 / 没反应，日志 `Review button click refused ... operator=XXXX` | `QQBOT_OWNER_OPENID` 不是这个机器人看到的群主 openid | 改成日志里的 `operator=` 值 |
+| 售前群申请没有自动通过 | `QQBOT_OPEN_GROUP_OPENIDS` 没配；或群在 QQ 里设成了「允许任何人加入」（申请不经过机器人） | 配上开放审批的群；群的加群方式保持「需要审核」 |
+| 容器反复 `Restarting`，日志 `[lingmou-render] 错误：…`，退出码 78 | `.env` 缺必填项或填错（开放审批的群不在群列表里、`LMU_KB_*` 只填了一部分等） | 按日志里的中文提示改 `.env`，`docker compose up -d` |
+| 改了 `.env` 不生效 | 用了 `docker compose restart`；或 `data/.env` 里有同名变量（优先级更高） | 用 `docker compose up -d`；不要在 `data/.env` 里写这些变量 |
+| 日志里不时有 `WebSocket closed: code=4009 reason=Session timed out` | QQ 定期断开会话，适配器会自动 Resume | 正常，不用处理 |
+| macOS 上自己写的 bash 脚本报 `xxx: unbound variable`，变量名后面跟着乱码 | 系统自带 bash 3.2 会把紧跟在变量名后的中文字符当成变量名的一部分 | 写成 `${VAR}（…）`；也不要用 `declare -A` |

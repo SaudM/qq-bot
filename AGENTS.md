@@ -17,6 +17,8 @@
 
 ### 按顺序做，每步把结果贴回给人
 
+用 Claude Code 的话，直接说「发布上线」：项目 skill [`.claude/skills/qqbot-release/`](.claude/skills/qqbot-release/SKILL.md) 按下面的流程走，并提供只读盘点、改线上 `.env`（先备份）、群内设置检查、面板同步、日志验收的脚本。不用 Claude Code 的，照 skill 的 SKILL.md 手工做也一样。
+
 1. **读文档**：`README.md`、`deploy/发布检查清单.md`。
 2. **出包发布**：拉取最新的 `main`，用 `scripts/deploy.sh`（或 `scripts/release.sh` 加部署说明里的步骤）发布。发布后确认 `.env` 里的 `IMAGE_TAG` 对应这次的提交。
 3. **核对 `.env`**（清单第二节）：
@@ -36,8 +38,9 @@
    ```
 6. **发布后验收**（清单第四节）：贴出下面这条命令的输出，再把清单里的群内测试列给人测，收回结果。
    ```bash
-   docker compose logs --since 30m | grep -E 'Using user plugin adapter|QQ group admin: config loaded|Ready, session_id|message setting'
+   docker compose exec -T lingmou-qqbot grep -E 'Using user plugin adapter|QQ group admin: config loaded|Ready, session_id|message setting' /opt/data/logs/agent.log | tail -20
    ```
+   这几行只写在 `data/logs/agent.log`，`docker compose logs` 里搜不到。用 skill 的话跑 `.claude/skills/qqbot-release/scripts/verify.sh`。
 
 ### 负责人本地验收时的配置（照这个对齐）
 
