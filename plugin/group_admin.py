@@ -866,6 +866,7 @@ AT_EVERYONE_TAG = "<qqbot-at-everyone />"
 _BROADCAST_RE = re.compile(r"^\s*公告(全体)?(?:[\s:：]+(.*))?$", re.DOTALL)
 _CONFIRM_RE = re.compile(r"^\s*确认发送\s*([A-Za-z0-9]+)\s*$")
 _CANCEL_RE = re.compile(r"^\s*取消\s*$")
+_BARE_CODE_RE = re.compile(r"^\s*([A-Za-z0-9]+)\s*$")
 _CODE_ALPHABET = "23456789ABCDEFGHJKMNPQRSTUVWXYZ"  # no 0/O, 1/I/L
 _CODE_LENGTH = 4
 BROADCAST_USAGE = "发公告：私聊我「公告 正文」；要 @全体成员 用「公告全体 正文」。正文不超过 1000 字。"
@@ -887,13 +888,17 @@ def parse_broadcast_command(text: str) -> Optional[BroadcastRequest]:
 
 
 def parse_broadcast_reply(text: str) -> Optional[tuple]:
-    """``("confirm", CODE)`` for ``确认发送 <码>`` (code upper-cased), ``("cancel", "")`` for ``取消``."""
+    """``("confirm", CODE)`` for ``确认发送 <码>`` (code upper-cased), ``("cancel", "")`` for ``取消``,
+    ``("code", CODE)`` for a bare code (it confirms only when it equals the waiting draft's code)."""
     text = unicodedata.normalize("NFKC", text or "")
     m = _CONFIRM_RE.match(text)
     if m:
         return "confirm", m.group(1).upper()
     if _CANCEL_RE.match(text):
         return "cancel", ""
+    m = _BARE_CODE_RE.match(text)
+    if m and len(m.group(1)) == _CODE_LENGTH:
+        return "code", m.group(1).upper()
     return None
 
 
@@ -934,7 +939,7 @@ def format_broadcast_preview(draft: BroadcastDraft, group_count: int) -> str:
         "",
         draft.body,
         "",
-        f"{minutes} 分钟内回复「确认发送 {draft.code}」发出，回复「取消」作废。",
+        f"{minutes} 分钟内回复「确认发送 {draft.code}」（或者只回 {draft.code}）发出，回复「取消」作废。",
     ])
 
 

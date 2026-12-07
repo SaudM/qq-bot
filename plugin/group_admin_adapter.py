@@ -580,8 +580,9 @@ class GroupAdminQQAdapter(QQAdapter):
     async def _ga_broadcast_step(self, cfg: ga.GroupAdminConfig, content: str, owner: str, msg_id: str) -> bool:
         """One owner DM in the broadcast flow; True when it was ours (never handed to the agent).
         公告 / 公告全体 <正文> makes a draft (replacing an older one) and previews it; 确认发送 <码>
-        sends it to every configured group; 取消 drops it. 确认发送 / 取消 without a draft are ours
-        only when they look like a reply to one (取消 alone goes to the agent)."""
+        (or the bare code) sends it to every configured group; 取消 drops it. Without a live draft,
+        确认发送 <码> is still ours (answered "nothing to confirm"); 取消 and a bare code go to the agent,
+        and so does a bare code that is not the draft's."""
         now = time.time()
         request = ga.parse_broadcast_command(content)
         if request is not None:
@@ -603,6 +604,10 @@ class GroupAdminQQAdapter(QQAdapter):
             return False
         kind, code = parsed
         draft = self._ga_draft
+        if kind == "code":
+            if draft is None or code != draft.code:
+                return False
+            kind = "confirm"
         if draft is not None and draft.expired(now):
             self._ga_draft = None
             await self._ga_reply_owner(owner, "公告已超时作废，没有发送。需要的话请重新发「公告 正文」。", msg_id)

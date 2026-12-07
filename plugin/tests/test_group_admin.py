@@ -1712,7 +1712,8 @@ def test_parse_broadcast_reply_and_problems():
     assert ga.parse_broadcast_reply("确认发送 ab3k") == ("confirm", "AB3K")
     assert ga.parse_broadcast_reply("确认发送ＡＢ３Ｋ") == ("confirm", "AB3K")  # full-width folded
     assert ga.parse_broadcast_reply(" 取消 ") == ("cancel", "")
-    for text in ("确认发送", "确认 AB3K", "取消吧", "好的"):
+    assert ga.parse_broadcast_reply(" axbd ") == ("code", "AXBD")
+    for text in ("确认发送", "确认 AB3K", "取消吧", "好的", "ABC", "ABCDE", "AB CD"):
         assert ga.parse_broadcast_reply(text) is None, text
     assert "空的" in ga.broadcast_problem(ga.BroadcastRequest(False, ""))
     assert "超过了 1000 字" in ga.broadcast_problem(ga.BroadcastRequest(False, "字" * 1001))
@@ -1862,3 +1863,30 @@ def test_recall_network_error_or_missing_ids_returns_false():
         assert asyncio.run(env.adapter._ga_recall_group_message("", "m1")) is False
         assert asyncio.run(env.adapter._ga_recall_group_message(GROUP, "")) is False
         assert len(env.http.calls) == 1
+
+
+def test_bare_code_confirms_only_the_waiting_draft(no_gap):
+    with tmpdir() as t:
+        env = Env(Path(t))
+        env.c2c_message("ABCD")  # no draft: an ordinary message
+        assert [i[1] for i in env.ingested] == ["ABCD"] and env.c2c == []
+        env.c2c_message("公告 只回确认码")
+        code = env.adapter._ga_draft.code
+        assert f"（或者只回 {code}）" in env.c2c[-1][1]
+        other = "ZZZZ" if code != "ZZZZ" else "YYYY"
+        env.c2c_message(other)  # not the code: goes to the agent, the draft stays
+        assert env.ingested[-1][1] == other and env.group_sends == [] and env.adapter._ga_draft is not None
+        env.c2c_message(f" {code.lower()} ")
+        assert [(g, text) for g, text, _ in env.group_sends] == [(GROUP, "只回确认码")]
+        assert env.c2c[-1][1] == "公告已发送：成功 1 个群，失败 0 个群。"
+        env.c2c_message(code)  # draft gone: an ordinary message again
+        assert env.ingested[-1][1] == code and len(env.group_sends) == 1
+
+
+def test_bare_code_after_timeout_reports_expiry():
+    with tmpdir() as t:
+        env = Env(Path(t))
+        env.c2c_message("公告 超时")
+        env.adapter._ga_draft = dataclasses.replace(env.adapter._ga_draft, created=time.time() - 121)
+        env.c2c_message(env.adapter._ga_draft.code)
+        assert "超时作废" in env.c2c[-1][1] and env.group_sends == []
