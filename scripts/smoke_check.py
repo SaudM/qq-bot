@@ -150,6 +150,13 @@ check("plugin: group-admin reject list == env (optional, may be empty)", list(gc
       f"{len(gcfg.reject_keywords)} items")
 check("plugin: open-review groups == env (optional, may be empty)", set(gcfg.open_groups) == set(OPEN_GROUPS),
       f"{len(gcfg.open_groups)} groups")
+kbm = import_module(factory.__module__.rsplit(".", 1)[0] + ".kb_retriever")
+kb_cfg = kbm.config_from_env(os.environ)
+check("plugin: LMU KB retrieval enabled from env (optional)", kb_cfg.enabled == bool(os.environ.get("LMU_KB_API_KEY")),
+      f"enabled={kb_cfg.enabled} kbs={len(kb_cfg.kb_ids)} mode={kb_cfg.mode}")
+kb_key = os.environ.get("LMU_KB_API_KEY", "")
+check("plugin: LMU_KB_API_KEY not written to config.yaml / qq_group_admin.yaml",
+      not kb_key or all(kb_key not in (DATA / n).read_text(encoding="utf-8") for n in ("config.yaml", "qq_group_admin.yaml")))
 want_welcome = yaml.safe_load((APP / "templates/qq_group_admin.yaml").read_text(encoding="utf-8"))["welcome_text"].strip("\n")
 check("plugin: welcome_text == template (plugin strips surrounding newlines)", gcfg.welcome_text == want_welcome,
       f"{len(gcfg.welcome_text or '')} chars")

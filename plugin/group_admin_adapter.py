@@ -9,6 +9,8 @@ adapter unchanged. Hooks used, none of which copy bundled logic:
 - ``_handle_group_message``: log the group_openid of @-messages the group ACL drops;
 - ``_handle_c2c_message``: take the owner's "通过 N" / "拒绝 N" and "公告 …" / "确认发送 码" / "取消"
   (issue #13) before the agent sees them;
+- ``_ga_group_turn`` / ``_handle_c2c_message``: append LMU knowledge-base snippets (``<kb_context>``,
+  issue #16) to the end of a question when ``LMU_KB_*`` is configured; the persona is untouched;
 - ``_on_interaction``: take clicks on the owner notice's 通过 / 拒绝 buttons (``ga:...`` data); every
   other click goes to the bundled handler unchanged.
 """
@@ -17,6 +19,7 @@ from __future__ import annotations
 
 import asyncio
 import logging
+import os
 import re
 import time
 from pathlib import Path
@@ -28,6 +31,7 @@ from plugins.platforms.qqbot.constants import API_BASE, DEFAULT_API_TIMEOUT
 from plugins.platforms.qqbot.keyboards import parse_interaction_event
 
 from . import group_admin as ga
+from . import kb_retriever as kb
 
 logger = logging.getLogger(__name__)
 
@@ -51,6 +55,20 @@ class _Keyboard:
 
     def to_dict(self) -> dict:
         return self._payload
+
+
+def _neutralize_kb_tags_in_event(d: dict) -> dict:
+    """Copy of a QQ message event with ``<kb_context>`` tags neutralized in ``content`` and in the
+    quoted message (``msg_elements[].content``), which the bundled adapter folds into the text."""
+    out = dict(d)
+    if isinstance(d.get("content"), str):
+        out["content"] = kb.neutralize_tags(d["content"])
+    elements = d.get("msg_elements")
+    if isinstance(elements, list):
+        out["msg_elements"] = [{**e, "content": kb.neutralize_tags(e["content"])}
+                               if isinstance(e, dict) and isinstance(e.get("content"), str) else e
+                               for e in elements]
+    return out
 
 
 class GroupAdminQQAdapter(QQAdapter):
@@ -84,6 +102,14 @@ class GroupAdminQQAdapter(QQAdapter):
         self._ga_name_lookup_warned = False
         logger.info("[%s] Using user plugin adapter GroupAdminQQAdapter (group review/welcome)", self._log_tag)
         self._ga_config()
+        self._kb = kb.LmuKbRetriever(kb.config_from_env(os.environ))
+        c = self._kb.cfg
+        if c.enabled:
+            logger.info("[%s] [KB] LMU knowledge base retrieval on: mode=%s kbs=%d top_k=%d min_score=%.2f "
+                        "timeout_ms=%d max_chars=%d", self._log_tag, c.mode, len(c.kb_ids), c.top_k, c.min_score,
+                        c.timeout_ms, c.max_chars)
+        else:
+            logger.info("[%s] [KB] LMU knowledge base retrieval off (LMU_KB_* not set)", self._log_tag)
 
     def _ga_config(self) -> ga.GroupAdminConfig:
         return self._ga_config_file.get()
@@ -135,6 +161,7 @@ class GroupAdminQQAdapter(QQAdapter):
             logger.exception("[%s] Group admin handler for %s failed", self._log_tag, event_type)
 
     async def _handle_group_message(self, d, msg_id, content, author, timestamp) -> None:
+        content = kb.neutralize_tags(content)  # nobody may fake a <kb_context> block (persona rule 11)
         group_openid = str(d.get("group_openid", ""))
         member = str(author.get("member_openid", ""))
         if group_openid and not self._is_group_allowed(group_openid, member):
@@ -161,7 +188,7 @@ class GroupAdminQQAdapter(QQAdapter):
         member = str(author.get("member_openid") or "")
         if not group_openid or not self._is_group_allowed(group_openid, member) or author.get("bot"):
             return
-        content = str(d.get("content") or "").strip()
+        content = kb.neutralize_tags(d.get("content")).strip()
         mentions = [m for m in d.get("mentions") or [] if isinstance(m, dict)]
         bot_id = await self._ga_bot_openid(group_openid)
         to_bot = [m for m in mentions if m.get("is_you") or (bot_id and m.get("member_openid") == bot_id)
@@ -198,7 +225,23 @@ class GroupAdminQQAdapter(QQAdapter):
             text = ga.with_context(question, self._ga_chat.recent(group_openid, cfg.chat_context_messages, now))
             self._ga_chat.open_window(group_openid, member, cfg.chat_window_seconds, now)
             self._ga_chat.record(group_openid, ga.display_name(author), question, now)
+            text = await self._ga_with_kb(question, text)
         await super()._handle_group_message(d, msg_id, text, author, timestamp)
+
+    async def _ga_with_kb(self, question: str, text: str) -> str:
+        """*text* plus the knowledge-base block for *question* (issue #16), or *text* unchanged. The
+        question is looked up with API keys masked; a failure never blocks the answer."""
+        try:
+            block = await self._kb.fetch_context_block(ga.redact_secrets(question))
+        except Exception:
+            logger.exception("[%s] [KB] lookup crashed; answering without it", self._log_tag)
+            block = ""
+        return f"{text}\n\n{block}" if block else text
+
+    @staticmethod
+    def _ga_question(text: Any) -> str:
+        """The bare question of an agent turn: no chat context above it, no snippets below it."""
+        return ga.question_part(kb.strip_kb_context(str(text or "")))
 
     async def _ga_bot_openid(self, group_openid: str) -> str:
         """The bot's own member_openid in *group_openid* (GET /v2/groups/{id}/bot_state), cached."""
@@ -222,6 +265,8 @@ class GroupAdminQQAdapter(QQAdapter):
         if qq_chat_type == "c2c":
             source_kwargs.setdefault("parent_chat_id", DM_PERSONA_KEY)
         clean_d, in_event = ga.redact_event(d) if isinstance(d, dict) else (d, 0)
+        if isinstance(clean_d, dict):
+            clean_d = _neutralize_kb_tags_in_event(clean_d)
         # The text is the event's content (maybe without the @-prefix): count it once, plus the quote.
         in_quote = in_event - (ga.count_secrets(d.get("content")) if isinstance(d, dict) else 0)
         masked = ga.count_secrets(content) + in_quote
@@ -232,6 +277,7 @@ class GroupAdminQQAdapter(QQAdapter):
                               qq_chat_type=qq_chat_type, verbose=verbose, **source_kwargs)
 
     async def _handle_c2c_message(self, d, msg_id, content, author, timestamp) -> None:
+        content = kb.neutralize_tags(content)  # nobody may fake a <kb_context> block (persona rule 11)
         content = ga.resolve_command_alias(content, self._ga_config().command_aliases) or content
         user_openid = str(author.get("user_openid", ""))
         cfg = self._ga_config()
@@ -243,6 +289,9 @@ class GroupAdminQQAdapter(QQAdapter):
             return
         if is_owner and await self._ga_broadcast_step(cfg, content, user_openid, msg_id):
             return
+        if content and not content.lstrip().startswith("/") and self._kb.enabled \
+                and user_openid and self._is_dm_intake_allowed(user_openid):
+            content = await self._ga_with_kb(content, content)
         await super()._handle_c2c_message(d, msg_id, content, author, timestamp)
 
     _GA_FOLLOWUPS_KEY = "_ga_followups"
@@ -256,9 +305,9 @@ class GroupAdminQQAdapter(QQAdapter):
         get none. The answer text itself is never changed."""
         source = getattr(event, "source", None)
         if getattr(source, "chat_type", "") == "group" and text_content:
-            self._ga_chat.record(str(source.chat_id), BOT_SPEAKER, text_content, time.time())
+            self._ga_chat.record(str(source.chat_id), BOT_SPEAKER, kb.neutralize_tags(text_content), time.time())
         try:
-            prompts = self._ga_followup_prompts(ga.question_part(getattr(event, "text", "") or ""), text_content,
+            prompts = self._ga_followup_prompts(self._ga_question(getattr(event, "text", "")), text_content,
                                                 is_ephemeral_response)
             if prompts:
                 metadata = {**(metadata or {}), self._GA_FOLLOWUPS_KEY: prompts}
@@ -277,7 +326,7 @@ class GroupAdminQQAdapter(QQAdapter):
         """``(qa_id, allowed openids)`` for a final answer to a group question (issue #5), else None.
         Only the asker and the owner may click; slash commands and ephemeral replies get none."""
         source = getattr(event, "source", None)
-        question = ga.question_part(str(getattr(event, "text", "") or ""))
+        question = self._ga_question(getattr(event, "text", ""))
         if (ephemeral or getattr(source, "chat_type", "") != "group" or not answer or not answer.strip()
                 or not question.strip() or question.lstrip().startswith("/")):
             return None

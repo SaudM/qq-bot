@@ -19,6 +19,10 @@ Inputs (environment, normally from the compose ``env_file: .env``):
     LLM_FALLBACK_MODEL      optional: fallback LLM model name
     LLM_FALLBACK_API_KEY    optional: fallback LLM API key (referenced via key_env)
     LLM_FALLBACK_API_MODE   optional: fallback LLM api_mode
+    LMU_KB_API_URL / LMU_KB_API_KEY / LMU_KB_IDS  optional, all three or none: LMU knowledge-base
+                            retrieval (issue #16); LMU_KB_MODE / _TOP_K / _MIN_SCORE / _TIMEOUT_MS /
+                            _MAX_CHARS optional. Only validated here (rules in plugin/kb_retriever.py);
+                            nothing is written: the plugin reads them from the environment
 
 What gets filled in (by structure, via ruamel round-trip so comments and the persona block survive):
     config.yaml  model.default / model.base_url / model.api_mode, custom_providers <- LLM_*
@@ -39,6 +43,7 @@ from __future__ import annotations
 
 import argparse
 import copy
+import importlib.util
 import io
 import os
 import re
@@ -51,6 +56,23 @@ from urllib.parse import urlparse
 from ruamel.yaml import YAML
 from ruamel.yaml.comments import CommentedMap, CommentedSeq
 from ruamel.yaml.scalarstring import DoubleQuotedScalarString, LiteralScalarString
+
+
+def _load_kb_rules():
+    """plugin/kb_retriever.py, the one place the LMU_KB_* rules live: next to this file in the
+    image (/opt/lingmou-qqbot/plugin/), one level up in the repo (docker/../plugin/)."""
+    here = Path(__file__).resolve().parent
+    for path in (here / "plugin" / "kb_retriever.py", here.parent / "plugin" / "kb_retriever.py"):
+        if path.is_file():
+            spec = importlib.util.spec_from_file_location("lingmou_kb_rules", path)
+            module = importlib.util.module_from_spec(spec)
+            sys.modules[spec.name] = module
+            spec.loader.exec_module(module)
+            return module
+    raise ImportError("plugin/kb_retriever.py not found next to render_managed_config.py")
+
+
+kb_rules = _load_kb_rules()
 
 PLACEHOLDER_GROUP = "__ALL_GROUPS__"
 # Private chats get the same persona under this key; the plugin tags every C2C message with it
@@ -235,6 +257,7 @@ def read_all_inputs(env: Mapping[str, str]) -> tuple[list[str], str, list[str], 
         except RenderError as exc:
             problems.extend(str(exc).splitlines())
     llm = read_llm_config(env, problems)
+    problems.extend(kb_rules.config_problems(env))
     if problems:
         raise RenderError("\n".join(problems))
     return groups, owner, keywords, llm
@@ -449,10 +472,13 @@ def main(argv: list[str] | None = None, env: Mapping[str, str] | None = None) ->
     rejects = read_rejects(effective_env)
     open_count = len(read_open_groups(effective_env, groups))
     fallback_count = 1 if llm.fallback is not None else 0
+    kb_cfg = kb_rules.config_from_env(effective_env)
+    kb_note = (f"知识库检索已开启（{len(kb_cfg.kb_ids)} 个知识库，{kb_cfg.mode}）" if kb_cfg.enabled
+               else "知识库检索未开启")
     # Never print openids, keywords, reject items, or API keys to logs.
     print(f"[lingmou-render] 已生成 {CONFIG_NAME}、{GROUP_ADMIN_NAME}：模型 {llm.primary.model}（{llm.primary.base_url}，"
           f"备用 {fallback_count} 个），{len(groups)} 个群（其中 {open_count} 个开放审批），1 个群主，{len(keywords)} 个关键词，"
-          f"{len(rejects)} 项拒绝名单，人设已接入 {KNOWLEDGE_NAME}")
+          f"{len(rejects)} 项拒绝名单，人设已接入 {KNOWLEDGE_NAME}，{kb_note}")
     return 0
 
 

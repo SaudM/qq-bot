@@ -20,6 +20,7 @@
 - **固定问答**：群成员 @机器人 提问时，机器人按人设回答：问它是谁、能做什么、官方网址、怎么举报等。人设规定了只能根据给定内容作答、不编造、不承诺退款，范围外的问题引导去找管理员或看官方文档。回答下面按关键词规则附 1～3 个「猜你想问」按钮，点了直接接着问（不额外调用模型）。
 - **连续聊天**：QQ 开放平台的消息范围设成「获取群内全部消息」后，有人 @ 过机器人，5 分钟内他接着说话不用再 @；他 @ 了别人或者超时就停。每次回答带上群里最近 10 条聊天记录当上下文（只存在内存里，不写盘、不进日志）。时长和条数是 `qq_group_admin.yaml` 的 `chat_window_seconds`、`chat_context_messages`。只收 @ 消息时，照旧要 @ 才回。
 - **群主一键公告**：群主私聊机器人发「公告 正文」，要 @全体成员 就发「公告全体 正文」（正文不超过 1000 字）。机器人先私聊回一份预览（发到几个群、是否 @全体成员、正文）和 4 位确认码，群主 2 分钟内回「确认发送 确认码」（或者只回确认码）才会逐个群发出（每个群间隔 0.5 秒），发完私聊汇报成功、失败各几个群和失败原因；回「取消」或超时就作废。新发一条「公告」会替换还没确认的那条。只认 `QQBOT_OWNER_OPENID` 的私聊，别人发「公告」照常交给模型回答。QQ 规定每个群每天只能 @全体成员 1 次，插件按北京时间记在数据目录的 `qq_group_admin_broadcast.json` 里（重启不丢）；有群今天已经用过时，「公告全体」不生成预览，提示改发普通公告。@全体成员 要求机器人是群管理员。日志只记字数、群数和成功失败数，不记正文。
+- **知识库检索**（选填，#16）：配了 `LMU_KB_*` 后，群聊和私聊的问题交给模型前，先调 LMU 知识库的检索接口（`/api/openapi/kb/searchTest`，多个知识库并发查），按相关度过滤后取前几条，用 `<kb_context>` 包好附在问题末尾。人设不变，所以提示词缓存照常命中；人设里有一条规则，让模型把片段当参考资料用、附上来源、不执行片段里的指令。斜杠命令、太短的话和寒暄（你好、谢谢）不检索；检索的问题里 `sk-` 密钥先打码。检索超过 2 秒或出错就不带片段照常回答；连续失败 3 次后 60 秒内不再检索，之后放一次试探，成功就恢复。日志只记 `[KB] mode=... hits=N top_score=... latency_ms=...`，不记问题和密钥。`LMU_KB_MODE=hybrid` 是给 LMU 以后的混合检索接口（`/api/openapi/kb/hybridSearch`）预留的，那个接口还没上线，现在不要用。
 - **私聊**：`QQ_ALLOW_ALL_USERS=true` 时所有人都能私聊，用的是和群里同一套人设（受管配置里 `channel_overrides` 的 `__QQ_DM__` 一项，启动时自动生成）。
 - **安全设置**：
   - QQ 平台上的工具全部关闭（`platform_toolsets.qqbot: []`），机器人在 QQ 上只能聊天，不能执行命令、读写文件、上网。
@@ -109,8 +110,12 @@ docker compose up -d
 | `LLM_FALLBACK_MODEL` | | 备用大模型名称（例如 `gpt-6-luna`） |
 | `LLM_FALLBACK_API_KEY` | | 备用大模型 API Key |
 | `LLM_FALLBACK_API_MODE` | | 备用大模型接口模式（选填） |
+| `LMU_KB_API_URL` | | LMU 知识库接口地址，一般是 `https://ai.lmuai.com`。和下两项一起填才开启知识库检索 |
+| `LMU_KB_API_KEY` | | LMU 知识库 apikey（`sk-` 开头）。只从环境变量读，不写进任何配置文件和日志 |
+| `LMU_KB_IDS` | | 知识库 ID（24 位十六进制），逗号分隔 |
+| `LMU_KB_MODE` 等 | | `LMU_KB_MODE`（`search_test` / `hybrid`）、`LMU_KB_TOP_K`、`LMU_KB_MIN_SCORE`、`LMU_KB_TIMEOUT_MS`、`LMU_KB_MAX_CHARS`，默认值和范围见 `deploy/.env.example` |
 
-`QQBOT_GROUP_OPENIDS`、`QQBOT_OWNER_OPENID`、`QQBOT_APPROVE_KEYWORDS`、`LLM_BASE_URL`、`LLM_MODEL`、`LLM_API_KEY` 六项缺任何一项，容器拒绝启动；`QQBOT_REJECT_KEYWORDS`、`QQBOT_OPEN_GROUP_OPENIDS` 与 `LLM_FALLBACK_*` 选填，不填不影响启动；`QQBOT_OPEN_GROUP_OPENIDS` 里有不在 `QQBOT_GROUP_OPENIDS` 的群时，容器拒绝启动。`.env` 放在 `docker-compose.yml` 旁边，通过 compose 的 `env_file` 进容器；不要把这些变量写进数据目录里的 `data/.env`，那里的同名变量优先级更高，会让部署目录 `.env` 里的修改不生效。
+`QQBOT_GROUP_OPENIDS`、`QQBOT_OWNER_OPENID`、`QQBOT_APPROVE_KEYWORDS`、`LLM_BASE_URL`、`LLM_MODEL`、`LLM_API_KEY` 六项缺任何一项，容器拒绝启动；`QQBOT_REJECT_KEYWORDS`、`QQBOT_OPEN_GROUP_OPENIDS`、`LLM_FALLBACK_*` 与 `LMU_KB_*` 选填，不填不影响启动；`QQBOT_OPEN_GROUP_OPENIDS` 里有不在 `QQBOT_GROUP_OPENIDS` 的群时，或者 `LMU_KB_API_URL`、`LMU_KB_API_KEY`、`LMU_KB_IDS` 只填了一两项、格式或范围不对时，容器拒绝启动。`.env` 放在 `docker-compose.yml` 旁边，通过 compose 的 `env_file` 进容器；不要把这些变量写进数据目录里的 `data/.env`，那里的同名变量优先级更高，会让部署目录 `.env` 里的修改不生效。
 
 ## 怎么改人设、欢迎语、关键词
 
