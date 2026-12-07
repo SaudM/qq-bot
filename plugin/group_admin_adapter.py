@@ -68,6 +68,7 @@ class GroupAdminQQAdapter(QQAdapter):
         default_config, default_pending = ga.default_paths()
         self._ga_config_file = ga.ConfigFile(ga_config_path or default_config)
         self._ga_pending = ga.PendingStore(ga_pending_path or default_pending)
+        self._ga_kicks = ga.KickStore(Path(ga_pending_path or default_pending).parent / ga.KICK_FILENAME)
         self._ga_support = ga.SupportStore()
         self._ga_feedback_path = Path(ga_pending_path or default_pending).parent / ga.FEEDBACK_FILENAME
         self._ga_at_all = ga.AtAllQuota(Path(ga_pending_path or default_pending).parent / ga.BROADCAST_FILENAME)
@@ -482,12 +483,24 @@ class GroupAdminQQAdapter(QQAdapter):
                            self._log_tag, member_openid, exc)
 
     async def _ga_warn_auto_approved_reject(self, cfg: ga.GroupAdminConfig, d: dict, index: int) -> None:
+        """QQ let someone on the reject list in. Ask the owner, with [踢出] [踢出并拉黑] [忽略] buttons
+        (issue #7); nothing is removed until the owner picks one. Logs only the list number."""
         entry = await self._ga_entry(d)
+        number = 0
+        if entry["group_openid"] and entry["member_openid"] and entry["member_openid"] != cfg.owner_openid:
+            number = self._ga_kicks.add(entry["group_openid"], entry["member_openid"], entry["username"], index)
         logger.warning("[%s] Auto-approved join request hits reject list #%d: group_openid=%s member_openid=%s; "
-                       "owner asked to remove manually", self._log_tag, index + 1, entry["group_openid"],
-                       entry["member_openid"])
+                       "owner asked to choose (removal #%d)", self._log_tag, index + 1, entry["group_openid"],
+                       entry["member_openid"], number)
         text = ga.format_auto_approved_reject_notice(entry, cfg.reject_keywords[index],
-                                                     await self._ga_group_label(entry["group_openid"]))
+                                                     await self._ga_group_label(entry["group_openid"]), number)
+        if number:
+            try:
+                await self._send_c2c_text(cfg.owner_openid, text, keyboard=self._ga_kick_keyboard(number))
+                return
+            except Exception as exc:  # e.g. custom buttons not enabled for this bot
+                logger.warning("[%s] Removal #%d notice with buttons failed (%s); sending plain text",
+                               self._log_tag, number, exc)
         try:
             await self._send_c2c_text(cfg.owner_openid, text)
         except Exception as exc:
@@ -529,6 +542,21 @@ class GroupAdminQQAdapter(QQAdapter):
                                "unsupport_tips": f"请回复：通过 {number} / 拒绝 {number}"}}
         return _Keyboard({"content": {"rows": [{"buttons": [button("approve", "✅ 通过", "已通过", 1),
                                                             button("decline", "❌ 拒绝", "已拒绝", 0)]}]}})
+
+    @staticmethod
+    def _ga_kick_keyboard(number: int) -> "_Keyboard":
+        """[🚫 踢出] [⛔ 踢出并拉黑] [忽略] for removal N (issue #7). Same rules as
+        ``_ga_review_keyboard``: one group, one click, ``permission.type = 2`` with the owner checked
+        in ``_on_interaction``."""
+        def button(op: str, label: str, visited: str, style: int) -> dict:
+            return {"id": op, "group_id": f"ga-kick-{number}",
+                    "render_data": {"label": label, "visited_label": visited, "style": style},
+                    "action": {"type": 1, "data": ga.button_data(op, number), "click_limit": 1,
+                               "permission": {"type": 2},
+                               "unsupport_tips": f"请回复：踢出 {number} / 踢出拉黑 {number} / 忽略 {number}"}}
+        return _Keyboard({"content": {"rows": [{"buttons": [button("kick", "🚫 踢出", "已踢出", 1),
+                                                            button("ban", "⛔ 踢出并拉黑", "已踢出并拉黑", 1),
+                                                            button("ignore", "忽略", "已忽略", 0)]}]}})
 
     async def _ga_on_member_add(self, d: dict) -> None:
         group_openid = str(d.get("group_openid") or "")
@@ -767,7 +795,9 @@ class GroupAdminQQAdapter(QQAdapter):
         await self._ga_reply_to_click(group_openid, event_id, ga.ESCALATED_REPLY, chat_type="group")
 
     async def _ga_execute_owner_command(self, command: ga.OwnerCommand) -> str:
-        """Approve / decline pending request N; returns the reply for the owner."""
+        """Approve / decline pending request N, or act on removal N; returns the reply for the owner."""
+        if command.op in ga.KICK_OPS:
+            return await self._ga_execute_kick_command(command)
         entry = self._ga_pending.get(command.number)
         if entry is None:
             reply = f"没有编号 {command.number} 的待审批申请（可能已处理）。"
@@ -785,7 +815,81 @@ class GroupAdminQQAdapter(QQAdapter):
                 reply = f"已{command.word} {command.number}：{who}"
         return reply
 
+    async def _ga_execute_kick_command(self, command: ga.OwnerCommand) -> str:
+        """踢出 / 踢出拉黑 / 忽略 removal N (issue #7). A failed kick keeps N so the owner can retry; a
+        kick that worked closes N even when blacklisting then fails. Never removes the owner."""
+        number = command.number
+        entry = self._ga_kicks.get(number)
+        if entry is None:
+            return f"没有编号 {number} 的待处理成员（可能已处理）。"
+        who = ga.who(entry)
+        if command.op == "ignore":
+            self._ga_kicks.pop(number)
+            logger.info("[%s] Removal #%d ignored by owner", self._log_tag, number)
+            return f"已忽略 {number}：{who}，不踢出。"
+        group_openid = str(entry.get("group_openid") or "")
+        member_openid = str(entry.get("member_openid") or "")
+        if member_openid == self._ga_config().owner_openid:
+            self._ga_kicks.pop(number)
+            logger.warning("[%s] Removal #%d refused: target is the owner", self._log_tag, number)
+            return f"编号 {number} 是群主本人，不会踢出。"
+        try:
+            await self._ga_remove_member(group_openid, member_openid)
+        except Exception as exc:
+            logger.warning("[%s] Removal #%d (%s) failed: member_openid=%s %s",
+                           self._log_tag, number, command.op, member_openid, exc)
+            return f"踢出 {number} 失败：{ga.explain_kick_error(exc)}"
+        self._ga_kicks.pop(number)
+        logger.info("[%s] Removal #%d: member_openid=%s removed by owner", self._log_tag, number, member_openid)
+        if command.op != "ban":
+            return f"已踢出 {number}：{who}"
+        try:
+            await self._ga_blacklist_member(group_openid, member_openid)
+        except Exception as exc:
+            logger.warning("[%s] Removal #%d blacklist failed: member_openid=%s %s",
+                           self._log_tag, number, member_openid, exc)
+            return f"已踢出 {number}：{who}。但拉黑失败：{ga.explain_kick_error(exc)}"
+        logger.info("[%s] Removal #%d: member_openid=%s blacklisted", self._log_tag, number, member_openid)
+        return f"已踢出并拉黑 {number}：{who}"
+
     # ── REST helpers ──
+
+    async def _ga_post_group_api(self, group_openid: str, suffix: str, body: dict) -> dict:
+        """POST /v2/groups/{group}/{suffix}; returns the JSON body. HTTP >= 400, or a non-zero
+        ``code`` in the body, raises ``ga.QQApiError``."""
+        if not group_openid:
+            raise ga.QQApiError("missing group_openid")
+        client = self._require_http_client()
+        resp = await client.post(f"{API_BASE}/v2/groups/{quote(group_openid, safe='')}/{suffix}",
+                                 headers=await self._auth_headers(), json=body, timeout=DEFAULT_API_TIMEOUT)
+        try:
+            data = resp.json()
+        except Exception:
+            data = None
+        if not isinstance(data, dict):
+            data = {}
+        code = data.get("code") or data.get("err_code")
+        if resp.status_code >= 400 or code:
+            detail = data.get("message") or ("" if data else (getattr(resp, "text", "") or "")[:200])
+            raise ga.QQApiError(f"HTTP {resp.status_code}: {detail}", code=code)
+        return data
+
+    async def _ga_remove_member(self, group_openid: str, member_openid: str) -> None:
+        """POST /v2/groups/{group}/batch_remove_members with one openid."""
+        if not member_openid:
+            raise ga.QQApiError("missing member_openid")
+        data = await self._ga_post_group_api(group_openid, "batch_remove_members",
+                                             {"member_openids": [member_openid]})
+        result = data.get("remove_members_result")
+        if result not in (None, "", "success"):
+            raise ga.QQApiError(f"remove_members_result={result}")
+
+    async def _ga_blacklist_member(self, group_openid: str, member_openid: str) -> None:
+        """POST /v2/groups/{group}/member_blacklist op=add; only works once the member is out."""
+        data = await self._ga_post_group_api(group_openid, "member_blacklist",
+                                             {"op": "add", "member_openids": [member_openid]})
+        if member_openid in (data.get("fail_openids") or []):
+            raise ga.QQApiError("QQ 返回该成员拉黑失败（fail_openids）")
 
     async def _ga_review(self, group_openid: str, member_openid: str, join_request_id: Any, op: str,
                          reject_reason: str = "") -> None:

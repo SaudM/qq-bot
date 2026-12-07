@@ -31,8 +31,10 @@ FORWARD = "forward"
 AUTO_REJECT_REASON = "未通过审核"
 
 # "通过 3" / "拒绝 3": whole message, optional spaces around and between, ASCII digits only.
-_OWNER_COMMAND_RE = re.compile(r"^\s*(通过|拒绝)\s*([0-9]+)\s*$")
-_OWNER_OPS = {"通过": "approve", "拒绝": "decline"}
+_OWNER_COMMAND_RE = re.compile(r"^\s*(通过|拒绝|踢出拉黑|踢出|忽略)\s*([0-9]+)\s*$")
+_OWNER_OPS = {"通过": "approve", "拒绝": "decline", "踢出": "kick", "踢出拉黑": "ban", "忽略": "ignore"}
+REVIEW_OPS = ("approve", "decline")  # N is a pending join request
+KICK_OPS = ("kick", "ban", "ignore")  # N is a pending removal (issue #7)
 
 
 @dataclass(frozen=True)
@@ -503,8 +505,8 @@ def decide_join_request(event: dict, keywords, rejects=(), open_group: bool = Fa
 
 @dataclass(frozen=True)
 class OwnerCommand:
-    op: str  # "approve" | "decline"
-    word: str  # "通过" | "拒绝"
+    op: str  # REVIEW_OPS or KICK_OPS
+    word: str  # "通过" | "拒绝" | "踢出" | "踢出拉黑" | "忽略"
     number: int
 
 
@@ -518,7 +520,7 @@ def parse_owner_command(text: str) -> Optional[OwnerCommand]:
 
 # Buttons on the owner notice (issue #2): callback data "ga:approve:3" / "ga:decline:3".
 BUTTON_PREFIX = "ga:"
-_BUTTON_DATA_RE = re.compile(r"^ga:(approve|decline):([0-9]+)$")
+_BUTTON_DATA_RE = re.compile(r"^ga:(approve|decline|kick|ban|ignore):([0-9]+)$")
 _OP_WORDS = {op: word for word, op in _OWNER_OPS.items()}
 
 
@@ -715,10 +717,15 @@ def format_reject_notice(entry: dict, item: str, group_label: str) -> str:
             f"命中拒绝名单：{item}，群：{group_label}")
 
 
-def format_auto_approved_reject_notice(entry: dict, item: str, group_label: str) -> str:
-    """Private notice when QQ already let someone in who is on the reject list."""
-    return (f"QQ 已自动通过入群申请，但命中拒绝名单，已经拒绝不了，请手动处理（踢出）：申请人 "
+def format_auto_approved_reject_notice(entry: dict, item: str, group_label: str, number: int = 0) -> str:
+    """Private notice when QQ already let someone in who is on the reject list. With *number* (a
+    pending removal, issue #7) it ends with the reply line for the 踢出 / 踢出拉黑 / 忽略 commands."""
+    text = (f"QQ 已自动通过入群申请，但命中拒绝名单，已经拒绝不了：申请人 "
             f"{who(entry)}，命中拒绝名单：{item}，群：{group_label}")
+    if not number:
+        return text + "。请手动处理（踢出）。"
+    return (f"{text}\n编号：{number}。机器人不会自动踢人，请选择：\n"
+            f"回复：踢出 {number} / 踢出拉黑 {number} / 忽略 {number}")
 
 
 def format_owner_notice(number: int, entry: dict, group_label: str, note: str = "") -> str:
@@ -863,6 +870,98 @@ class PendingStore:
 
     def numbers(self) -> list:
         return sorted(int(k) for k in self._load()["pending"])
+
+
+# ── Pending removals (issue #7): people QQ let in although they are on the reject list ──
+
+KICK_FILENAME = "qq_group_admin_kick.json"
+KICK_MAX_ENTRIES = 200
+
+
+class KickStore:
+    """``{"next_id": int, "pending": {"<id>": {group_openid, member_openid, username, reject_index,
+    created_at}}}`` in a JSON file (mode 600) next to the pending requests, so the buttons still work
+    after a restart. Numbers start at 1 and are never reused; the same member in the same group keeps
+    one number. Only the newest ``KICK_MAX_ENTRIES`` are kept."""
+
+    def __init__(self, path: Path):
+        self.path = Path(path)
+        self._data: Optional[dict] = None
+
+    def _load(self) -> dict:
+        if self._data is not None:
+            return self._data
+        data = {"next_id": 1, "pending": {}}
+        try:
+            with open(self.path, encoding="utf-8") as fh:
+                raw = json.load(fh)
+            if isinstance(raw, dict) and isinstance(raw.get("pending"), dict):
+                data["pending"] = {str(k): v for k, v in raw["pending"].items() if isinstance(v, dict)}
+                data["next_id"] = max(int(raw.get("next_id") or 1),
+                                      max((int(k) for k in data["pending"] if k.isdigit()), default=0) + 1)
+        except FileNotFoundError:
+            pass
+        except Exception as exc:
+            logger.warning("QQ group admin: unreadable kick file %s (%s); starting empty", self.path, exc)
+        self._data = data
+        return data
+
+    def _save(self) -> None:
+        from utils import atomic_json_write
+        atomic_json_write(self.path, self._load(), indent=2, mode=0o600)
+
+    def add(self, group_openid: str, member_openid: str, username: str, reject_index: int) -> int:
+        data = self._load()
+        for key, entry in data["pending"].items():
+            if entry.get("group_openid") == group_openid and entry.get("member_openid") == member_openid:
+                entry.update(username=username, reject_index=reject_index, created_at=int(time.time()))
+                self._save()
+                return int(key)
+        number = data["next_id"]
+        data["next_id"] = number + 1
+        data["pending"][str(number)] = {"group_openid": group_openid, "member_openid": member_openid,
+                                        "username": username, "reject_index": reject_index,
+                                        "created_at": int(time.time())}
+        for old in sorted(data["pending"], key=int)[:-KICK_MAX_ENTRIES]:
+            del data["pending"][old]
+        self._save()
+        return number
+
+    def get(self, number: int) -> Optional[dict]:
+        return self._load()["pending"].get(str(number))
+
+    def pop(self, number: int) -> Optional[dict]:
+        entry = self._load()["pending"].pop(str(number), None)
+        if entry is not None:
+            self._save()
+        return entry
+
+    def numbers(self) -> list:
+        return sorted(int(k) for k in self._load()["pending"])
+
+
+class QQApiError(RuntimeError):
+    """A QQ REST call that failed; ``code`` is QQ's error code when the body had one."""
+
+    def __init__(self, message: str, code: Any = None):
+        super().__init__(message)
+        self.code = code
+
+
+# QQ error codes for removing / blacklisting members, with what the owner should do.
+KICK_ERROR_HINTS = {
+    40103012: "群主关闭了机器人的「移除群成员」权限，请在 QQ 群设置 → 机器人里打开后再试。",
+    40103011: "机器人在 QQ 开放平台（q.qq.com）上的「移除群成员」开关没打开，请打开并保存后再试。",
+    11253: "这个机器人还没开通拉黑接口（QQ 目前只对受邀的机器人开放），请在群设置里手动拉黑。",
+}
+
+
+def explain_kick_error(exc: BaseException) -> str:
+    try:
+        code = int(getattr(exc, "code", None))
+    except (TypeError, ValueError):
+        code = None
+    return KICK_ERROR_HINTS.get(code) or str(exc) or exc.__class__.__name__
 
 
 # ── Owner broadcast (issue #13): 公告 / 公告全体 <正文> → preview → 确认发送 <码> ──
