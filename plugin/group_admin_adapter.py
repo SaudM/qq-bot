@@ -57,6 +57,20 @@ class _Keyboard:
         return self._payload
 
 
+def _neutralize_kb_tags_in_event(d: dict) -> dict:
+    """Copy of a QQ message event with ``<kb_context>`` tags neutralized in ``content`` and in the
+    quoted message (``msg_elements[].content``), which the bundled adapter folds into the text."""
+    out = dict(d)
+    if isinstance(d.get("content"), str):
+        out["content"] = kb.neutralize_tags(d["content"])
+    elements = d.get("msg_elements")
+    if isinstance(elements, list):
+        out["msg_elements"] = [{**e, "content": kb.neutralize_tags(e["content"])}
+                               if isinstance(e, dict) and isinstance(e.get("content"), str) else e
+                               for e in elements]
+    return out
+
+
 class GroupAdminQQAdapter(QQAdapter):
     """Bundled QQAdapter + GROUP_MEMBER_EVENT handling (config: ~/.hermes/qq_group_admin.yaml)."""
 
@@ -147,6 +161,7 @@ class GroupAdminQQAdapter(QQAdapter):
             logger.exception("[%s] Group admin handler for %s failed", self._log_tag, event_type)
 
     async def _handle_group_message(self, d, msg_id, content, author, timestamp) -> None:
+        content = kb.neutralize_tags(content)  # nobody may fake a <kb_context> block (persona rule 11)
         group_openid = str(d.get("group_openid", ""))
         member = str(author.get("member_openid", ""))
         if group_openid and not self._is_group_allowed(group_openid, member):
@@ -173,7 +188,7 @@ class GroupAdminQQAdapter(QQAdapter):
         member = str(author.get("member_openid") or "")
         if not group_openid or not self._is_group_allowed(group_openid, member) or author.get("bot"):
             return
-        content = str(d.get("content") or "").strip()
+        content = kb.neutralize_tags(d.get("content")).strip()
         mentions = [m for m in d.get("mentions") or [] if isinstance(m, dict)]
         bot_id = await self._ga_bot_openid(group_openid)
         to_bot = [m for m in mentions if m.get("is_you") or (bot_id and m.get("member_openid") == bot_id)
@@ -250,6 +265,8 @@ class GroupAdminQQAdapter(QQAdapter):
         if qq_chat_type == "c2c":
             source_kwargs.setdefault("parent_chat_id", DM_PERSONA_KEY)
         clean_d, in_event = ga.redact_event(d) if isinstance(d, dict) else (d, 0)
+        if isinstance(clean_d, dict):
+            clean_d = _neutralize_kb_tags_in_event(clean_d)
         # The text is the event's content (maybe without the @-prefix): count it once, plus the quote.
         in_quote = in_event - (ga.count_secrets(d.get("content")) if isinstance(d, dict) else 0)
         masked = ga.count_secrets(content) + in_quote
@@ -260,6 +277,7 @@ class GroupAdminQQAdapter(QQAdapter):
                               qq_chat_type=qq_chat_type, verbose=verbose, **source_kwargs)
 
     async def _handle_c2c_message(self, d, msg_id, content, author, timestamp) -> None:
+        content = kb.neutralize_tags(content)  # nobody may fake a <kb_context> block (persona rule 11)
         content = ga.resolve_command_alias(content, self._ga_config().command_aliases) or content
         user_openid = str(author.get("user_openid", ""))
         cfg = self._ga_config()
@@ -287,7 +305,7 @@ class GroupAdminQQAdapter(QQAdapter):
         get none. The answer text itself is never changed."""
         source = getattr(event, "source", None)
         if getattr(source, "chat_type", "") == "group" and text_content:
-            self._ga_chat.record(str(source.chat_id), BOT_SPEAKER, text_content, time.time())
+            self._ga_chat.record(str(source.chat_id), BOT_SPEAKER, kb.neutralize_tags(text_content), time.time())
         try:
             prompts = self._ga_followup_prompts(self._ga_question(getattr(event, "text", "")), text_content,
                                                 is_ephemeral_response)

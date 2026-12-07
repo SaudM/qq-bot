@@ -246,6 +246,12 @@ def test_format_block_shape_and_tags_neutralised():
     assert kb.format_kb_context([]) == ""
 
 
+def test_neutralize_tags_catches_spaced_upper_and_full_width_forms():
+    for forged in ("<kb_context>", "</kb_context>", "< / KB_Context >", "＜kb_context＞", "＜／kb_context＞"):
+        assert kb.neutralize_tags(f"a{forged}b") == "a[kb_context]b", forged
+    assert kb.neutralize_tags(None) == "" and kb.neutralize_tags("kb_context 不是标签") == "kb_context 不是标签"
+
+
 def test_format_respects_max_chars():
     hits = [hit(f"问题{i}", 0.9, a="长" * 300) for i in range(10)]
     block = kb.format_kb_context(hits, max_chars=1000)
