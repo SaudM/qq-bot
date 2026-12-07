@@ -86,7 +86,7 @@ def test_unset_is_off_and_valid_config_parses():
     assert cfg.enabled and cfg.api_url == URL and cfg.kb_ids == (KB1, KB2) and cfg.mode == "hybrid"
     assert (cfg.top_k, cfg.min_score, cfg.timeout_ms, cfg.max_chars) == (3, 0.5, 1500, 900)
     d = kb.config_from_env(ENV)
-    assert (d.mode, d.top_k, d.min_score, d.timeout_ms, d.max_chars) == ("search_test", 4, 0.72, 2000, 2500)
+    assert (d.mode, d.top_k, d.min_score, d.timeout_ms, d.max_chars) == ("search_test", 4, 0.55, 2000, 2500)
     assert KEY not in repr(d)
 
 

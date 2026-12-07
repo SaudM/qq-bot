@@ -41,7 +41,7 @@ ENV_TIMEOUT_MS, ENV_MAX_CHARS = "LMU_KB_TIMEOUT_MS", "LMU_KB_MAX_CHARS"
 # name -> (default, low, high, type); the renderer (docker/render_managed_config.py) checks the same ranges
 NUMERIC = {
     ENV_TOP_K: (4, 1, 10, int),
-    ENV_MIN_SCORE: (0.72, 0.0, 1.0, float),
+    ENV_MIN_SCORE: (0.55, 0.0, 1.0, float),  # 12-07 probe: relevant hits 0.65+, off-topic 0.45-
     ENV_TIMEOUT_MS: (2000, 200, 10000, int),
     ENV_MAX_CHARS: (2500, 500, 8000, int),
 }
@@ -61,7 +61,7 @@ class KbConfig:
     kb_ids: tuple = ()
     mode: str = MODE_SEARCH_TEST
     top_k: int = 4
-    min_score: float = 0.72
+    min_score: float = 0.55
     timeout_ms: int = 2000
     max_chars: int = 2500
 
