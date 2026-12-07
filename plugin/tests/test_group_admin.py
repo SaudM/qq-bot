@@ -83,9 +83,13 @@ class FakeHttpClient:
     def __init__(self, status_code=200, payload=None):
         self.calls = []
         self.status_code, self.payload = status_code, payload
+        self.by_suffix = {}  # URL suffix -> (status_code, payload), checked before the default
 
     async def post(self, url, headers=None, json=None, timeout=None):
         self.calls.append({"url": url, "json": json})
+        for suffix, (status, payload) in self.by_suffix.items():
+            if url.endswith(suffix):
+                return FakeResponse(status, payload)
         return FakeResponse(self.status_code, self.payload)
 
 
@@ -387,10 +391,11 @@ def test_flow_auto_approved_reject_hit_warns_owner_without_api_call():
         env = Env(Path(t), rejects=REJECTS)
         env.event("GROUP_JOIN_REQUEST", join_request(auto_approved={"strategy_id": "st_1"},
                                                      verify_info={"verify_message": REJ_PHONE}))
-        assert env.http.calls == [] and not env.pending_path.exists()
+        assert env.http.calls == [] and not env.pending_path.exists()  # nobody is removed before a click
         [(to, text, _)] = env.c2c
-        assert to == OWNER and "已经拒绝不了，请手动处理（踢出）" in text
+        assert to == OWNER and "已经拒绝不了" in text and "编号：1" in text
         assert f"命中拒绝名单：{REJ_PHONE}" in text and "申请人 小明" in text
+        assert text.splitlines()[-1] == "回复：踢出 1 / 踢出拉黑 1 / 忽略 1"
 
 
 def test_flow_auto_approved_without_hit_still_only_logs():
@@ -1406,7 +1411,7 @@ def _click(env, data, *, operator=OWNER, scene_code=2, interaction_id=None):
 def test_button_data_round_trip_and_rejects_other_data():
     assert ga.parse_button_data(ga.button_data("approve", 7)) == ga.OwnerCommand("approve", "通过", 7)
     assert ga.parse_button_data("ga:decline:12") == ga.OwnerCommand("decline", "拒绝", 12)
-    for bad in ("", "ga:approve:", "ga:approve:1x", "ga:kick:1", "approve:agent:main:x:allow-once"):
+    for bad in ("", "ga:approve:", "ga:approve:1x", "ga:remove:1", "approve:agent:main:x:allow-once"):
         assert ga.parse_button_data(bad) is None, bad
 
 
@@ -1674,3 +1679,165 @@ def test_register_swaps_adapter_and_keeps_bundled_registration():
     assert captured["adapter_factory"] is gaa.GroupAdminQQAdapter
     assert captured["allowed_users_env"] == "QQ_ALLOWED_USERS"
     assert captured["env_overrides"] and captured["setup_fn"] is not None
+
+
+# ── Kick buttons on the "auto-approved but on the reject list" notice (issue #7) ──
+
+REMOVE_URL = f"/v2/groups/{GROUP}/batch_remove_members"
+BLACKLIST_URL = f"/v2/groups/{GROUP}/member_blacklist"
+
+
+def _env_with_removal(tmp: Path, member=MEMBER, **kwargs) -> Env:
+    env = Env(tmp, rejects=REJECTS, **kwargs)
+    env.event("GROUP_JOIN_REQUEST", join_request(auto_approved={"strategy_id": "st_1"}, member_openid=member,
+                                                 verify_info={"verify_message": REJ_PHONE}))
+    return env
+
+
+def _last_reply(env) -> str:
+    return env.posts[-1][1]["markdown"]["content"]
+
+
+def test_kick_button_data_and_owner_text_commands_parse():
+    assert ga.parse_button_data("ga:kick:3") == ga.OwnerCommand("kick", "踢出", 3)
+    assert ga.parse_button_data("ga:ban:3") == ga.OwnerCommand("ban", "踢出拉黑", 3)
+    assert ga.parse_button_data("ga:ignore:3") == ga.OwnerCommand("ignore", "忽略", 3)
+    assert ga.parse_owner_command("踢出 3") == ga.OwnerCommand("kick", "踢出", 3)
+    assert ga.parse_owner_command(" 踢出拉黑3 ") == ga.OwnerCommand("ban", "踢出拉黑", 3)
+    assert ga.parse_owner_command("忽略 3") == ga.OwnerCommand("ignore", "忽略", 3)
+
+
+def test_kick_notice_carries_three_buttons_and_logs_only_list_number(caplog):
+    with tmpdir() as t, caplog.at_level(logging.INFO):
+        env = _env_with_removal(Path(t))
+        [kb] = env.keyboards
+        [row] = kb.to_dict()["content"]["rows"]
+        assert [(b["render_data"]["label"], b["action"]["data"]) for b in row["buttons"]] == [
+            ("🚫 踢出", "ga:kick:1"), ("⛔ 踢出并拉黑", "ga:ban:1"), ("忽略", "ga:ignore:1")]
+        for b in row["buttons"]:
+            assert b["action"]["permission"] == {"type": 2} and b["action"]["click_limit"] == 1
+            assert b["group_id"] == "ga-kick-1"
+            assert b["action"]["unsupport_tips"] == "请回复：踢出 1 / 踢出拉黑 1 / 忽略 1"
+        assert "reject list #3" in caplog.text and REJ_PHONE not in caplog.text
+
+
+def test_kick_notice_falls_back_to_plain_text_when_buttons_fail():
+    with tmpdir() as t:
+        env = Env(Path(t), rejects=REJECTS)
+        env.keyboard_error = RuntimeError("QQ Bot API error [400] no permission for keyboard")
+        env.event("GROUP_JOIN_REQUEST", join_request(auto_approved={"strategy_id": "st_1"},
+                                                     verify_info={"verify_message": REJ_QQ}))
+        assert env.keyboards == [None] and env.c2c[0][1].endswith("回复：踢出 1 / 踢出拉黑 1 / 忽略 1")
+
+
+def test_kick_click_removes_member_only():
+    with tmpdir() as t:
+        env = _env_with_removal(Path(t))
+        iid = _click(env, "ga:kick:1")
+        assert env.acks == [(iid, 0)]
+        [call] = env.http.calls
+        assert call["url"].endswith(REMOVE_URL) and call["json"] == {"member_openids": [MEMBER]}
+        assert "已踢出 1" in _last_reply(env) and env.adapter._ga_kicks.numbers() == []
+
+
+def test_ban_click_removes_then_blacklists():
+    with tmpdir() as t:
+        env = _env_with_removal(Path(t))
+        _click(env, "ga:ban:1")
+        assert [c["url"].rsplit("/", 1)[-1] for c in env.http.calls] == ["batch_remove_members", "member_blacklist"]
+        assert env.http.calls[1]["json"] == {"op": "add", "member_openids": [MEMBER]}
+        assert "已踢出并拉黑 1" in _last_reply(env)
+
+
+def test_ban_when_blacklist_not_available_still_reports_the_kick():
+    with tmpdir() as t:
+        env = _env_with_removal(Path(t))
+        env.http.by_suffix[BLACKLIST_URL] = (403, {"code": 11253, "message": "no permission"})
+        _click(env, "ga:ban:1")
+        reply = _last_reply(env)
+        assert "已踢出 1" in reply and "拉黑失败" in reply and "手动拉黑" in reply
+        assert env.adapter._ga_kicks.numbers() == []
+
+
+def test_ban_reports_fail_openids():
+    with tmpdir() as t:
+        env = _env_with_removal(Path(t))
+        env.http.by_suffix[BLACKLIST_URL] = (200, {"fail_openids": [MEMBER]})
+        _click(env, "ga:ban:1")
+        assert "拉黑失败" in _last_reply(env)
+
+
+def test_ignore_click_calls_nothing():
+    with tmpdir() as t:
+        env = _env_with_removal(Path(t))
+        _click(env, "ga:ignore:1")
+        assert env.http.calls == [] and "已忽略 1" in _last_reply(env) and env.adapter._ga_kicks.numbers() == []
+
+
+def test_kick_refused_for_non_owner_and_group_scene():
+    with tmpdir() as t:
+        env = _env_with_removal(Path(t))
+        a = _click(env, "ga:kick:1", operator=OTHER_USER)
+        b = _click(env, "ga:ban:1", operator=OWNER, scene_code=1)
+        assert env.acks == [(a, 4), (b, 4)] and env.http.calls == [] and env.adapter._ga_kicks.numbers() == [1]
+
+
+def test_owner_is_never_recorded_or_removed():
+    with tmpdir() as t:
+        env = _env_with_removal(Path(t), member=OWNER)
+        assert env.adapter._ga_kicks.numbers() == [] and env.keyboards == [None]
+        assert "请手动处理" in env.c2c[0][1]
+        # a stale record pointing at the owner (e.g. owner_openid changed) is refused too
+        env.adapter._ga_kicks.add(GROUP, OWNER, "群主", 0)
+        _click(env, "ga:kick:1")
+        assert env.http.calls == [] and "群主本人" in _last_reply(env)
+
+
+def test_kick_permission_error_is_explained_and_kept_for_retry():
+    with tmpdir() as t:
+        env = _env_with_removal(Path(t))
+        env.http.by_suffix[REMOVE_URL] = (403, {"code": 40103012, "message": "群主已经关闭操作权限"})
+        _click(env, "ga:kick:1")
+        assert "移除群成员" in _last_reply(env) and env.adapter._ga_kicks.numbers() == [1]
+        env.http.by_suffix.clear()
+        _click(env, "ga:kick:1")
+        assert "已踢出 1" in _last_reply(env)
+
+
+def test_kick_body_error_code_with_http_200_is_a_failure():
+    with tmpdir() as t:
+        env = _env_with_removal(Path(t))
+        env.http.by_suffix[REMOVE_URL] = (200, {"code": 40103011, "message": "机器人已经关闭操作权限"})
+        _click(env, "ga:kick:1")
+        assert "失败" in _last_reply(env) and env.adapter._ga_kicks.numbers() == [1]
+
+
+def test_repeated_kick_click_is_idempotent():
+    with tmpdir() as t:
+        env = _env_with_removal(Path(t))
+        first = _click(env, "ga:kick:1")
+        _click(env, "ga:kick:1", interaction_id=first)
+        _click(env, "ga:ban:1")
+        assert len(env.http.calls) == 1 and "可能已处理" in _last_reply(env)
+
+
+def test_kick_record_survives_restart_and_text_command_works():
+    with tmpdir() as t:
+        env = _env_with_removal(Path(t))
+        kick_file = Path(t) / ga.KICK_FILENAME
+        assert kick_file.exists() and (kick_file.stat().st_mode & 0o777) == 0o600
+        env.adapter = env.make_adapter()  # a fresh adapter reads the file again
+        assert env.adapter._ga_kicks.get(1)["member_openid"] == MEMBER
+        env2 = Env(Path(t), rejects=REJECTS)
+        env2.c2c_message("踢出 1")
+        assert env2.http.calls[0]["url"].endswith(REMOVE_URL) and "已踢出 1" in env2.c2c[-1][1]
+
+
+def test_same_member_keeps_one_number():
+    with tmpdir() as t:
+        store = ga.KickStore(Path(t) / "k.json")
+        assert store.add(GROUP, MEMBER, "a", 0) == 1
+        assert store.add(GROUP, MEMBER, "b", 1) == 1
+        assert store.add(OTHER_GROUP, MEMBER, "a", 0) == 2
+        store.pop(2)
+        assert ga.KickStore(Path(t) / "k.json").add(GROUP, OTHER_USER, "c", 0) == 3  # never reused
