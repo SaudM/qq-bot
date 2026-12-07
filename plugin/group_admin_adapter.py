@@ -363,7 +363,8 @@ class GroupAdminQQAdapter(QQAdapter):
         if key and self._dedup.is_duplicate(f"group-admin-request:{key}"):
             logger.debug("[%s] Join request from member_openid=%s already handled", self._log_tag, member_openid)
             return
-        decision = ga.decide_join_request(d, cfg.approve_keywords, cfg.reject_keywords)
+        open_group = cfg.is_open(group_openid)
+        decision = ga.decide_join_request(d, cfg.approve_keywords, cfg.reject_keywords, open_group)
         reject_index = ga.find_reject(d, cfg.reject_keywords)
         if decision == ga.ALREADY_APPROVED:
             strategy = (d.get("auto_approved") or {}).get("strategy_id", "") if isinstance(
@@ -380,11 +381,11 @@ class GroupAdminQQAdapter(QQAdapter):
             try:
                 await self._ga_review(group_openid, member_openid, d.get("join_request_id"), "approve")
             except Exception as exc:
-                logger.warning("[%s] Keyword approval failed for member_openid=%s (%s); forwarding to owner",
+                logger.warning("[%s] Auto approval failed for member_openid=%s (%s); forwarding to owner",
                                self._log_tag, member_openid, exc)
             else:
-                logger.info("[%s] Join request approved by keyword: group_openid=%s member_openid=%s",
-                            self._log_tag, group_openid, member_openid)
+                logger.info("[%s] Join request approved by %s: group_openid=%s member_openid=%s",
+                            self._log_tag, "open group" if open_group else "keyword", group_openid, member_openid)
                 self._ga_pending.discard_member(group_openid, member_openid)
                 return
         reason = "risk_tips" if str(d.get("risk_tips") or "").strip() else "no keyword match"

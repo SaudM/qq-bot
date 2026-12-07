@@ -10,7 +10,7 @@
   1. QQ 已经自动通过的，只记日志；但如果申请内容命中拒绝名单，私聊提醒群主手动踢出。
   2. 验证消息或问答答案命中拒绝名单（`QQBOT_REJECT_KEYWORDS`）的，自动拒绝（理由「未通过审核」，不拉黑），即使同时填了正确的订单号；拒绝后私聊告诉群主。拒绝接口调用失败时，不会通过，而是转给群主审批。
   3. QQ 标了风险提示的，一律转给群主。
-  4. 包含任一关键词（子串匹配，英文不区分大小写）的，自动通过。
+  4. 包含任一关键词（子串匹配，英文不区分大小写）的，自动通过。开放审批的群（`QQBOT_OPEN_GROUP_OPENIDS`，例如售前群）不看关键词，走到这一步就自动通过。
   5. 其余的私聊通知群主。通知下面有「✅ 通过」「❌ 拒绝」两个按钮，点一下就审批；也可以回复「通过 N」或「拒绝 N」。没有按钮权限时只发文字通知。
 
   机器人上线（启动、重连）后，会去拉一遍各群还没处理的入群申请，按上面的规则补审，离线期间的申请不会漏掉。已经通知过群主的申请不会重复通知。
@@ -99,6 +99,7 @@ docker compose up -d
 | `QQBOT_OWNER_OPENID` | 是 | 群主 openid，只能一个：收审批通知、唯一能用全部斜杠命令的人 |
 | `QQBOT_APPROVE_KEYWORDS` | 是 | 入群自动通过的关键词，逗号分隔 |
 | `QQBOT_REJECT_KEYWORDS` | | 入群拒绝名单，逗号分隔（QQ 号、手机号、邮箱等），不填就是空名单 |
+| `QQBOT_OPEN_GROUP_OPENIDS` | | 开放审批的群 openid，逗号分隔，每个也要在 `QQBOT_GROUP_OPENIDS` 里：入群不看关键词，没命中拒绝名单、没有风险提示就通过。不填就是所有群都按关键词审批 |
 | `LLM_BASE_URL` | 是 | 大模型接口地址（Base URL，例如 `https://api.lmuai.com`） |
 | `LLM_MODEL` | 是 | 大模型名称（例如 `deepseek-v4-flash`） |
 | `LLM_API_KEY` | 是 | 大模型 API Key |
@@ -108,7 +109,7 @@ docker compose up -d
 | `LLM_FALLBACK_API_KEY` | | 备用大模型 API Key |
 | `LLM_FALLBACK_API_MODE` | | 备用大模型接口模式（选填） |
 
-`QQBOT_GROUP_OPENIDS`、`QQBOT_OWNER_OPENID`、`QQBOT_APPROVE_KEYWORDS`、`LLM_BASE_URL`、`LLM_MODEL`、`LLM_API_KEY` 六项缺任何一项，容器拒绝启动；`QQBOT_REJECT_KEYWORDS` 与 `LLM_FALLBACK_*` 选填，不填不影响启动。`.env` 放在 `docker-compose.yml` 旁边，通过 compose 的 `env_file` 进容器；不要把这些变量写进数据目录里的 `data/.env`，那里的同名变量优先级更高，会让部署目录 `.env` 里的修改不生效。
+`QQBOT_GROUP_OPENIDS`、`QQBOT_OWNER_OPENID`、`QQBOT_APPROVE_KEYWORDS`、`LLM_BASE_URL`、`LLM_MODEL`、`LLM_API_KEY` 六项缺任何一项，容器拒绝启动；`QQBOT_REJECT_KEYWORDS`、`QQBOT_OPEN_GROUP_OPENIDS` 与 `LLM_FALLBACK_*` 选填，不填不影响启动；`QQBOT_OPEN_GROUP_OPENIDS` 里有不在 `QQBOT_GROUP_OPENIDS` 的群时，容器拒绝启动。`.env` 放在 `docker-compose.yml` 旁边，通过 compose 的 `env_file` 进容器；不要把这些变量写进数据目录里的 `data/.env`，那里的同名变量优先级更高，会让部署目录 `.env` 里的修改不生效。
 
 ## 怎么改人设、欢迎语、关键词
 
@@ -119,8 +120,8 @@ docker compose up -d
   - `knowledge.md` 缺失、为空，或人设里的 `{{KNOWLEDGE}}` 行被删掉、重复，渲染都会失败，容器拒绝启动（和缺 `.env` 变量一样）。不要在 `knowledge.md` 里写 `{{KNOWLEDGE}}`。
 - **欢迎语**：`config/qq_group_admin.yaml` 里的 `welcome_text`，开头会自动 @ 新人；下面的按钮是 `welcome_buttons`（最多 5 行、每行 5 个，每个是 `url` 跳转或 `command` 提问）。
 - **「猜你想问」**：`config/qq_group_admin.yaml` 里的 `followups`，每条规则是关键词加追问。按钮配置或追问规则写错时只是不带按钮，日志里有 WARNING，审批和欢迎照常。
-- **关键词、拒绝名单、群、群主**：不在仓库里，改服务器上的 `.env`（`QQBOT_APPROVE_KEYWORDS`、`QQBOT_REJECT_KEYWORDS`、`QQBOT_GROUP_OPENIDS`、`QQBOT_OWNER_OPENID`），然后 `docker compose up -d`，不用重新出包。
-- 模板里的 `model.default`、`model.base_url`、`owner_openid` 必须保持为空字符串，`custom_providers`、`allow_admin_from`、`group_allow_admin_from`、`group_allow_from`、`group_allowed_chats`、`groups`、`approve_keywords`、`reject_keywords` 必须保持为空列表，`model.api_key` 必须保持为 `${LLM_API_KEY}`。渲染脚本发现它们不符合模板要求会拒绝启动，以免有人把真实值提交进公开仓库。
+- **关键词、拒绝名单、群、群主**：不在仓库里，改服务器上的 `.env`（`QQBOT_APPROVE_KEYWORDS`、`QQBOT_REJECT_KEYWORDS`、`QQBOT_GROUP_OPENIDS`、`QQBOT_OPEN_GROUP_OPENIDS`、`QQBOT_OWNER_OPENID`），然后 `docker compose up -d`，不用重新出包。
+- 模板里的 `model.default`、`model.base_url`、`owner_openid` 必须保持为空字符串，`custom_providers`、`allow_admin_from`、`group_allow_admin_from`、`group_allow_from`、`group_allowed_chats`、`groups`、`open_groups`、`approve_keywords`、`reject_keywords` 必须保持为空列表，`model.api_key` 必须保持为 `${LLM_API_KEY}`。渲染脚本发现它们不符合模板要求会拒绝启动，以免有人把真实值提交进公开仓库。
 
 改完人设、知识或欢迎语后，先跑单元测试（`docker/tests` 会检查占位行和知识文件），提交，再用 `scripts/release.sh` 出新包，按部署说明的「升级」一节部署。直接改服务器上 `data/` 里的文件没用，每次启动都会被重新生成的版本覆盖。
 

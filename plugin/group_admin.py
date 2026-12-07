@@ -55,6 +55,7 @@ class FollowupRule:
 class GroupAdminConfig:
     owner_openid: str = ""
     groups: frozenset = frozenset()
+    open_groups: frozenset = frozenset()  # join requests pass without a keyword (reject list still applies)
     approve_keywords: tuple = ()
     reject_keywords: tuple = ()
     welcome_text: str = ""
@@ -71,6 +72,11 @@ class GroupAdminConfig:
 
     def covers(self, group_openid: str) -> bool:
         return self.active and str(group_openid or "") in self.groups
+
+    def is_open(self, group_openid: str) -> bool:
+        """An open-review group: applicants need no keyword. Only counts for groups in ``groups``."""
+        group = str(group_openid or "")
+        return group in self.open_groups and group in self.groups
 
 
 EMPTY_CONFIG = GroupAdminConfig()
@@ -367,6 +373,7 @@ def parse_config(data: Any) -> GroupAdminConfig:
         chat_context_messages=context,
         owner_openid=str(data.get("owner_openid") or "").strip(),
         groups=frozenset(_str_list(data.get("groups"), "groups")),
+        open_groups=frozenset(_str_list(data.get("open_groups"), "open_groups")),
         approve_keywords=tuple(_str_list(data.get("approve_keywords"), "approve_keywords")),
         reject_keywords=tuple(_str_list(data.get("reject_keywords"), "reject_keywords")),
         welcome_text=welcome.strip("\n"),
@@ -399,9 +406,10 @@ class ConfigFile:
             with open(self.path, encoding="utf-8-sig") as fh:
                 self._config = parse_config(fast_safe_load(fh))
             logger.info(
-                "QQ group admin: config loaded from %s (active=%s, groups=%d, keywords=%d, rejects=%d, "
+                "QQ group admin: config loaded from %s (active=%s, groups=%d, open_groups=%d, keywords=%d, rejects=%d, "
                 "welcome_button_rows=%d, followup_rules=%d)",
-                self.path, self._config.active, len(self._config.groups), len(self._config.approve_keywords),
+                self.path, self._config.active, len(self._config.groups), len(self._config.open_groups),
+                len(self._config.approve_keywords),
                 len(self._config.reject_keywords), len(self._config.welcome_buttons), len(self._config.followups))
         except Exception as exc:
             logger.warning("QQ group admin: invalid config %s (%s); review/welcome inactive", self.path, exc)
@@ -475,17 +483,18 @@ def find_reject(event: dict, rejects) -> Optional[int]:
     return None
 
 
-def decide_join_request(event: dict, keywords, rejects=()) -> str:
+def decide_join_request(event: dict, keywords, rejects=(), open_group: bool = False) -> str:
     """a) auto_approved present -> ALREADY_APPROVED (the adapter still checks the reject list, to warn
     the owner); b) reject-list hit -> REJECT, even with a correct answer or risk tips;
-    c) risk_tips -> FORWARD regardless of answers; d) keyword hit -> APPROVE; e) otherwise FORWARD."""
+    c) risk_tips -> FORWARD regardless of answers; d) open group (no keyword needed) or keyword hit
+    -> APPROVE; e) otherwise FORWARD."""
     if event.get("auto_approved") is not None:
         return ALREADY_APPROVED
     if find_reject(event, rejects) is not None:
         return REJECT
     if str(event.get("risk_tips") or "").strip():
         return FORWARD
-    if matches_keywords(event, keywords):
+    if open_group or matches_keywords(event, keywords):
         return APPROVE
     return FORWARD
 
