@@ -55,9 +55,12 @@ def full_width(text: str) -> str:
 
 
 def write_config(path: Path, *, groups=(GROUP,), keywords=("order_",), owner=OWNER, welcome=WELCOME,
-                 rejects=()) -> None:
+                 rejects=(), open_groups=()) -> None:
     lines = [f'owner_openid: "{owner}"', "groups:" + ("" if groups else " []")]
     lines += [f'  - "{g}"' for g in groups]
+    if open_groups:
+        lines.append("open_groups:")
+        lines += [f'  - "{g}"' for g in open_groups]
     lines.append("approve_keywords:" + ("" if keywords else " []"))
     lines += [f'  - "{k}"' for k in keywords]
     lines.append("reject_keywords:" + ("" if rejects else " []"))
@@ -411,6 +414,71 @@ def test_config_counts_rejects_and_old_config_without_field_is_fine(caplog):
                                    encoding="utf-8")
         cfg = env.adapter._ga_config()
         assert cfg.active and cfg.reject_keywords == ()
+
+
+# ── Open-review groups (#37): no keyword needed, reject list and risk tips still apply ──
+
+NO_KEYWORD = {"verify_message": "你好，想了解一下"}
+
+
+def test_decide_open_group_approves_without_keyword_but_keeps_reject_risk_and_auto():
+    d = join_request(verify_info=NO_KEYWORD)
+    assert ga.decide_join_request(d, ["order_"], REJECTS, open_group=True) == ga.APPROVE
+    assert ga.decide_join_request(join_request(verify_info=None), [], open_group=True) == ga.APPROVE
+    assert ga.decide_join_request(_msg(f"你好 {REJ_MAIL}"), ["order_"], REJECTS, open_group=True) == ga.REJECT
+    assert ga.decide_join_request({**d, "risk_tips": "top_tips"}, ["order_"], open_group=True) == ga.FORWARD
+    assert ga.decide_join_request({**d, "auto_approved": {}}, ["order_"], open_group=True) == ga.ALREADY_APPROVED
+    assert ga.decide_join_request(d, ["order_"], REJECTS) == ga.FORWARD  # not open: unchanged
+
+
+def test_flow_open_group_approves_no_keyword_while_other_group_still_forwards(caplog):
+    with tmpdir() as t:
+        caplog.set_level(logging.INFO)
+        env = Env(Path(t), groups=(GROUP, OTHER_GROUP), open_groups=(OTHER_GROUP,), rejects=REJECTS)
+        env.event("GROUP_JOIN_REQUEST", join_request(group_openid=OTHER_GROUP, verify_info=NO_KEYWORD))
+        [call] = env.http.calls
+        assert call["url"].endswith(f"/v2/groups/{OTHER_GROUP}/approval_join_request/{MEMBER}")
+        assert call["json"] == {"op": "approve", "join_request_id": "JRID-1"}
+        assert env.c2c == []
+        assert any("approved by open group" in r.getMessage() for r in caplog.records)
+        env.http.calls.clear()
+        env.event("GROUP_JOIN_REQUEST", join_request(join_request_id="JRID-2", verify_info=NO_KEYWORD))
+        assert env.http.calls == [] and len(env.c2c) == 1 and "编号：1" in env.c2c[0][1]
+
+
+def test_flow_open_group_reject_hit_declines_and_risk_tips_go_to_owner():
+    with tmpdir() as t:
+        env = Env(Path(t), open_groups=(GROUP,), rejects=REJECTS)
+        env.event("GROUP_JOIN_REQUEST", join_request(verify_info={"verify_message": f"你好 {REJ_MAIL}"}))
+        [call] = env.http.calls
+        assert call["json"]["op"] == "decline"
+        assert env.c2c == [(OWNER, f"已自动拒绝入群申请：申请人 小明，命中拒绝名单：{REJ_MAIL}，群：测试群", None)]
+        env.http.calls.clear(), env.c2c.clear()
+        env.event("GROUP_JOIN_REQUEST", join_request(join_request_id="JRID-2", apply_at="2026-12-01T18:00:00+08:00",
+                                                     verify_info=NO_KEYWORD, risk_tips="该用户存在风险"))
+        assert env.http.calls == []
+        [(to, text, _)] = env.c2c
+        assert to == OWNER and "风险提示：该用户存在风险" in text
+
+
+def test_flow_open_group_failed_approval_falls_back_to_owner():
+    with tmpdir() as t:
+        env = Env(Path(t), http_status=500, open_groups=(GROUP,))
+        env.event("GROUP_JOIN_REQUEST", join_request(verify_info=NO_KEYWORD))
+        assert len(env.http.calls) == 1 and len(env.c2c) == 1 and "编号：1" in env.c2c[0][1]
+
+
+def test_open_group_not_in_groups_is_ignored_and_config_logs_count(caplog):
+    with tmpdir() as t:
+        caplog.set_level(logging.INFO)
+        env = Env(Path(t), open_groups=(GROUP, OTHER_GROUP))
+        cfg = env.adapter._ga_config()
+        assert cfg.is_open(GROUP) and not cfg.is_open(OTHER_GROUP) and not cfg.covers(OTHER_GROUP)
+        assert any("open_groups=2" in r.getMessage() for r in caplog.records)
+        assert all(GROUP not in r.getMessage() for r in caplog.records if "config loaded" in r.getMessage())
+        env.event("GROUP_JOIN_REQUEST", join_request(group_openid=OTHER_GROUP, verify_info=NO_KEYWORD))
+        assert env.http.calls == [] and env.c2c == []  # not a configured group: ignored as before
+        assert not ga.parse_config({"owner_openid": OWNER, "groups": [GROUP]}).is_open(GROUP)
 
 
 # ── Owner command parsing ──
