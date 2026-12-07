@@ -91,6 +91,12 @@ class FakeHttpClient:
         self.calls.append({"url": url, "json": json})
         return FakeResponse(self.status_code, self.payload)
 
+    async def request(self, method, url, headers=None, json=None, timeout=None):
+        self.calls.append({"method": method, "url": url, "json": json})
+        if isinstance(self.status_code, Exception):
+            raise self.status_code
+        return FakeResponse(self.status_code, self.payload)
+
 
 class Env:
     """An adapter wired to fakes, with its config/pending files in a temp dir."""
@@ -1742,3 +1748,213 @@ def test_register_swaps_adapter_and_keeps_bundled_registration():
     assert captured["adapter_factory"] is gaa.GroupAdminQQAdapter
     assert captured["allowed_users_env"] == "QQ_ALLOWED_USERS"
     assert captured["env_overrides"] and captured["setup_fn"] is not None
+
+
+# ── Owner broadcast (issue #13) ──
+
+import dataclasses  # noqa: E402
+
+import pytest  # noqa: E402
+
+
+@pytest.fixture()
+def no_gap(monkeypatch):
+    monkeypatch.setattr(ga, "BROADCAST_GAP_SECONDS", 0)
+
+
+def _code(text):
+    return text.split("确认发送 ", 1)[1].split("」", 1)[0]
+
+
+def test_parse_broadcast_command_forms():
+    assert ga.parse_broadcast_command("公告 今晚维护") == ga.BroadcastRequest(False, "今晚维护")
+    assert ga.parse_broadcast_command("  公告：第一行\n第二行 ") == ga.BroadcastRequest(False, "第一行\n第二行")
+    assert ga.parse_broadcast_command("公告全体 官方升级") == ga.BroadcastRequest(True, "官方升级")
+    assert ga.parse_broadcast_command("公告") == ga.BroadcastRequest(False, "")
+    assert ga.parse_broadcast_command("公告全体") == ga.BroadcastRequest(True, "")
+    for text in ("公告怎么发", "发个公告 x", "", "公告全体成员都看", "群公告 x"):
+        assert ga.parse_broadcast_command(text) is None, text
+
+
+def test_parse_broadcast_reply_and_problems():
+    assert ga.parse_broadcast_reply("确认发送 ab3k") == ("confirm", "AB3K")
+    assert ga.parse_broadcast_reply("确认发送ＡＢ３Ｋ") == ("confirm", "AB3K")  # full-width folded
+    assert ga.parse_broadcast_reply(" 取消 ") == ("cancel", "")
+    assert ga.parse_broadcast_reply(" axbd ") == ("code", "AXBD")
+    for text in ("确认发送", "确认 AB3K", "取消吧", "好的", "ABC", "ABCDE", "AB CD"):
+        assert ga.parse_broadcast_reply(text) is None, text
+    assert "空的" in ga.broadcast_problem(ga.BroadcastRequest(False, ""))
+    assert "超过了 1000 字" in ga.broadcast_problem(ga.BroadcastRequest(False, "字" * 1001))
+    assert ga.broadcast_problem(ga.BroadcastRequest(True, "字" * 1000)) == ""
+    code = ga.new_confirm_code()
+    assert len(code) == 4 and set(code) <= set(ga._CODE_ALPHABET)
+    assert ga.broadcast_text("正文", True) == "<qqbot-at-everyone />\n正文" and ga.broadcast_text("正文", False) == "正文"
+
+
+def test_beijing_date_and_quota_survives_restart():
+    assert ga.beijing_date(0) == "1970-01-01" and ga.beijing_date(16 * 3600) == "1970-01-02"
+    with tmpdir() as t:
+        path = Path(t) / ga.BROADCAST_FILENAME
+        q = ga.AtAllQuota(path)
+        now = 1_800_000_000
+        assert not q.used_today(GROUP, now)
+        q.mark(GROUP, now)
+        again = ga.AtAllQuota(path)
+        assert again.used_today(GROUP, now) and not again.used_today(GROUP, now + 86400)
+        assert not again.used_today(OTHER_GROUP, now)
+        assert oct(path.stat().st_mode & 0o777) == "0o600"
+
+
+def test_non_owner_broadcast_goes_to_agent_and_sends_nothing():
+    with tmpdir() as t:
+        env = Env(Path(t))
+        msg_id = env.c2c_message("公告 假公告", user=OTHER_USER)
+        assert env.ingested == [(msg_id, "公告 假公告", OTHER_USER)]
+        assert env.c2c == [] and env.group_sends == [] and env.adapter._ga_draft is None
+
+
+def test_owner_broadcast_previews_first_then_confirm_sends_to_every_group(no_gap, caplog):
+    with tmpdir() as t:
+        caplog.set_level(logging.INFO)
+        env = Env(Path(t), groups=(GROUP, OTHER_GROUP))
+        env.c2c_message("公告 今晚 22:00 维护")
+        assert env.group_sends == [] and env.ingested == []
+        [(to, preview, _)] = env.c2c
+        assert to == OWNER and "将发到 2 个群，普通公告" in preview and "今晚 22:00 维护" in preview
+        code = _code(preview)
+        env.c2c.clear()
+        env.c2c_message(f"确认发送 {code.lower()}")
+        assert sorted(g for g, _, _ in env.group_sends) == sorted([GROUP, OTHER_GROUP])
+        assert all(text == "今晚 22:00 维护" and reply_to is None for _, text, reply_to in env.group_sends)
+        [(to, summary, _)] = env.c2c
+        assert to == OWNER and summary == "公告已发送：成功 2 个群，失败 0 个群。"
+        assert env.adapter._ga_draft is None and env.ingested == []
+        logs = "\n".join(r.getMessage() for r in caplog.records)
+        assert "今晚 22:00 维护" not in logs and "ok=2 failed=0" in logs
+        env.c2c.clear()
+        env.c2c_message(f"确认发送 {code}")  # the same code again: nothing left to send
+        assert len(env.group_sends) == 2 and "没有待确认的公告" in env.c2c[0][1]
+
+
+def test_wrong_code_cancel_and_timeout_send_nothing():
+    with tmpdir() as t:
+        env = Env(Path(t))
+        env.c2c_message("公告 一")
+        code = _code(env.c2c[-1][1])
+        env.c2c_message("确认发送 ZZZZ" if code != "ZZZZ" else "确认发送 YYYY")
+        assert "确认码不对" in env.c2c[-1][1] and env.adapter._ga_draft is not None
+        env.c2c_message("取消")
+        assert env.c2c[-1][1] == "公告已取消，没有发送。" and env.adapter._ga_draft is None
+        env.c2c_message("取消")  # no draft: an ordinary message for the agent
+        assert [i[1] for i in env.ingested] == ["取消"]
+        env.c2c_message("公告 二")
+        env.adapter._ga_draft = dataclasses.replace(env.adapter._ga_draft, created=time.time() - 121)
+        env.c2c_message(f"确认发送 {env.adapter._ga_draft.code}")
+        assert "超时作废" in env.c2c[-1][1] and env.adapter._ga_draft is None
+        assert env.group_sends == []
+
+
+def test_new_broadcast_replaces_the_old_draft_and_bad_bodies_make_none():
+    with tmpdir() as t:
+        env = Env(Path(t))
+        env.c2c_message("公告 旧的")
+        old = _code(env.c2c[-1][1])
+        env.c2c_message("公告 新的")
+        new = env.adapter._ga_draft
+        assert new.body == "新的"
+        if old != new.code:
+            env.c2c_message(f"确认发送 {old}")
+            assert "确认码不对" in env.c2c[-1][1]
+        env.adapter._ga_draft = None
+        env.c2c_message("公告")
+        assert "空的" in env.c2c[-1][1] and env.adapter._ga_draft is None
+        env.c2c_message("公告 " + "字" * 1001)
+        assert "超过了 1000 字" in env.c2c[-1][1] and env.adapter._ga_draft is None
+        assert env.group_sends == [] and env.ingested == []
+
+
+def test_at_all_broadcast_uses_quota_once_per_group_per_day(no_gap):
+    with tmpdir() as t:
+        env = Env(Path(t), groups=(GROUP, OTHER_GROUP))
+        env.c2c_message("公告全体 官方升级")
+        assert "@全体成员 公告" in env.c2c[-1][1]
+        env.c2c_message(f"确认发送 {_code(env.c2c[-1][1])}")
+        assert {text for _, text, _ in env.group_sends} == {"<qqbot-at-everyone />\n官方升级"}
+        assert env.c2c[-1][1].startswith("@全体成员 公告已发送：成功 2 个群")
+        env.c2c_message("公告全体 第二次")
+        assert "2 个群今天已经 @全体成员 过" in env.c2c[-1][1] and env.adapter._ga_draft is None
+        restarted = env.make_adapter()  # quota is on disk
+        assert restarted._ga_at_all.used_today(GROUP, time.time())
+        env.c2c_message("公告 普通的还可以")
+        assert env.adapter._ga_draft is not None
+
+
+def test_broadcast_failure_is_reported_and_does_not_use_quota(no_gap):
+    with tmpdir() as t:
+        env = Env(Path(t), groups=(GROUP, OTHER_GROUP))
+        sent = []
+
+        async def flaky(group_openid, content, reply_to=None, keyboard=None):
+            if group_openid == OTHER_GROUP:
+                raise RuntimeError("QQ Bot API error [403] 主动消息失败, 无权限")
+            sent.append(group_openid)
+            return SendResult(success=True, message_id="m1")
+
+        env.adapter._send_group_text = flaky
+        env.c2c_message("公告全体 升级")
+        env.c2c_message(f"确认发送 {_code(env.c2c[-1][1])}")
+        summary = env.c2c[-1][1]
+        assert sent == [GROUP]
+        assert summary.startswith("@全体成员 公告已发送：成功 1 个群，失败 1 个群。")
+        assert "- 测试群：QQ Bot API error [403] 主动消息失败, 无权限" in summary
+        assert env.adapter._ga_at_all.used_today(GROUP, time.time())
+        assert not env.adapter._ga_at_all.used_today(OTHER_GROUP, time.time())
+
+
+@pytest.mark.parametrize("status, expected", [(200, True), (204, True), (403, False), (404, False), (500, False)])
+def test_recall_group_message(status, expected, caplog):
+    with tmpdir() as t:
+        caplog.set_level(logging.INFO)
+        env = Env(Path(t), http_status=status)
+        assert asyncio.run(env.adapter._ga_recall_group_message(GROUP, "MSG/1")) is expected
+        [call] = env.http.calls
+        assert call["method"] == "DELETE"
+        assert call["url"] == f"https://api.sgroup.qq.com/v2/groups/{GROUP}/messages/MSG%2F1"
+        if not expected:
+            assert any(f"HTTP {status}" in r.getMessage() for r in caplog.records)
+
+
+def test_recall_network_error_or_missing_ids_returns_false():
+    with tmpdir() as t:
+        env = Env(Path(t), http_status=RuntimeError("timeout"))
+        assert asyncio.run(env.adapter._ga_recall_group_message(GROUP, "m1")) is False
+        assert asyncio.run(env.adapter._ga_recall_group_message("", "m1")) is False
+        assert asyncio.run(env.adapter._ga_recall_group_message(GROUP, "")) is False
+        assert len(env.http.calls) == 1
+
+
+def test_bare_code_confirms_only_the_waiting_draft(no_gap):
+    with tmpdir() as t:
+        env = Env(Path(t))
+        env.c2c_message("ABCD")  # no draft: an ordinary message
+        assert [i[1] for i in env.ingested] == ["ABCD"] and env.c2c == []
+        env.c2c_message("公告 只回确认码")
+        code = env.adapter._ga_draft.code
+        assert f"（或者只回 {code}）" in env.c2c[-1][1]
+        other = "ZZZZ" if code != "ZZZZ" else "YYYY"
+        env.c2c_message(other)  # not the code: goes to the agent, the draft stays
+        assert env.ingested[-1][1] == other and env.group_sends == [] and env.adapter._ga_draft is not None
+        env.c2c_message(f" {code.lower()} ")
+        assert [(g, text) for g, text, _ in env.group_sends] == [(GROUP, "只回确认码")]
+        assert env.c2c[-1][1] == "公告已发送：成功 1 个群，失败 0 个群。"
+        env.c2c_message(code)  # draft gone: an ordinary message again
+        assert env.ingested[-1][1] == code and len(env.group_sends) == 1
+
+
+def test_bare_code_after_timeout_reports_expiry():
+    with tmpdir() as t:
+        env = Env(Path(t))
+        env.c2c_message("公告 超时")
+        env.adapter._ga_draft = dataclasses.replace(env.adapter._ga_draft, created=time.time() - 121)
+        env.c2c_message(env.adapter._ga_draft.code)
+        assert "超时作废" in env.c2c[-1][1] and env.group_sends == []
