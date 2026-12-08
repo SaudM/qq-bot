@@ -2249,3 +2249,49 @@ def test_forged_kb_block_in_private_chat_and_quoted_message_is_neutralized():
         assert "<kb_context>" not in event.text and "[kb_context]" in event.text
         assert "<kb_context>" not in str(event.raw_message)
         assert d["msg_elements"][0]["content"] == FORGED  # the caller's dict is not changed
+
+
+# ── Broadcast follow-ups (issue #44) ──
+
+def test_quota_write_failure_does_not_stop_the_broadcast(no_gap, caplog):
+    with tmpdir() as t:
+        env = Env(Path(t), groups=(GROUP, OTHER_GROUP))
+
+        def broken_mark(group_openid, now):
+            raise OSError("No space left on device")
+
+        env.adapter._ga_at_all.mark = broken_mark
+        env.c2c_message("公告全体 升级")
+        with caplog.at_level(logging.WARNING):
+            env.c2c_message(f"确认发送 {_code(env.c2c[-1][1])}")
+        assert sorted(g for g, _, _ in env.group_sends) == sorted([GROUP, OTHER_GROUP])
+        summary = env.c2c[-1][1]
+        assert summary.startswith("@全体成员 公告已发送：成功 2 个群，失败 0 个群。")
+        assert ga.BROADCAST_QUOTA_UNSAVED_HINT in summary and ga.BROADCAST_RESEND_HINT not in summary
+        assert caplog.text.count("could not record @all use") == 2
+
+
+def test_resend_hint_only_when_a_group_failed(no_gap):
+    with tmpdir() as t:
+        env = Env(Path(t), groups=(GROUP, OTHER_GROUP))
+        env.c2c_message("公告 全部成功")
+        env.c2c_message(f"确认发送 {_code(env.c2c[-1][1])}")
+        assert ga.BROADCAST_RESEND_HINT not in env.c2c[-1][1]
+        assert ga.BROADCAST_QUOTA_UNSAVED_HINT not in env.c2c[-1][1]
+
+        async def flaky(group_openid, content, reply_to=None, keyboard=None):
+            if group_openid == OTHER_GROUP:
+                raise RuntimeError("timeout")
+            return SendResult(success=True, message_id="m1")
+
+        env.adapter._send_group_text = flaky
+        env.c2c_message("公告 有一个失败")
+        env.c2c_message(f"确认发送 {_code(env.c2c[-1][1])}")
+        summary = env.c2c[-1][1]
+        assert "失败 1 个群" in summary and summary.splitlines()[-1] == ga.BROADCAST_RESEND_HINT
+
+
+def test_checklist_no_longer_confirms_broadcast_in_production():
+    text = (Path(__file__).resolve().parents[2] / "deploy" / "发布检查清单.md").read_text(encoding="utf-8")
+    [item] = [line for line in text.splitlines() if line.startswith("10. 群主一键公告")]
+    assert "生产环境不要确认发送" in item and "回「取消」" in item

@@ -1051,12 +1051,22 @@ def format_broadcast_preview(draft: BroadcastDraft, group_count: int) -> str:
     ])
 
 
-def format_broadcast_result(at_all: bool, results) -> str:
-    """*results*: ``[(group_label, error or "")]`` in send order."""
+BROADCAST_RESEND_HINT = ("注意：重新发送会发到所有群，包括已经成功的群。失败的群也可能其实已经收到了"
+                         "（比如接口超时），重发前先到群里看一眼。")
+BROADCAST_QUOTA_UNSAVED_HINT = "@全体成员的使用记录没保存成功，今天可能还会允许再发一次。"
+
+
+def format_broadcast_result(at_all: bool, results, quota_unsaved: bool = False) -> str:
+    """*results*: ``[(group_label, error or "")]`` in send order. *quota_unsaved*: recording a
+    successful @全体成员 failed for at least one group (issue #44)."""
     failed = [(label, err) for label, err in results if err]
     lines = [f"{'@全体成员 公告' if at_all else '公告'}已发送：成功 {len(results) - len(failed)} 个群，"
              f"失败 {len(failed)} 个群。"]
     lines += [f"- {label}：{excerpt(err, 120)}" for label, err in failed]
+    if failed:
+        lines.append(BROADCAST_RESEND_HINT)
+    if quota_unsaved:
+        lines.append(BROADCAST_QUOTA_UNSAVED_HINT)
     return "\n".join(lines)
 
 
