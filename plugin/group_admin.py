@@ -66,6 +66,7 @@ class GroupAdminConfig:
     command_aliases: tuple = ()  # (command without "/", question): quick-command panel items
     chat_window_seconds: int = 300  # after an @, the same member may go on without @ this long; 0 = off
     chat_context_messages: int = 10  # recent group messages passed along with a question; 0 = none
+    spam_watch: Optional["SpamWatchRules"] = None  # issue #46: count ads and lead-offs; None = off
 
     @property
     def active(self) -> bool:
@@ -363,6 +364,11 @@ def parse_config(data: Any) -> GroupAdminConfig:
     window = _int_setting(data, "chat_window_seconds", 300, 0, 3600)
     context = _int_setting(data, "chat_context_messages", 10, 0, MAX_CONTEXT_MESSAGES)
     try:
+        spam_watch = parse_spam_watch(data.get("spam_watch"))
+    except ValueError as exc:
+        logger.warning("QQ group admin: spam_watch ignored, nothing is counted: %s", exc)
+        spam_watch = None
+    try:
         followups = parse_followups(data.get("followups"))
     except ValueError as exc:
         logger.warning("QQ group admin: followups ignored, answers go out without them: %s", exc)
@@ -373,6 +379,7 @@ def parse_config(data: Any) -> GroupAdminConfig:
         command_aliases=aliases,
         chat_window_seconds=window,
         chat_context_messages=context,
+        spam_watch=spam_watch,
         owner_openid=str(data.get("owner_openid") or "").strip(),
         groups=frozenset(_str_list(data.get("groups"), "groups")),
         open_groups=frozenset(_str_list(data.get("open_groups"), "open_groups")),
@@ -409,10 +416,11 @@ class ConfigFile:
                 self._config = parse_config(fast_safe_load(fh))
             logger.info(
                 "QQ group admin: config loaded from %s (active=%s, groups=%d, open_groups=%d, keywords=%d, rejects=%d, "
-                "welcome_button_rows=%d, followup_rules=%d)",
+                "welcome_button_rows=%d, followup_rules=%d, spam_watch=%s)",
                 self.path, self._config.active, len(self._config.groups), len(self._config.open_groups),
                 len(self._config.approve_keywords),
-                len(self._config.reject_keywords), len(self._config.welcome_buttons), len(self._config.followups))
+                len(self._config.reject_keywords), len(self._config.welcome_buttons), len(self._config.followups),
+                "on" if self._config.spam_watch else "off")
         except Exception as exc:
             logger.warning("QQ group admin: invalid config %s (%s); review/welcome inactive", self.path, exc)
             self._config = EMPTY_CONFIG
@@ -1094,6 +1102,150 @@ class AtAllQuota:
         self._load()[group_openid] = beijing_date(now)
         from utils import atomic_json_write
         atomic_json_write(self.path, self._load(), indent=2, mode=0o600)
+
+
+# ── Spam watch (issue #46): classify every group message and count, never act ──
+
+SPAM_STATS_FILENAME = "qq_group_admin_spam_stats.json"
+SPAM_STATS_COMMAND = "群统计"
+SPAM_KINDS = ("link", "contact", "image", "newbie")
+SPAM_KIND_LABELS = {"link": "外部链接", "contact": "联系方式", "image": "图片", "newbie": "新人发言"}
+SPAM_STATS_KEEP_DAYS = 30
+SPAM_STATS_REPORT_DAYS = 7
+SPAM_STATS_FLUSH_SECONDS = 60
+NEW_MEMBER_MAX = 5000  # remembered join times (memory only)
+
+_URL_RE = re.compile(r"https?://([^\s/?#:<>\"'，。、）)]+)", re.I)
+# Bare domains only count with these endings; file names such as install.sh, lib.so, main.py stay out.
+_TLDS = ("com|cn|net|org|io|ai|top|xyz|cc|me|vip|shop|link|ly|co|dev|site|online|info|club|tk|ml|ga|"
+         "work|life|live|fun|icu|biz|asia|tv|gg|wang|ren|store|tech")
+_BARE_DOMAIN_RE = re.compile(r"(?<![\w@.-])((?:[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?\.)+(?:" + _TLDS + r"))(?![\w-])",
+                             re.I)
+_CONTACT_RES = tuple(re.compile(p, re.I) for p in (
+    r"(?<![增添追参附外叠])加\s*(?:v(?!ip)|微|威|薇|卫|徽|wx|vx)",  # 加v / 加微 / 加wx; not 增加微调, 加vip
+    r"(?<![a-z])(?:vx|wx|v信|威信|薇信|微信号|qq号|扣扣)\s*[:：号]?\s*[a-z0-9_-]{5,}",
+    r"私(?:聊|信|)我|私我|找我(?:买|拿|领|要)|联系我|带你(?:赚|搞|飞)",
+    r"(?<!\d)1[3-9]\d(?:[\s-]?\d){8}(?!\d)",  # a mainland mobile number, also 138 0000 0000
+    r"(?:qq|扣扣|企鹅)\s*[:：]?\s*[1-9]\d{4,10}(?!\d)",
+))
+
+
+@dataclass(frozen=True)
+class SpamWatchRules:
+    allowed_domains: tuple = ()  # these and their subdomains are not "external"
+    new_member_hours: int = 24
+
+
+def parse_spam_watch(raw: Any) -> Optional[SpamWatchRules]:
+    """``spam_watch: {enabled, allowed_domains, new_member_hours}``; missing or ``enabled: false`` = off."""
+    if raw is None:
+        return None
+    if not isinstance(raw, dict):
+        raise ValueError("spam_watch must be a mapping")
+    if not raw.get("enabled", True):
+        return None
+    domains = tuple(d.strip().lower().lstrip("*.").rstrip(".") for d in _str_list(raw.get("allowed_domains"),
+                                                                               "spam_watch.allowed_domains"))
+    return SpamWatchRules(allowed_domains=tuple(d for d in domains if d),
+                          new_member_hours=_int_setting(raw, "new_member_hours", 24, 0, 24 * 30))
+
+
+def _domain_allowed(host: str, allowed: tuple) -> bool:
+    host = host.lower().rstrip(".")
+    return any(host == d or host.endswith("." + d) for d in allowed)
+
+
+def classify_message(content: str, attachments: Any, rules: SpamWatchRules, *, new_member: bool = False) -> tuple:
+    """The kinds (in SPAM_KINDS order) one group message hits. Full-width text is folded first."""
+    text = unicodedata.normalize("NFKC", str(content or ""))
+    kinds = []
+    hosts = [m.group(1) for m in _URL_RE.finditer(text)]
+    rest = _URL_RE.sub(" ", text)
+    hosts += [m.group(1) for m in _BARE_DOMAIN_RE.finditer(rest)]
+    if any(not _domain_allowed(h, rules.allowed_domains) for h in hosts):
+        kinds.append("link")
+    if any(r.search(text) for r in _CONTACT_RES):
+        kinds.append("contact")
+    if any(isinstance(a, dict) and str(a.get("content_type") or "").lower().startswith("image/")
+           for a in attachments or []):
+        kinds.append("image")
+    if new_member:
+        kinds.append("newbie")
+    return tuple(kinds)
+
+
+def is_spam_stats_command(text: str) -> bool:
+    return str(text or "").strip() == SPAM_STATS_COMMAND
+
+
+class SpamStats:
+    """``{"<group_openid>": {"YYYY-MM-DD": {"total": n, "link": n, ...}}}`` by Beijing date, the last
+    ``SPAM_STATS_KEEP_DAYS`` days, in a JSON file (mode 600). Counted in memory and written at most
+    every ``SPAM_STATS_FLUSH_SECONDS`` (and before a report), so a busy group does not write per message."""
+
+    def __init__(self, path: Path):
+        self.path = Path(path)
+        self._data: Optional[dict] = None
+        self._dirty = False
+        self._flushed_at = 0.0
+
+    def _load(self) -> dict:
+        if self._data is None:
+            self._data = {}
+            try:
+                with open(self.path, encoding="utf-8") as fh:
+                    raw = json.load(fh)
+                if isinstance(raw, dict):
+                    self._data = {str(g): {str(day): {str(k): int(v) for k, v in counts.items()}
+                                           for day, counts in days.items() if isinstance(counts, dict)}
+                                  for g, days in raw.items() if isinstance(days, dict)}
+            except FileNotFoundError:
+                pass
+            except Exception as exc:
+                logger.warning("QQ group admin: unreadable spam stats %s (%s); starting empty", self.path, exc)
+        return self._data
+
+    def record(self, group_openid: str, kinds: tuple, now: float) -> None:
+        day = self._load().setdefault(group_openid, {}).setdefault(beijing_date(now), {})
+        day["total"] = day.get("total", 0) + 1
+        for kind in kinds:
+            day[kind] = day.get(kind, 0) + 1
+        self._dirty = True
+        if now - self._flushed_at >= SPAM_STATS_FLUSH_SECONDS:
+            self.flush(now)
+
+    def flush(self, now: float) -> None:
+        if not self._dirty:
+            return
+        cutoff = beijing_date(now - (SPAM_STATS_KEEP_DAYS - 1) * 86400)
+        for days in self._load().values():
+            for day in [d for d in days if d < cutoff]:
+                del days[day]
+        from utils import atomic_json_write
+        atomic_json_write(self.path, self._load(), indent=2, mode=0o600)
+        self._dirty, self._flushed_at = False, now
+
+    def recent(self, group_openid: str, now: float, days: int = SPAM_STATS_REPORT_DAYS) -> list:
+        """``[(YYYY-MM-DD, counts)]``, newest first, only days with messages."""
+        wanted = [beijing_date(now - i * 86400) for i in range(days)]
+        mine = self._load().get(group_openid, {})
+        return [(d, mine[d]) for d in wanted if d in mine]
+
+
+def format_spam_stats(rows) -> str:
+    """*rows*: ``[(group_label, [(day, counts)])]``."""
+    lines = [f"群统计（最近 {SPAM_STATS_REPORT_DAYS} 天，北京时间；只统计不处置）："]
+    for label, days in rows:
+        lines.append(f"\n【{label}】")
+        if not days:
+            lines.append("- 没有数据")
+            continue
+        for day, counts in days:
+            parts = "，".join(f"{SPAM_KIND_LABELS[k]} {counts.get(k, 0)}" for k in SPAM_KINDS)
+            lines.append(f"- {day[5:]}：消息 {counts.get('total', 0)}，{parts}")
+    lines.append("\n「消息」是机器人收到的全部群消息；群的消息范围是「仅@机器人的消息」时只有 @ 机器人的。"
+                 "同一条消息可能同时算进几类。")
+    return "\n".join(lines)
 
 
 def default_paths() -> tuple:
