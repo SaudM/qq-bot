@@ -1004,8 +1004,9 @@ class GroupAdminQQAdapter(QQAdapter):
             final = isinstance(exc, ga.QQApiError) and exc.code is not None
             dropped = self._ga_wakeups.mark_failed(openid, final=final)
             reason = ga.WAKEUP_FINAL_CODES.get(exc.code) if isinstance(exc, ga.QQApiError) else None
+            extra = f" {reason}" if reason and reason not in str(exc) else ""
             logger.warning("[%s] Wakeup follow-up %s to user=%s failed (%s%s); %s", self._log_tag, wakeup_id,
-                           openid[:8], exc, f" {reason}" if reason else "", "dropped" if dropped else "will retry")
+                           openid[:8], exc, extra, "dropped" if dropped else "will retry")
             return
         self._ga_wakeups.mark_sent(openid, now)
         logger.info("[%s] Wakeup follow-up %s sent: user=%s", self._log_tag, wakeup_id, openid[:8])
