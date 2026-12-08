@@ -47,7 +47,7 @@
 | 机器人在群里 | 群管理员；「主动在群聊内发言」打开 |
 | IP 白名单 | 关闭 |
 | 「移除群成员」 | q.qq.com 上机器人的开关、群主在群设置 → 机器人里的开关，两处都打开（#7 的踢人按钮要用） |
-| 按钮 / Markdown | 能发（发不了时插件会自动改发文字，日志里有 `sending without buttons`） |
+| 按钮 / Markdown | 能发（发不了按钮时，插件会去掉按钮重发同一条消息，仍是 Markdown，日志里有 `sending without buttons`；Markdown 本身发不出去时没有兜底） |
 | `QQ_ALLOW_ALL_USERS` | `true` |
 | `NO_PROXY` | `.qq.com`（本机走代理） |
 | 指令面板 / 私聊菜单 | 已同步：群面板 6 项，私聊菜单 3 项（官方文档 / 官方网址 / 官方社区） |
