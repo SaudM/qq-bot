@@ -50,7 +50,7 @@
 | 按钮 / Markdown | 能发（发不了时插件会自动改发文字，日志里有 `sending without buttons`） |
 | `QQ_ALLOW_ALL_USERS` | `true` |
 | `NO_PROXY` | `.qq.com`（本机走代理） |
-| 指令面板 / 私聊菜单 | 已同步：群面板 6 项，私聊菜单 3 项（官方文档 / 官方网址 / 官方社区） |
+| 指令面板 / 私聊菜单 | 已同步：群面板按群分（#45），售前群 `group-presale`、售后群 `group-aftersale` 各 6 项；私聊菜单 3 项（官方文档 / 官方网址 / 官方社区） |
 | 关键词、拒绝名单、开放审批的群 | 向机器人负责人要，不在仓库里（开放审批的群填 `QQBOT_OPEN_GROUP_OPENIDS`，见 #37） |
 | 知识库检索 `LMU_KB_*` | 负责人本机已开启（`search_test`，1 个知识库）；apikey 和知识库 ID 向负责人要，不在仓库里 |
 
