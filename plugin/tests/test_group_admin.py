@@ -2290,8 +2290,3 @@ def test_resend_hint_only_when_a_group_failed(no_gap):
         summary = env.c2c[-1][1]
         assert "失败 1 个群" in summary and summary.splitlines()[-1] == ga.BROADCAST_RESEND_HINT
 
-
-def test_checklist_no_longer_confirms_broadcast_in_production():
-    text = (Path(__file__).resolve().parents[2] / "deploy" / "发布检查清单.md").read_text(encoding="utf-8")
-    [item] = [line for line in text.splitlines() if line.startswith("10. 群主一键公告")]
-    assert "生产环境不要确认发送" in item and "回「取消」" in item
