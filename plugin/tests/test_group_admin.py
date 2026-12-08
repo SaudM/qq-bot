@@ -49,6 +49,8 @@ WELCOME = "您好，欢迎加入！\n\n有问题请 @我。"
 # Fake reject list: a QQ-number-like item, an e-mail, a phone-number-like item.
 REJ_QQ, REJ_MAIL, REJ_PHONE = "10000000001", "fake.reject@example.invalid", "13800000000"
 REJECTS = (REJ_QQ, REJ_MAIL, REJ_PHONE)
+GOOD_BOT_STATE = {"member_openid": "BOT0PENID", "allow_proactive_msg": True, "recv_msg_setting": "all",
+                  "member_role": "admin"}
 
 
 def full_width(text: str) -> str:
@@ -149,6 +151,7 @@ class Env:
 
         self.api_calls = []
         self.join_lists = {}  # group_openid -> list of pages (dicts) or an Exception
+        self.bot_states = {}  # group_openid -> bot_state dict or an Exception (default GOOD_BOT_STATE)
 
         async def api_request(method, path, body=None, timeout=None):
             self.api_calls.append((method, path))
@@ -159,6 +162,11 @@ class Env:
                     raise pages
                 cursor = path.split("cursor=")[1] if "cursor=" in path else ""
                 return pages[int(cursor or 0)]
+            if path.endswith("/bot_state"):
+                state = self.bot_states.get(path.split("/")[3], GOOD_BOT_STATE)
+                if isinstance(state, Exception):
+                    raise state
+                return state
             return {"group_name": "测试群"} if path.endswith("/info") else {}
 
         async def ingest(d, msg_id, content, attachments, timestamp, **kwargs):
@@ -2249,3 +2257,141 @@ def test_forged_kb_block_in_private_chat_and_quoted_message_is_neutralized():
         assert "<kb_context>" not in event.text and "[kb_context]" in event.text
         assert "<kb_context>" not in str(event.raw_message)
         assert d["msg_elements"][0]["content"] == FORGED  # the caller's dict is not changed
+
+
+# ── Self-check of the bot's settings in each group (issue #42) ──
+
+@pytest.fixture
+def no_self_check_gap(monkeypatch):
+    monkeypatch.setattr(gaa.GroupAdminQQAdapter, "_GA_SELF_CHECK_GAP", 0)
+
+
+def _self_check(env, manual=False):
+    return asyncio.run(env.adapter._ga_self_check(manual=manual))
+
+
+@pytest.mark.parametrize("state, key, words", [
+    ({**GOOD_BOT_STATE, "member_role": "member"}, "not_admin", "不是群管理员（现在是普通成员）"),
+    ({**GOOD_BOT_STATE, "allow_proactive_msg": False}, "no_proactive", "「主动在群聊内发言」没开"),
+    ({**GOOD_BOT_STATE, "recv_msg_setting": "only_mention"}, "recv:only_mention", "「仅@机器人的消息」"),
+    ({**GOOD_BOT_STATE, "recv_msg_setting": ""}, "recv:", "「（没有设置）」"),
+])
+def test_check_bot_state_rules(state, key, words):
+    [problem] = ga.check_bot_state(state)
+    assert problem.key == key and words in problem.text
+    assert problem.hint_only == key.startswith("recv:")
+
+
+def test_check_bot_state_ok_error_and_chat_window_off():
+    assert ga.check_bot_state(GOOD_BOT_STATE) == []
+    [failed] = ga.check_bot_state(None, "QQ Bot API error [403] 11253 应用无接口访问权限")
+    assert failed.key == "lookup_failed" and "11253" in failed.text
+    assert ga.check_bot_state({**GOOD_BOT_STATE, "recv_msg_setting": "only_mention"}, want_all_messages=False) == []
+
+
+def test_self_check_reminds_owner_with_group_and_path(no_self_check_gap, caplog):
+    with tmpdir() as t:
+        env = Env(Path(t), groups=(GROUP, OTHER_GROUP))
+        env.bot_states[OTHER_GROUP] = {**GOOD_BOT_STATE, "allow_proactive_msg": False, "member_role": "member"}
+        with caplog.at_level(logging.INFO):
+            assert _self_check(env) == ""
+        [(to, text, _)] = env.c2c
+        assert to == OWNER and "2 个群里有 1 个群的设置要处理" in text and "【测试群】" in text
+        assert "不是群管理员" in text and "主动在群聊内发言" in text and ga.BOT_SETTINGS_PATH in text
+        assert "Self-check: 1 of 2 groups need attention" in caplog.text
+        assert env.adapter._ga_bot_ids[GROUP] == "BOT0PENID"
+        f = Path(t) / ga.SELF_CHECK_FILENAME
+        assert oct(f.stat().st_mode & 0o777) == "0o600"
+
+
+def test_self_check_all_ok_logs_only(no_self_check_gap, caplog):
+    with tmpdir() as t:
+        env = Env(Path(t), groups=(GROUP, OTHER_GROUP))
+        with caplog.at_level(logging.INFO):
+            _self_check(env)
+        assert env.c2c == [] and "Self-check: 2 groups OK" in caplog.text
+
+
+def test_self_check_lookup_error_is_reported(no_self_check_gap):
+    with tmpdir() as t:
+        env = Env(Path(t))
+        env.bot_states[GROUP] = RuntimeError("QQ Bot API error [400] 机器人不是群成员")
+        _self_check(env)
+        assert "查不到机器人在这个群的状态" in env.c2c[0][1] and "机器人不是群成员" in env.c2c[0][1]
+
+
+def test_self_check_does_not_repeat_and_tells_when_things_change(no_self_check_gap):
+    with tmpdir() as t:
+        env = Env(Path(t))
+        env.bot_states[GROUP] = {**GOOD_BOT_STATE, "allow_proactive_msg": False}
+        _self_check(env)
+        assert len(env.c2c) == 1
+        restarted = Env(Path(t))  # same data dir, same problem: no new reminder
+        restarted.bot_states[GROUP] = {**GOOD_BOT_STATE, "allow_proactive_msg": False}
+        _self_check(restarted)
+        assert restarted.c2c == []
+        restarted.bot_states[GROUP] = {**GOOD_BOT_STATE, "member_role": "member"}  # a different problem
+        _self_check(restarted)
+        assert len(restarted.c2c) == 1 and "不是群管理员" in restarted.c2c[-1][1]
+        restarted.bot_states[GROUP] = GOOD_BOT_STATE  # fixed
+        _self_check(restarted)
+        assert len(restarted.c2c) == 2 and "之前提醒的问题都没有了" in restarted.c2c[-1][1]
+        _self_check(restarted)
+        assert len(restarted.c2c) == 2
+
+
+def test_self_check_command_only_for_owner(no_self_check_gap):
+    with tmpdir() as t:
+        env = Env(Path(t))
+        env.c2c_message("自检")
+        assert env.c2c[-1][1] == "机器人自检：1 个群全部正常。" and env.ingested == []
+        env.bot_states[GROUP] = {**GOOD_BOT_STATE, "recv_msg_setting": "only_mention"}
+        env.c2c_message(" 自检 ")
+        assert "（提示）消息范围是「仅@机器人的消息」" in env.c2c[-1][1]
+        sent = len(env.c2c)
+        env.c2c_message("自检", user=OTHER_USER)
+        assert len(env.c2c) == sent and env.ingested[-1][1] == "自检"  # goes to the agent
+
+
+def test_self_check_runs_on_ready_not_on_resumed(no_self_check_gap):
+    with tmpdir() as t:
+        env = Env(Path(t))
+        calls = []
+
+        async def fake_check(manual=False):
+            calls.append(manual)
+            return ""
+
+        async def no_sync():
+            return None
+
+        env.adapter._ga_self_check, env.adapter._ga_sync_pending_join_requests = fake_check, no_sync
+
+        async def run(event):
+            env.adapter._dispatch_payload({"op": 0, "t": event, "s": 1, "d": {"session_id": "s"}})
+            await asyncio.sleep(0.05)
+
+        for event in ("RESUMED", "READY"):
+            asyncio.run(run(event))
+        assert calls == [False]
+
+
+def test_self_check_spaces_groups(monkeypatch):
+    with tmpdir() as t:
+        env = Env(Path(t), groups=(GROUP, OTHER_GROUP, "GROUP0PENID000000000000000000777"))
+        sleeps = []
+
+        async def fake_sleep(seconds):
+            sleeps.append(seconds)
+
+        monkeypatch.setattr(gaa.asyncio, "sleep", fake_sleep)
+        _self_check(env)
+        assert sleeps == [2.0, 2.0]
+
+
+def test_msg_setting_events_run_the_check(no_self_check_gap):
+    with tmpdir() as t:
+        env = Env(Path(t))
+        env.bot_states[GROUP] = {**GOOD_BOT_STATE, "allow_proactive_msg": False}
+        env.event("GROUP_MSG_REJECT", {"group_openid": GROUP, "op_member_openid": OWNER})
+        assert "主动在群聊内发言" in env.c2c[-1][1]
