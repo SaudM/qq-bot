@@ -2603,3 +2603,284 @@ def test_spam_stats_command_only_for_owner():
         sent = len(env.c2c)
         env.c2c_message("群统计", user=OTHER_USER)
         assert len(env.c2c) == sent and env.ingested[-1][1] == "群统计"
+
+
+# ── Private-chat follow-up via recall messages (issue #48) ──
+
+WAKEUP_YAML = """wakeup_followup:
+  enabled: true
+  delay_hours: 0
+  keywords: ["报错", "401", "断流"]
+"""
+DAY = 86400
+
+
+def _bj(y, mo, d, h, mi=0):
+    """Unix time of a Beijing wall-clock time."""
+    import calendar
+    return calendar.timegm((y, mo, d, h, mi, 0)) - 8 * 3600
+
+
+def _wakeup_env(t, extra=WAKEUP_YAML):
+    env = _buttons_env(t, extra=extra)
+    env.adapter._dm_policy = "pairing"  # every user may talk privately, as with QQ_ALLOW_ALL_USERS=true
+    return env
+
+
+def _wakeup_posts(env):
+    return [c for c in env.http.calls if c["url"].endswith(f"/v2/users/{MEMBER}/messages")]
+
+
+def _queue_and_send(env, question="报错 401 了怎么办", http=None):
+    """MEMBER asks privately; then one follow-up round runs at the task's due time."""
+    env.c2c_message(question, user=MEMBER)
+    task = env.adapter._ga_wakeups.get(MEMBER).get("task")
+    assert task, "a follow-up should be queued"
+    for suffix, answer in (http or {}).items():
+        env.http.by_suffix[suffix] = answer
+    asyncio.run(env.adapter._ga_wakeup_tick(task["due"]))
+    return task
+
+
+def test_wakeup_config_parsing():
+    assert ga.parse_wakeup(None) is None and ga.parse_wakeup({"enabled": False, "keywords": ["x"]}) is None
+    rules = ga.parse_wakeup({"enabled": True, "keywords": ["报错", "Error"], "delay_hours": 1.5})
+    assert rules.keywords == ("报错", "error") and rules.delay_seconds == 5400
+    assert ga.parse_wakeup({"enabled": True, "keywords": ["x"]}).delay_seconds == DAY
+    for bad in ({"enabled": True}, {"enabled": True, "keywords": ["x"], "delay_hours": "soon"},
+                {"enabled": True, "keywords": ["x"], "delay_hours": 24 * 30}, ["x"]):
+        with pytest.raises(ValueError):
+            ga.parse_wakeup(bad)
+    assert ga.wakeup_matches("Claude 报错 ERROR", rules) and ga.wakeup_matches("ＥＲＲＯＲ", rules)
+    assert not ga.wakeup_matches("怎么开通", rules) and not ga.wakeup_matches("/报错", rules)
+    assert not ga.wakeup_matches("报错", None)
+
+
+def test_wakeup_config_in_log_and_bad_section_only_turns_it_off(caplog):
+    with tmpdir() as t, caplog.at_level(logging.INFO):
+        env = _wakeup_env(t)
+        assert env.adapter._ga_config().wakeup is not None and env.adapter._ga_config().active
+        assert any("wakeup_followup=on" in r.getMessage() for r in caplog.records)
+    with tmpdir() as t, caplog.at_level(logging.WARNING):
+        env = _wakeup_env(t, extra="wakeup_followup:\n  enabled: true\n")
+        cfg = env.adapter._ga_config()
+        assert cfg.wakeup is None and cfg.active  # review and welcome keep working
+        assert any("wakeup_followup ignored" in r.getMessage() for r in caplog.records)
+
+
+def test_wakeup_period_and_send_window_in_beijing_time():
+    asked = _bj(2026, 12, 8, 23, 30)
+    assert ga.wakeup_period(asked, _bj(2026, 12, 8, 23, 59)) == 0
+    assert ga.wakeup_period(asked, _bj(2026, 12, 9, 0, 1)) == 1  # next Beijing day, 31 minutes later
+    assert ga.wakeup_period(asked, _bj(2026, 12, 10, 12)) == 1
+    assert ga.wakeup_period(asked, _bj(2026, 12, 11, 12)) == 2
+    assert ga.wakeup_period(asked, _bj(2026, 12, 15, 12)) == 3
+    assert ga.wakeup_period(asked, _bj(2027, 1, 7, 12)) == 3
+    assert ga.wakeup_period(asked, _bj(2027, 1, 8, 12)) is None
+    assert ga.wakeup_period(asked, asked - DAY) is None
+    assert ga.in_send_window(_bj(2026, 12, 8, 9)) and ga.in_send_window(_bj(2026, 12, 8, 20, 59))
+    assert not ga.in_send_window(_bj(2026, 12, 8, 21)) and not ga.in_send_window(_bj(2026, 12, 8, 8, 59))
+    assert ga.next_send_time(_bj(2026, 12, 8, 15)) == _bj(2026, 12, 8, 15)
+    assert ga.next_send_time(_bj(2026, 12, 8, 3)) == _bj(2026, 12, 8, 9)
+    assert ga.next_send_time(_bj(2026, 12, 8, 22)) == _bj(2026, 12, 9, 9)
+
+
+def test_wakeup_store_one_per_period_survives_restart_and_file_is_private():
+    with tmpdir() as t:
+        path = Path(t) / ga.WAKEUP_FILENAME
+        store = ga.WakeupStore(path)
+        asked = _bj(2026, 12, 8, 22)
+        wakeup_id = store.schedule(MEMBER, "报错 401", asked, DAY)
+        task = store.get(MEMBER)["task"]
+        assert task["id"] == wakeup_id and task["due"] == _bj(2026, 12, 9, 22) + 11 * 3600  # 12-10 09:00
+        assert store.due(task["due"] - 60) == []  # not due yet
+        assert oct(path.stat().st_mode & 0o777) == "0o600"
+        store = ga.WakeupStore(path)  # restart: the queue comes back from the file
+        [(openid, again)] = store.due(task["due"])
+        assert openid == MEMBER and again["id"] == wakeup_id
+        store.mark_sent(MEMBER, task["due"])
+        assert store.due(task["due"] + 60) == [] and store.get(MEMBER)["used"]["periods"] == [1]
+        store.schedule(MEMBER, "又报错", asked, 0)  # same anchor: period 1 is used up
+        entry = store.get(MEMBER)
+        assert store.due(_bj(2026, 12, 10, 10)) == []
+        assert [o for o, _ in store.due(_bj(2026, 12, 11, 10))] == [MEMBER]  # period 2 is free
+        assert entry["sent"]["id"] == wakeup_id  # the sent one still waits for a click
+
+
+def test_wakeup_store_opt_out_prune_and_failures():
+    with tmpdir() as t:
+        store = ga.WakeupStore(Path(t) / ga.WAKEUP_FILENAME)
+        now = _bj(2026, 12, 8, 10)
+        store.schedule(MEMBER, "报错", now, 0)
+        store.opt_out(MEMBER)
+        assert store.due(now) == [] and store.schedule(MEMBER, "报错", now, 0) is None
+        store.opt_in(MEMBER)
+        assert store.schedule(MEMBER, "报错", now, 0)
+        assert not store.mark_failed(MEMBER, final=False) and not store.mark_failed(MEMBER, final=False)
+        assert store.mark_failed(MEMBER, final=False) and not store.has_followup(MEMBER)  # 3rd try: dropped
+        store.schedule(OTHER_USER, "报错", now, 0)
+        assert store.mark_failed(OTHER_USER, final=True) and not store.has_followup(OTHER_USER)
+        store.schedule(MEMBER, "报错", now, 0)
+        store.prune(now + 31 * DAY)  # QQ no longer allows it
+        assert store.get(MEMBER) == {}
+
+
+def test_private_error_question_queues_a_follow_up_and_is_still_answered(caplog):
+    with tmpdir() as t, caplog.at_level(logging.INFO):
+        env = _wakeup_env(t)
+        env.c2c_message("怎么开通？", user=MEMBER)
+        assert not env.adapter._ga_wakeups.has_followup(MEMBER)
+        env.c2c_message("报错 401 了怎么办", user=MEMBER)
+        assert env.adapter._ga_wakeups.has_followup(MEMBER)
+        assert [m[1] for m in env.ingested] == ["怎么开通？", "报错 401 了怎么办"]  # both reach the agent
+        queued = [r.getMessage() for r in caplog.records if "Wakeup follow-up" in r.getMessage()]
+        assert queued and MEMBER[:8] in queued[0] and MEMBER not in queued[0] and "401" not in queued[0]
+
+
+def test_follow_up_is_a_recall_message_with_buttons_sent_once(caplog):
+    with tmpdir() as t, caplog.at_level(logging.INFO):
+        env = _wakeup_env(t)
+        task = _queue_and_send(env)
+        [post] = _wakeup_posts(env)
+        body = post["json"]
+        assert body["is_wakeup"] is True and "msg_id" not in body and "event_id" not in body
+        assert "上次你问的「报错 401 了怎么办」解决了吗" in body["markdown"]["content"]
+        [row] = body["keyboard"]["content"]["rows"]
+        assert [b["action"]["data"] for b in row["buttons"]] == [f"wk:ok:{task['id']}", f"wk:no:{task['id']}"]
+        assert all(b["action"]["permission"] == {"type": 2} for b in row["buttons"])
+        asyncio.run(env.adapter._ga_wakeup_tick(task["due"] + 3600))  # next round: nothing more
+        assert len(_wakeup_posts(env)) == 1
+        assert any(f"Wakeup follow-up {task['id']} sent: user={MEMBER[:8]}" in r.getMessage()
+                   for r in caplog.records)
+
+
+@pytest.mark.parametrize("code", [40034122, 40034123])
+def test_period_used_up_or_unsupported_is_logged_and_not_retried(caplog, code):
+    with tmpdir() as t, caplog.at_level(logging.WARNING):
+        env = _wakeup_env(t)
+        task = _queue_and_send(env, http={"/messages": (400, {"code": code, "message": "x"})})
+        assert len(_wakeup_posts(env)) == 1  # no second try without buttons either
+        asyncio.run(env.adapter._ga_wakeup_tick(task["due"] + 120))
+        assert len(_wakeup_posts(env)) == 1 and not env.adapter._ga_wakeups.has_followup(MEMBER)
+        assert any(ga.WAKEUP_FINAL_CODES[code] in r.getMessage() and "dropped" in r.getMessage()
+                   for r in caplog.records)
+
+
+def test_buttons_refused_resend_plain_and_network_errors_retry_three_times():
+    with tmpdir() as t:
+        env = _wakeup_env(t)
+        _queue_and_send(env, http={"/messages": (400, {"code": 40054013, "message": "用户拒收"})})
+        posts = _wakeup_posts(env)
+        assert len(posts) == 2 and "keyboard" not in posts[1]["json"] and posts[1]["json"]["is_wakeup"]
+        assert "回复「已解决」或「还没解决」" in posts[1]["json"]["markdown"]["content"]
+        assert not env.adapter._ga_wakeups.has_followup(MEMBER)  # a QQ error code is final
+    with tmpdir() as t:
+        env = _wakeup_env(t)
+        task = _queue_and_send(env, http={"/messages": (502, {})})
+        for n in (1, 2):
+            asyncio.run(env.adapter._ga_wakeup_tick(task["due"] + 60 * n))
+        assert len(_wakeup_posts(env)) == 6 and not env.adapter._ga_wakeups.has_followup(MEMBER)
+
+
+def test_disabled_feature_queues_and_sends_nothing():
+    with tmpdir() as t:
+        env = _wakeup_env(t, extra="")
+        env.c2c_message("报错 401 了怎么办", user=MEMBER)
+        assert not env.adapter._ga_wakeups.has_followup(MEMBER) and len(env.ingested) == 1
+
+
+def test_disabled_feature_writes_and_intercepts_nothing(monkeypatch):
+    with tmpdir() as t:
+        env = _wakeup_env(t)
+        env.c2c_message("报错 401 了怎么办", user=MEMBER)  # queued while it was on
+        assert env.adapter._ga_wakeups.has_followup(MEMBER)
+        off = _wakeup_env(t, extra="")  # restarted with the feature off, same data dir
+        wakeup_file = Path(t) / ga.WAKEUP_FILENAME
+        before = wakeup_file.read_bytes() if wakeup_file.exists() else None
+        off.event("C2C_MSG_REJECT", {"openid": OTHER_USER, "timestamp": 1})
+        ingested = len(off.ingested)
+        off.c2c_message("不用了，谢谢", user=MEMBER)  # goes to the agent, not swallowed by the old follow-up
+        assert len(off.ingested) == ingested + 1 and off.c2c == []
+        ticks = []
+
+        async def no_sleep(_seconds):
+            ticks.append(1)
+            if len(ticks) > 2:
+                raise asyncio.CancelledError
+
+        monkeypatch.setattr(gaa.asyncio, "sleep", no_sleep)
+        with pytest.raises(asyncio.CancelledError):
+            asyncio.run(off.adapter._ga_wakeup_loop())
+        after = wakeup_file.read_bytes() if wakeup_file.exists() else None
+        assert after == before and _wakeup_posts(off) == []
+
+
+def test_proactive_messages_off_event_and_stop_word_end_follow_ups():
+    with tmpdir() as t:
+        env = _wakeup_env(t)
+        env.c2c_message("报错 401", user=MEMBER)
+        env.event("C2C_MSG_REJECT", {"openid": MEMBER, "timestamp": 1})
+        asyncio.run(env.adapter._ga_wakeup_tick(time.time() + 2 * DAY))
+        assert _wakeup_posts(env) == []
+        env.event("C2C_MSG_RECEIVE", {"openid": MEMBER, "timestamp": 2})
+        env.c2c_message("又报错了", user=MEMBER)
+        assert env.adapter._ga_wakeups.has_followup(MEMBER)
+        ingested = len(env.ingested)
+        env.c2c_message("不用了，谢谢", user=MEMBER)
+        assert len(env.ingested) == ingested and env.c2c[-1][:2] == (MEMBER, ga.WAKEUP_STOP_REPLY)
+        env.c2c_message("报错 401", user=MEMBER)
+        assert not env.adapter._ga_wakeups.has_followup(MEMBER)
+
+
+def test_stop_word_without_a_follow_up_goes_to_the_agent():
+    with tmpdir() as t:
+        env = _wakeup_env(t)
+        env.c2c_message("不用了", user=MEMBER)
+        assert env.ingested[-1][1] == "不用了" and env.c2c == []
+
+
+def test_resolved_click_thanks_the_user_and_writes_a_row():
+    with tmpdir() as t:
+        env = _wakeup_env(t)
+        task = _queue_and_send(env)
+        env.c2c.clear()
+        iid = _click(env, f"wk:ok:{task['id']}", operator=MEMBER)
+        assert env.acks == [(iid, 0)] and env.c2c == []
+        [(path, body)] = env.posts
+        assert path == f"/v2/users/{MEMBER}/messages" and body["event_id"].startswith("INTERACTION_CREATE:")
+        assert ga.WAKEUP_RESOLVED_REPLY in body["markdown"]["content"]
+        [row] = _feedback_rows(env)
+        assert row["status"] == "wakeup_resolved" and row["scene"] == "c2c" and "question" not in row
+        _click(env, f"wk:no:{task['id']}", operator=MEMBER)  # the other button afterwards: expired
+        assert ga.WAKEUP_EXPIRED_REPLY in env.posts[-1][1]["markdown"]["content"] and env.c2c == []
+
+
+def test_not_resolved_click_sends_the_owner_a_ticket_and_tells_the_user_where_to_go():
+    with tmpdir() as t:
+        env = _wakeup_env(t)
+        task = _queue_and_send(env, question=f"报错 401，我的 key 是 {KEY}")
+        env.c2c.clear()
+        _click(env, f"wk:no:{task['id']}", operator=MEMBER)
+        [(to, ticket, _)] = env.c2c
+        assert to == OWNER and "私聊回访：还没解决" in ticket and f"openid 前 8 位 {MEMBER[:8]}" in ticket
+        assert "报错 401" in ticket and KEY not in ticket and "sk-***" in ticket
+        assert ("GET", f"/v2/users/{MEMBER}/info") in env.api_calls
+        assert ga.WAKEUP_HUMAN_REPLY in env.posts[-1][1]["markdown"]["content"]
+        assert [r["status"] for r in _feedback_rows(env)] == ["wakeup_escalated"]
+
+
+def test_typed_answer_works_like_the_button_and_strangers_or_group_clicks_get_nothing():
+    with tmpdir() as t:
+        env = _wakeup_env(t)
+        task = _queue_and_send(env)
+        _click(env, f"wk:no:{task['id']}", operator=OTHER_USER)  # someone else's private chat
+        assert env.adapter._ga_wakeups.get(MEMBER).get("sent")
+        iid = _click(env, f"wk:no:{task['id']}", operator=MEMBER, scene_code=1)  # a group click
+        assert env.acks[-1] == (iid, 4) and env.adapter._ga_wakeups.get(MEMBER).get("sent")
+        env.c2c.clear()
+        ingested = len(env.ingested)
+        env.c2c_message("还没解决", user=MEMBER)
+        assert len(env.ingested) == ingested
+        assert [c[0] for c in env.c2c] == [OWNER, MEMBER] and env.c2c[1][1] == ga.WAKEUP_HUMAN_REPLY
+        env.c2c_message("还没解决", user=MEMBER)  # nothing open any more: the agent answers
+        assert len(env.ingested) == ingested + 1

@@ -11,8 +11,9 @@ adapter unchanged. Hooks used, none of which copy bundled logic:
   (issue #13) before the agent sees them;
 - ``_ga_group_turn`` / ``_handle_c2c_message``: append LMU knowledge-base snippets (``<kb_context>``,
   issue #16) to the end of a question when ``LMU_KB_*`` is configured; the persona is untouched;
-- ``_on_interaction``: take clicks on the owner notice's 通过 / 拒绝 buttons (``ga:...`` data); every
-  other click goes to the bundled handler unchanged.
+- ``_on_interaction``: take clicks on the owner notice's 通过 / 拒绝 buttons (``ga:...`` data) and on a
+  private follow-up's 已解决 / 还没解决 (``wk:...``, issue #48); every other click goes to the bundled
+  handler unchanged.
 """
 
 from __future__ import annotations
@@ -81,6 +82,8 @@ class GroupAdminQQAdapter(QQAdapter):
         # a group admin turned the bot's messages off / on in its profile page: check the settings again
         "GROUP_MSG_REJECT": "_ga_on_msg_setting_change",
         "GROUP_MSG_RECEIVE": "_ga_on_msg_setting_change",
+        "C2C_MSG_REJECT": "_ga_on_c2c_reject",  # the user turned the bot's proactive messages off (#48)
+        "C2C_MSG_RECEIVE": "_ga_on_c2c_receive",
     }
 
     def __init__(self, config, *, ga_config_path: Optional[Path] = None,
@@ -98,6 +101,8 @@ class GroupAdminQQAdapter(QQAdapter):
         self._ga_self_check_lock = asyncio.Lock()
         self._ga_spam_stats = ga.SpamStats(Path(ga_pending_path or default_pending).parent / ga.SPAM_STATS_FILENAME)
         self._ga_joined: dict = {}  # (group, member) -> join time, memory only (issue #46)
+        self._ga_wakeups = ga.WakeupStore(Path(ga_pending_path or default_pending).parent / ga.WAKEUP_FILENAME)
+        self._ga_wakeup_loop_started = False
         self._ga_draft: Optional[ga.BroadcastDraft] = None  # the owner's broadcast waiting for 确认发送
         self._ga_group_names: dict[str, str] = {}
         self._ga_tasks: set = set()
@@ -149,6 +154,7 @@ class GroupAdminQQAdapter(QQAdapter):
         elif event_type in ("READY", "RESUMED"):
             if event_type == "READY":  # a new session; RESUMED continues the old one (issue #42)
                 self._ga_spawn(self._ga_self_check())
+            self._ga_start_wakeup_loop()  # private follow-ups (issue #48), started once
             if not self._ga_sync_running:
                 # Requests filed while we were offline are not pushed again; fetch them (issue #3).
                 self._ga_sync_running = True
@@ -398,6 +404,8 @@ class GroupAdminQQAdapter(QQAdapter):
             await self._ga_reply_owner(user_openid, await self._ga_spam_stats_reply(), msg_id)
             return
         if is_owner and await self._ga_broadcast_step(cfg, content, user_openid, msg_id):
+            return
+        if await self._ga_wakeup_intake(cfg, user_openid, content, msg_id):
             return
         if content and not content.lstrip().startswith("/") and self._kb.enabled \
                 and user_openid and self._is_dm_intake_allowed(user_openid):
@@ -869,6 +877,9 @@ class GroupAdminQQAdapter(QQAdapter):
         if event is not None and event.button_data.startswith(ga.FEEDBACK_PREFIX):
             await self._ga_on_feedback_click(d, event)
             return
+        if event is not None and event.button_data.startswith(ga.WAKEUP_PREFIX):
+            await self._ga_on_wakeup_click(d, event)
+            return
         if event is None or not event.button_data.startswith(ga.BUTTON_PREFIX):
             await super()._on_interaction(d)
             return
@@ -1024,6 +1035,199 @@ class GroupAdminQQAdapter(QQAdapter):
         return f"已踢出并拉黑 {number}：{who}"
 
     # ── REST helpers ──
+
+    # ── Private-chat follow-up (issue #48) ──
+
+    _GA_WAKEUP_TICK_SECONDS = 60
+    _GA_WAKEUP_PRUNE_SECONDS = 3600
+
+    async def _ga_wakeup_intake(self, cfg: ga.GroupAdminConfig, openid: str, content: str, msg_id: str) -> bool:
+        """Every private message from an allowed user: move the recall anchor; take "不用了" and a
+        typed "已解决 / 还没解决" for a follow-up of theirs (True = handled, the agent does not see it);
+        queue a follow-up when the question matches ``wakeup_followup.keywords``. Never raises."""
+        try:
+            # Off: nothing is recorded or intercepted, even for follow-ups left from when it was on.
+            if cfg.wakeup is None or not openid or not self._is_dm_intake_allowed(openid):
+                return False
+            now = time.time()
+            store = self._ga_wakeups
+            store.touch(openid, now)
+            if store.has_followup(openid):
+                if ga.is_wakeup_stop(content):
+                    store.opt_out(openid)
+                    logger.info("[%s] Wakeup: user=%s asked for no more follow-ups", self._log_tag, openid[:8])
+                    await self._send_c2c_text(openid, ga.WAKEUP_STOP_REPLY, reply_to=msg_id)
+                    return True
+                kind = ga.wakeup_text_answer(content)
+                record = store.take_sent(openid, None, now) if kind else None
+                if record is not None:
+                    await self._ga_wakeup_answer(cfg, openid, kind, record, msg_id=msg_id)
+                    return True
+            if cfg.wakeup is not None and ga.wakeup_matches(content, cfg.wakeup):
+                wakeup_id = store.schedule(openid, content, now, cfg.wakeup.delay_seconds)
+                if wakeup_id:
+                    due = store.get(openid).get("task", {}).get("due") or now
+                    logger.info("[%s] Wakeup follow-up %s queued: user=%s due=%s (Beijing)", self._log_tag,
+                                wakeup_id, openid[:8], time.strftime("%m-%d %H:%M", time.gmtime(due + 8 * 3600)))
+        except Exception:
+            logger.exception("[%s] Wakeup follow-up intake failed; message handled normally", self._log_tag)
+        return False
+
+    def _ga_start_wakeup_loop(self) -> None:
+        if not self._ga_wakeup_loop_started:
+            self._ga_wakeup_loop_started = True
+            self._ga_spawn(self._ga_wakeup_loop())
+
+    async def _ga_wakeup_loop(self) -> None:
+        """Every minute: send the follow-ups that are due. Runs for the adapter's lifetime; the queue
+        lives in the JSON file, so a restart picks it up again."""
+        last_prune = 0.0
+        while True:
+            await asyncio.sleep(self._GA_WAKEUP_TICK_SECONDS)
+            try:
+                if self._ga_config().wakeup is None:  # off: no rounds, no file writes
+                    continue
+                now = time.time()
+                if now - last_prune >= self._GA_WAKEUP_PRUNE_SECONDS:
+                    self._ga_wakeups.prune(now)
+                    last_prune = now
+                await self._ga_wakeup_tick(now)
+            except asyncio.CancelledError:
+                raise
+            except Exception:
+                logger.exception("[%s] Wakeup follow-up round failed", self._log_tag)
+
+    async def _ga_wakeup_tick(self, now: float) -> None:
+        if self._ga_config().wakeup is None:
+            return
+        for n, (openid, task) in enumerate(self._ga_wakeups.due(now)):
+            if n:
+                await asyncio.sleep(0.5)
+            await self._ga_send_wakeup(openid, task, now)
+
+    async def _ga_send_wakeup(self, openid: str, task: dict, now: float) -> None:
+        """POST one recall message (``is_wakeup``) with [已解决] [还没解决]; without the buttons if QQ
+        refuses them. A QQ error (e.g. 40034122 period used up, 40034123 not supported, 40054013 the
+        user refuses messages) drops the task; network errors are retried on later rounds."""
+        wakeup_id = str(task.get("id") or "")
+        text = ga.format_wakeup_message(str(task.get("question") or ""))
+        body = self._build_text_body(text)
+        body["is_wakeup"] = True
+        try:
+            try:
+                await self._ga_post_c2c_message(openid, {
+                    **body, "keyboard": _Keyboard({"content": {"rows": ga.wakeup_keyboard_rows(wakeup_id)}}).to_dict()})
+            except ga.QQApiError as exc:
+                if exc.code in ga.WAKEUP_FINAL_CODES:
+                    raise
+                logger.warning("[%s] Wakeup follow-up %s with buttons failed (%s); sending without buttons",
+                               self._log_tag, wakeup_id, exc)
+                await self._ga_post_c2c_message(openid, {
+                    **self._build_text_body(text + "\n回复「已解决」或「还没解决」即可。"), "is_wakeup": True})
+        except Exception as exc:
+            final = isinstance(exc, ga.QQApiError) and exc.code is not None
+            dropped = self._ga_wakeups.mark_failed(openid, final=final)
+            reason = ga.WAKEUP_FINAL_CODES.get(exc.code) if isinstance(exc, ga.QQApiError) else None
+            extra = f" {reason}" if reason and reason not in str(exc) else ""
+            logger.warning("[%s] Wakeup follow-up %s to user=%s failed (%s%s); %s", self._log_tag, wakeup_id,
+                           openid[:8], exc, extra, "dropped" if dropped else "will retry")
+            return
+        self._ga_wakeups.mark_sent(openid, now)
+        logger.info("[%s] Wakeup follow-up %s sent: user=%s", self._log_tag, wakeup_id, openid[:8])
+
+    async def _ga_post_c2c_message(self, openid: str, body: dict) -> dict:
+        """POST /v2/users/{openid}/messages; HTTP >= 400 or a non-zero ``code`` raises ``ga.QQApiError``
+        with QQ's code (the bundled ``_api_request`` keeps only the message text)."""
+        client = self._require_http_client()
+        resp = await client.post(f"{API_BASE}/v2/users/{quote(openid, safe='')}/messages",
+                                 headers=await self._auth_headers(), json=body, timeout=DEFAULT_API_TIMEOUT)
+        try:
+            data = resp.json()
+        except Exception:
+            data = None
+        if not isinstance(data, dict):
+            data = {}
+        code = data.get("code") or data.get("err_code")
+        if resp.status_code >= 400 or code:
+            detail = data.get("message") or ("" if data else (getattr(resp, "text", "") or "")[:200])
+            raise ga.QQApiError(f"HTTP {resp.status_code}: {detail}", code=code)
+        return data
+
+    async def _ga_on_wakeup_click(self, d: dict, event) -> None:
+        """[✅ 已解决] / [🙋 还没解决] under a follow-up. Only the user it was sent to (C2C)."""
+        if not event.id or self._dedup.is_duplicate(f"group-admin-click:{event.id}"):
+            return
+        parsed = ga.parse_wakeup_data(event.button_data)
+        operator = str(event.operator_openid or "")
+        allowed = parsed is not None and event.scene == "c2c" and bool(operator)
+        try:
+            await self._acknowledge_interaction(event.id, INTERACTION_OK if allowed else INTERACTION_NO_PERMISSION)
+        except Exception as exc:
+            logger.warning("[%s] Failed to ACK interaction %s: %s", self._log_tag, event.id, exc)
+        if not allowed:
+            logger.warning("[%s] Wakeup click refused: scene=%s data=%r", self._log_tag, event.scene,
+                           event.button_data)
+            return
+        kind, wakeup_id = parsed
+        event_id = str(d.get("_ga_event_id") or "")
+        record = self._ga_wakeups.take_sent(operator, wakeup_id, time.time())
+        if record is None:
+            logger.info("[%s] Wakeup click on unknown or expired follow-up %s", self._log_tag, wakeup_id)
+            await self._ga_reply_to_click(operator, event_id, ga.WAKEUP_EXPIRED_REPLY)
+            return
+        await self._ga_wakeup_answer(self._ga_config(), operator, kind, record, event_id=event_id)
+
+    async def _ga_wakeup_answer(self, cfg: ga.GroupAdminConfig, openid: str, kind: str, record: dict, *,
+                                event_id: str = "", msg_id: str = "") -> None:
+        now = time.time()
+        row = {"ts": time.strftime("%Y-%m-%dT%H:%M:%S%z", time.localtime(now)), "scene": "c2c",
+               "wakeup_id": record.get("id"), "question_len": len(str(record.get("question") or ""))}
+        if kind == "ok":
+            ga.append_feedback(self._ga_feedback_path, {**row, "status": "wakeup_resolved"})
+            logger.info("[%s] Wakeup follow-up %s: resolved", self._log_tag, record.get("id"))
+            reply = ga.WAKEUP_RESOLVED_REPLY
+        else:
+            ga.append_feedback(self._ga_feedback_path, {**row, "status": "wakeup_escalated",
+                                                        "question": record.get("question")})
+            ticket = ga.format_wakeup_ticket(record, await self._ga_user_name(openid), openid)
+            try:
+                if not cfg.owner_openid:
+                    raise RuntimeError("no owner_openid configured")
+                await self._send_c2c_text(cfg.owner_openid, ticket)
+                logger.info("[%s] Wakeup follow-up %s: not resolved, ticket sent to the owner", self._log_tag,
+                            record.get("id"))
+            except Exception as exc:
+                logger.warning("[%s] Could not send wakeup ticket %s to the owner: %s", self._log_tag,
+                               record.get("id"), exc)
+            reply = ga.WAKEUP_HUMAN_REPLY
+        if event_id or not msg_id:
+            await self._ga_reply_to_click(openid, event_id, reply)
+        else:
+            try:
+                await self._send_c2c_text(openid, reply, reply_to=msg_id)
+            except Exception as exc:
+                logger.warning("[%s] Could not answer user=%s about follow-up: %s", self._log_tag, openid[:8], exc)
+
+    async def _ga_user_name(self, openid: str) -> str:
+        """``username`` from GET /v2/users/{openid}/info, or "" (the ticket then shows the openid prefix)."""
+        try:
+            data = await self._api_request("GET", f"/v2/users/{quote(openid, safe='')}/info")
+            return str((data or {}).get("username") or "")
+        except Exception as exc:
+            logger.info("[%s] User info lookup for %s failed: %s", self._log_tag, openid[:8], exc)
+            return ""
+
+    async def _ga_on_c2c_reject(self, d: dict) -> None:
+        openid = str(d.get("openid") or "")
+        if openid and self._ga_config().wakeup is not None:  # off: do not keep anyone's openid
+            self._ga_wakeups.opt_out(openid)
+            logger.info("[%s] Wakeup: user=%s turned proactive messages off; no follow-ups", self._log_tag, openid[:8])
+
+    async def _ga_on_c2c_receive(self, d: dict) -> None:
+        openid = str(d.get("openid") or "")
+        if openid and self._ga_config().wakeup is not None:
+            self._ga_wakeups.opt_in(openid)
+            logger.info("[%s] Wakeup: user=%s turned proactive messages on", self._log_tag, openid[:8])
 
     async def _ga_post_group_api(self, group_openid: str, suffix: str, body: dict) -> dict:
         """POST /v2/groups/{group}/{suffix}; returns the JSON body. HTTP >= 400, or a non-zero
