@@ -710,9 +710,11 @@ class GroupAdminQQAdapter(QQAdapter):
 
     async def _ga_send_broadcast(self, cfg: ga.GroupAdminConfig, draft: ga.BroadcastDraft) -> str:
         """Active message to every configured group, ``BROADCAST_GAP_SECONDS`` apart; returns the
-        summary for the owner. A group's @全体成员 quota is only used up by a successful send."""
+        summary for the owner. A group's @全体成员 quota is only used up by a successful send; failing
+        to record it is logged and reported, and never stops the remaining groups (issue #44)."""
         text = ga.broadcast_text(draft.body, draft.at_all)
         results = []
+        quota_unsaved = False
         for index, group_openid in enumerate(sorted(cfg.groups)):
             if index:
                 await asyncio.sleep(ga.BROADCAST_GAP_SECONDS)
@@ -725,12 +727,17 @@ class GroupAdminQQAdapter(QQAdapter):
                                group_openid, exc)
             else:
                 if draft.at_all:
-                    self._ga_at_all.mark(group_openid, time.time())
+                    try:
+                        self._ga_at_all.mark(group_openid, time.time())
+                    except Exception as exc:
+                        quota_unsaved = True
+                        logger.warning("[%s] Broadcast %s: could not record @all use for group_openid=%s: %s",
+                                       self._log_tag, draft.code, group_openid, exc)
             results.append((await self._ga_group_label(group_openid), error))
         failed = sum(1 for _label, err in results if err)
         logger.info("[%s] Broadcast %s sent: at_all=%s ok=%d failed=%d", self._log_tag, draft.code, draft.at_all,
                     len(results) - failed, failed)
-        return ga.format_broadcast_result(draft.at_all, results)
+        return ga.format_broadcast_result(draft.at_all, results, quota_unsaved)
 
     async def _ga_reply_owner(self, owner: str, text: str, msg_id: str) -> None:
         try:
