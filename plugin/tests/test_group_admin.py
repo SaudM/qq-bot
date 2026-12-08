@@ -2789,6 +2789,32 @@ def test_disabled_feature_queues_and_sends_nothing():
         assert not env.adapter._ga_wakeups.has_followup(MEMBER) and len(env.ingested) == 1
 
 
+def test_disabled_feature_writes_and_intercepts_nothing(monkeypatch):
+    with tmpdir() as t:
+        env = _wakeup_env(t)
+        env.c2c_message("报错 401 了怎么办", user=MEMBER)  # queued while it was on
+        assert env.adapter._ga_wakeups.has_followup(MEMBER)
+        off = _wakeup_env(t, extra="")  # restarted with the feature off, same data dir
+        wakeup_file = Path(t) / ga.WAKEUP_FILENAME
+        before = wakeup_file.read_bytes() if wakeup_file.exists() else None
+        off.event("C2C_MSG_REJECT", {"openid": OTHER_USER, "timestamp": 1})
+        ingested = len(off.ingested)
+        off.c2c_message("不用了，谢谢", user=MEMBER)  # goes to the agent, not swallowed by the old follow-up
+        assert len(off.ingested) == ingested + 1 and off.c2c == []
+        ticks = []
+
+        async def no_sleep(_seconds):
+            ticks.append(1)
+            if len(ticks) > 2:
+                raise asyncio.CancelledError
+
+        monkeypatch.setattr(gaa.asyncio, "sleep", no_sleep)
+        with pytest.raises(asyncio.CancelledError):
+            asyncio.run(off.adapter._ga_wakeup_loop())
+        after = wakeup_file.read_bytes() if wakeup_file.exists() else None
+        assert after == before and _wakeup_posts(off) == []
+
+
 def test_proactive_messages_off_event_and_stop_word_end_follow_ups():
     with tmpdir() as t:
         env = _wakeup_env(t)

@@ -1046,7 +1046,8 @@ class GroupAdminQQAdapter(QQAdapter):
         typed "已解决 / 还没解决" for a follow-up of theirs (True = handled, the agent does not see it);
         queue a follow-up when the question matches ``wakeup_followup.keywords``. Never raises."""
         try:
-            if not openid or not self._is_dm_intake_allowed(openid):
+            # Off: nothing is recorded or intercepted, even for follow-ups left from when it was on.
+            if cfg.wakeup is None or not openid or not self._is_dm_intake_allowed(openid):
                 return False
             now = time.time()
             store = self._ga_wakeups
@@ -1084,6 +1085,8 @@ class GroupAdminQQAdapter(QQAdapter):
         while True:
             await asyncio.sleep(self._GA_WAKEUP_TICK_SECONDS)
             try:
+                if self._ga_config().wakeup is None:  # off: no rounds, no file writes
+                    continue
                 now = time.time()
                 if now - last_prune >= self._GA_WAKEUP_PRUNE_SECONDS:
                     self._ga_wakeups.prune(now)
@@ -1216,13 +1219,13 @@ class GroupAdminQQAdapter(QQAdapter):
 
     async def _ga_on_c2c_reject(self, d: dict) -> None:
         openid = str(d.get("openid") or "")
-        if openid:
+        if openid and self._ga_config().wakeup is not None:  # off: do not keep anyone's openid
             self._ga_wakeups.opt_out(openid)
             logger.info("[%s] Wakeup: user=%s turned proactive messages off; no follow-ups", self._log_tag, openid[:8])
 
     async def _ga_on_c2c_receive(self, d: dict) -> None:
         openid = str(d.get("openid") or "")
-        if openid:
+        if openid and self._ga_config().wakeup is not None:
             self._ga_wakeups.opt_in(openid)
             logger.info("[%s] Wakeup: user=%s turned proactive messages on", self._log_tag, openid[:8])
 
