@@ -67,27 +67,34 @@ class FakeQQ:
             return 200, {"menu": self.menu}
         if method == "GET" and path.startswith("/v2/panels?"):
             scope = path.split("scope=")[1].split("&")[0]
-            return 200, {"records": [r for r in self.panels if r["scope"] == scope], "is_end": True}
+            listed = [{k: v for k, v in r.items() if k != "group_openids"} for r in self.panels if r["scope"] == scope]
+            return 200, {"records": listed, "is_end": True}  # the list call has no group_openids
+        if method == "GET" and path.startswith("/v2/panels/"):
+            [record] = [r for r in self.panels if r["panel_id"] == path.rsplit("/", 1)[1]]
+            return 200, record
         return 200, {}
 
     def writes(self):
         return [(m, p) for m, p, _ in self.calls if m != "GET"]
 
 
-def run(tmp_path, fake, *args, config=CONFIG):
+def run(tmp_path, fake, *args, config=CONFIG, env_extra=""):
     cfg = tmp_path / "qq_menus.yaml"
     cfg.write_text(config, encoding="utf-8")
     env = tmp_path / ".env"
-    env.write_text(f"QQ_APP_ID=1\nQQ_CLIENT_SECRET={SECRET}\n", encoding="utf-8")
+    env.write_text(f"QQ_APP_ID=1\nQQ_CLIENT_SECRET={SECRET}\n{env_extra}", encoding="utf-8")
     out = io.StringIO()
     code = sqm.main(["--config", str(cfg), "--env", str(env), *args], transport=fake, out=out)
     return code, out.getvalue()
 
 
-def _record(key="g", scope="group", items=None, panel_id="P1", target_type="all"):
-    return {"panel_id": panel_id, "scope": scope, "target_type": target_type, "panel": {
+def _record(key="g", scope="group", items=None, panel_id="P1", target_type="all", group_openids=None):
+    record = {"panel_id": panel_id, "scope": scope, "target_type": target_type, "panel": {
         "items": items if items is not None else [{"name": "怎么开通", "desc": "开通", "type": "command"}],
         "remark": f"lingmou-qqbot:{key}", "version": 1}}
+    if group_openids is not None:
+        record["group_openids"] = list(group_openids)
+    return record
 
 
 IN_SYNC_MENU = {"items": [{"name": "官方文档", "type": "link", "link": "https://docs.example.invalid"}]}
@@ -215,3 +222,136 @@ def test_missing_credentials(tmp_path, monkeypatch):
     out = io.StringIO()
     assert sqm.main(["--config", str(cfg)], transport=FakeQQ(), out=out) == 2
     assert "缺少 QQ_APP_ID" in out.getvalue()
+
+
+# ── panels per group role (issue #45) ──
+
+G_PRE, G_AFTER1, G_AFTER2 = "PRESALE0GROUP000000000000000001", "AFTERSALE0GROUP00000000000000001", \
+    "AFTERSALE0GROUP00000000000000002"
+GROUP_ENV = f"QQBOT_GROUP_OPENIDS={G_PRE},{G_AFTER1},{G_AFTER2}\nQQBOT_OPEN_GROUP_OPENIDS={G_PRE}\n"
+ITEM = '[{name: "怎么开通", desc: "开通", type: command}]'
+SPLIT = f"""
+panels:
+  - {{key: pre, scope: group, groups: open, items: {ITEM}}}
+  - {{key: after, scope: group, groups: review, items: {ITEM}}}
+"""
+ONE_ITEM = [{"name": "怎么开通", "desc": "开通", "type": "command"}]
+
+
+def test_groups_roles_resolve_from_env():
+    panels = sqm.parse_panels([{"key": k, "scope": "group", "groups": g, "items": [{"name": "a", "type": "command"}]}
+                               for k, g in (("pre", "open"), ("after", "review"))])
+    env = {"QQBOT_GROUP_OPENIDS": f" {G_PRE} ,{G_AFTER1},{G_AFTER2}", "QQBOT_OPEN_GROUP_OPENIDS": G_PRE}
+    pre, after = sqm.resolve_groups(panels, env)
+    assert pre["group_openids"] == [G_PRE] and after["group_openids"] == [G_AFTER1, G_AFTER2]
+    plain = sqm.parse_panels([{"key": "g", "scope": "group", "items": [{"name": "a", "type": "command"}]}])
+    assert plain[0]["groups"] == "all" and sqm.resolve_groups(plain, {}) == plain  # no .env needed
+
+
+@pytest.mark.parametrize("env_extra, message", [
+    ("", "QQBOT_GROUP_OPENIDS"),
+    (f"QQBOT_GROUP_OPENIDS={G_AFTER1}\nQQBOT_OPEN_GROUP_OPENIDS={G_PRE}\n", "不在 QQBOT_GROUP_OPENIDS 里"),
+])
+def test_missing_or_inconsistent_env_is_refused_before_any_call(tmp_path, env_extra, message):
+    fake = FakeQQ()
+    code, out = run(tmp_path, fake, config=SPLIT, env_extra=env_extra)
+    assert code == 2 and message in out and fake.calls == []
+
+
+@pytest.mark.parametrize("bad, message", [
+    ({"panels": [{"key": "g", "scope": "group", "groups": "vip", "items": [{"name": "a", "type": "command"}]}]},
+     "groups 只能是"),
+    ({"panels": [{"key": "g", "scope": "c2c", "groups": "open", "items": [{"name": "a", "type": "command"}]}]},
+     "只对 scope: group 有用"),
+])
+def test_bad_groups_value_is_refused(tmp_path, bad, message):
+    fake = FakeQQ()
+    code, out = run(tmp_path, fake, config=json.dumps(bad, ensure_ascii=False), env_extra=GROUP_ENV)
+    assert code == 2 and message in out and fake.calls == []
+
+
+def test_all_panel_next_to_split_panels_is_refused(tmp_path):
+    config = SPLIT + f"  - {{key: main, scope: group, items: {ITEM}}}\n"
+    code, out = run(tmp_path, FakeQQ(), config=config, env_extra=GROUP_ENV)
+    assert code == 2 and "不要再留 groups: all" in out
+
+
+def test_split_panels_are_created_specific_and_old_all_panel_deleted(tmp_path):
+    fake = FakeQQ(panels=[_record(key="group-main", panel_id="OLD")])
+    code, out = run(tmp_path, fake, config=SPLIT, env_extra=GROUP_ENV)
+    assert code == 0
+    assert fake.writes() == [("DELETE", "/v2/panels/OLD"), ("POST", "/v2/panels"), ("POST", "/v2/panels")]
+    posts = [b for m, p, b in fake.calls if m == "POST" and p == "/v2/panels"]
+    assert [(b["target_type"], b["group_openids"], b["panel"]["remark"]) for b in posts] == [
+        ("specific", [G_PRE], "lingmou-qqbot:pre"), ("specific", [G_AFTER1, G_AFTER2], "lingmou-qqbot:after")]
+
+
+def test_in_sync_split_panels_make_no_writes(tmp_path):
+    fake = FakeQQ(panels=[
+        _record(key="pre", panel_id="P1", target_type="specific", items=ONE_ITEM, group_openids=[G_PRE]),
+        _record(key="after", panel_id="P2", target_type="specific", items=ONE_ITEM,
+                group_openids=[G_AFTER2, G_AFTER1])])
+    code, out = run(tmp_path, fake, config=SPLIT, env_extra=GROUP_ENV)
+    assert code == 0 and fake.writes() == [] and "不用改" in out
+    assert ("GET", "/v2/panels/P1", None) in fake.calls  # the list call has no groups: read the detail
+
+
+def test_changed_groups_use_target_add_and_del(tmp_path):
+    fake = FakeQQ(panels=[
+        _record(key="pre", panel_id="P1", target_type="specific", items=ONE_ITEM, group_openids=[G_PRE]),
+        _record(key="after", panel_id="P2", target_type="specific", items=ONE_ITEM,
+                group_openids=[G_AFTER1, "GONE0GROUP"])])
+    code, out = run(tmp_path, fake, config=SPLIT, env_extra=GROUP_ENV)
+    assert code == 0
+    targets = [b for m, p, b in fake.calls if p == "/v2/panels/P2/target"]
+    assert targets == [{"op": "add", "group_openids": [G_AFTER2]}, {"op": "del", "group_openids": ["GONE0GROUP"]}]
+    assert fake.writes() == [("PUT", "/v2/panels/P2/target")] * 2
+
+
+def test_target_actions_are_batched_by_twenty():
+    want = {f"G{i:03d}" for i in range(45)}
+    actions = sqm._target_actions("after", "P2", set(), want)
+    assert [len(a[3]["group_openids"]) for a in actions] == [20, 20, 5]
+    assert {a[3]["op"] for a in actions} == {"add"}
+
+
+def test_target_type_change_deletes_and_recreates(tmp_path):
+    fake = FakeQQ(panels=[_record(key="pre", panel_id="P1", items=ONE_ITEM),
+                          _record(key="after", panel_id="P2", target_type="specific", items=ONE_ITEM,
+                                  group_openids=[G_AFTER1, G_AFTER2])])
+    code, out = run(tmp_path, fake, config=SPLIT, env_extra=GROUP_ENV)
+    assert code == 0 and fake.writes() == [("DELETE", "/v2/panels/P1"), ("POST", "/v2/panels")]
+    assert "生效范围变了" in out
+
+
+def test_dry_run_with_groups_only_reads_and_masks_openids(tmp_path):
+    fake = FakeQQ()
+    code, out = run(tmp_path, fake, "--dry-run", config=SPLIT, env_extra=GROUP_ENV)
+    assert code == 0 and fake.writes() == []
+    assert "1 个群（PRESALE0）" in out and "2 个群（AFTERSAL、AFTERSAL）" in out
+    assert G_PRE not in out and G_AFTER1 not in out
+
+
+def test_hand_made_specific_panel_is_left_alone(tmp_path):
+    hand = {"panel_id": "H", "scope": "group", "target_type": "specific",
+            "panel": {"items": [{"name": "x", "type": "command"}], "remark": "运营手工建的"}}
+    fake = FakeQQ(panels=[hand])
+    code, _ = run(tmp_path, fake, config=SPLIT, env_extra=GROUP_ENV)
+    assert code == 0 and "/v2/panels/H" not in str(fake.calls)
+
+
+def test_shipped_panels_split_presale_and_aftersale():
+    _, panels = sqm.parse_config(sqm.load_yaml(SHIPPED))
+    assert sorted(p["groups"] for p in panels if p["scope"] == "group") == ["open", "review"]
+
+
+def test_panel_without_groups_is_not_created_and_removed_if_present(tmp_path):
+    env_extra = f"QQBOT_GROUP_OPENIDS={G_AFTER1}\n"  # no presale group on this bot
+    fake = FakeQQ()
+    code, out = run(tmp_path, fake, "--dry-run", config=SPLIT, env_extra=env_extra)
+    assert code == 0 and "新建面板 after" in out and "新建面板 pre" not in out
+    fake = FakeQQ(panels=[_record(key="pre", panel_id="P1", target_type="specific", items=ONE_ITEM,
+                                  group_openids=[G_PRE])])
+    code, out = run(tmp_path, fake, config=SPLIT, env_extra=env_extra)
+    assert code == 0 and fake.writes() == [("DELETE", "/v2/panels/P1"), ("POST", "/v2/panels")]
+    assert "没有要挂的群（groups: open）" in out

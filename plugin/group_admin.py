@@ -1059,12 +1059,22 @@ def format_broadcast_preview(draft: BroadcastDraft, group_count: int) -> str:
     ])
 
 
-def format_broadcast_result(at_all: bool, results) -> str:
-    """*results*: ``[(group_label, error or "")]`` in send order."""
+BROADCAST_RESEND_HINT = ("注意：重新发送会发到所有群，包括已经成功的群。失败的群也可能其实已经收到了"
+                         "（比如接口超时），重发前先到群里看一眼。")
+BROADCAST_QUOTA_UNSAVED_HINT = "@全体成员的使用记录没保存成功，今天可能还会允许再发一次。"
+
+
+def format_broadcast_result(at_all: bool, results, quota_unsaved: bool = False) -> str:
+    """*results*: ``[(group_label, error or "")]`` in send order. *quota_unsaved*: recording a
+    successful @全体成员 failed for at least one group (issue #44)."""
     failed = [(label, err) for label, err in results if err]
     lines = [f"{'@全体成员 公告' if at_all else '公告'}已发送：成功 {len(results) - len(failed)} 个群，"
              f"失败 {len(failed)} 个群。"]
     lines += [f"- {label}：{excerpt(err, 120)}" for label, err in failed]
+    if failed:
+        lines.append(BROADCAST_RESEND_HINT)
+    if quota_unsaved:
+        lines.append(BROADCAST_QUOTA_UNSAVED_HINT)
     return "\n".join(lines)
 
 
@@ -1246,6 +1256,97 @@ def format_spam_stats(rows) -> str:
     lines.append("\n「消息」是机器人收到的全部群消息；群的消息范围是「仅@机器人的消息」时只有 @ 机器人的。"
                  "同一条消息可能同时算进几类。")
     return "\n".join(lines)
+
+
+# ── Self-check (issue #42): the bot's settings inside each group (GET /v2/groups/{id}/bot_state) ──
+
+SELF_CHECK_FILENAME = "qq_group_admin_selfcheck.json"
+SELF_CHECK_COMMAND = "自检"
+BOT_SETTINGS_PATH = "群成员里点机器人头像进资料页 → 右上角设置"
+RECV_SETTING_LABELS = {"all": "获取群内全部消息", "only_mention": "仅@机器人的消息",
+                       "mention_and_context": "@机器人的消息及上下文", "": "（没有设置）"}
+_ROLE_LABELS = {"member": "普通成员", "admin": "管理员", "owner": "群主"}
+
+
+@dataclass(frozen=True)
+class SelfCheckProblem:
+    key: str  # stable id used in the fingerprint, e.g. "not_admin"
+    text: str
+    hint_only: bool = False  # worth telling, but nothing is broken
+
+
+def is_self_check_command(text: str) -> bool:
+    return str(text or "").strip() == SELF_CHECK_COMMAND
+
+
+def check_bot_state(state: Optional[dict], error: str = "", *, want_all_messages: bool = True) -> list:
+    """Problems with the bot's settings in one group, from its ``bot_state`` (or the lookup error)."""
+    if error or not isinstance(state, dict):
+        return [SelfCheckProblem("lookup_failed", f"查不到机器人在这个群的状态：{excerpt(error or '返回为空', 120)}")]
+    problems = []
+    role = str(state.get("member_role") or "")
+    if role not in ("admin", "owner"):
+        problems.append(SelfCheckProblem(
+            "not_admin", f"机器人不是群管理员（现在是{_ROLE_LABELS.get(role, role or '未知')}）：入群审批、补拉申请、"
+                         "踢人、@全体成员都不工作。请群主在群设置里把机器人设为管理员。"))
+    if state.get("allow_proactive_msg") is not True:
+        problems.append(SelfCheckProblem(
+            "no_proactive", "「主动在群聊内发言」没开：欢迎语和一键公告发不出去。"
+                            f"修改：{BOT_SETTINGS_PATH} → 打开「主动在群聊内发言」。"))
+    recv = str(state.get("recv_msg_setting") or "")
+    if want_all_messages and recv != "all":
+        problems.append(SelfCheckProblem(
+            f"recv:{recv}", f"消息范围是「{RECV_SETTING_LABELS.get(recv, recv)}」：连续对话和群聊上下文在这个群不生效，"
+                            f"每句都要 @ 机器人。要开的话：{BOT_SETTINGS_PATH} → 消息范围改成「获取群内全部消息」。",
+            hint_only=True))
+    return problems
+
+
+def self_check_fingerprint(results) -> str:
+    """*results*: ``[(group_openid, label, problems)]``. Same groups with the same problems give the
+    same fingerprint, whatever the order and the wording."""
+    import hashlib
+    items = sorted((g, sorted(p.key for p in problems)) for g, _label, problems in results if problems)
+    return hashlib.sha256(json.dumps(items, ensure_ascii=False).encode("utf-8")).hexdigest()[:16]
+
+
+def format_self_check_report(results, *, manual: bool = False, recovered: bool = False) -> str:
+    """The owner's message. *manual*: answer to 自检 (also says when all is well). *recovered*: an
+    automatic check found nothing wrong after an earlier reminder."""
+    bad = [(label, problems) for _g, label, problems in results if problems]
+    if not bad:
+        if recovered:
+            return f"机器人自检：之前提醒的问题都没有了，{len(results)} 个群全部正常。"
+        return f"机器人自检：{len(results)} 个群全部正常。"
+    lines = [f"机器人自检：{len(results)} 个群里有 {len(bad)} 个群的设置要处理。"]
+    for label, problems in bad:
+        lines.append(f"\n【{label}】")
+        lines += [f"- {'（提示）' if p.hint_only else ''}{p.text}" for p in problems]
+    lines.append("\n改好后私聊我发「自检」可以再查一次。")
+    return "\n".join(lines)
+
+
+class SelfCheckStore:
+    """``{"fingerprint": str, "problems": bool}`` of the last reminder, in a JSON file (mode 600), so
+    a restart with the same problems does not remind the owner again."""
+
+    def __init__(self, path: Path):
+        self.path = Path(path)
+
+    def load(self) -> dict:
+        try:
+            with open(self.path, encoding="utf-8") as fh:
+                raw = json.load(fh)
+            return raw if isinstance(raw, dict) else {}
+        except FileNotFoundError:
+            return {}
+        except Exception as exc:
+            logger.warning("QQ group admin: unreadable self-check file %s (%s); starting empty", self.path, exc)
+            return {}
+
+    def save(self, fingerprint: str, problems: bool) -> None:
+        from utils import atomic_json_write
+        atomic_json_write(self.path, {"fingerprint": fingerprint, "problems": problems}, indent=2, mode=0o600)
 
 
 def default_paths() -> tuple:

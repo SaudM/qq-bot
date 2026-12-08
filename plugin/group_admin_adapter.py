@@ -78,6 +78,9 @@ class GroupAdminQQAdapter(QQAdapter):
         "GROUP_ADD_ROBOT": "_ga_on_add_robot",
         "GROUP_JOIN_REQUEST": "_ga_on_join_request",
         "GROUP_MEMBER_ADD": "_ga_on_member_add",
+        # a group admin turned the bot's messages off / on in its profile page: check the settings again
+        "GROUP_MSG_REJECT": "_ga_on_msg_setting_change",
+        "GROUP_MSG_RECEIVE": "_ga_on_msg_setting_change",
     }
 
     def __init__(self, config, *, ga_config_path: Optional[Path] = None,
@@ -90,6 +93,9 @@ class GroupAdminQQAdapter(QQAdapter):
         self._ga_support = ga.SupportStore()
         self._ga_feedback_path = Path(ga_pending_path or default_pending).parent / ga.FEEDBACK_FILENAME
         self._ga_at_all = ga.AtAllQuota(Path(ga_pending_path or default_pending).parent / ga.BROADCAST_FILENAME)
+        self._ga_self_check_store = ga.SelfCheckStore(
+            Path(ga_pending_path or default_pending).parent / ga.SELF_CHECK_FILENAME)
+        self._ga_self_check_lock = asyncio.Lock()
         self._ga_spam_stats = ga.SpamStats(Path(ga_pending_path or default_pending).parent / ga.SPAM_STATS_FILENAME)
         self._ga_joined: dict = {}  # (group, member) -> join time, memory only (issue #46)
         self._ga_draft: Optional[ga.BroadcastDraft] = None  # the owner's broadcast waiting for 确认发送
@@ -140,10 +146,13 @@ class GroupAdminQQAdapter(QQAdapter):
             self._ga_spawn(self._ga_on_event(event_type, payload.get("d"), payload.get("id")))
         elif event_type == "GROUP_MESSAGE_CREATE":  # "获取群内全部消息" mode; the bundled adapter drops it
             self._ga_spawn(self._ga_on_full_group_message(payload.get("d")))
-        elif event_type in ("READY", "RESUMED") and not self._ga_sync_running:
-            # Requests filed while we were offline are not pushed again; fetch them (issue #3).
-            self._ga_sync_running = True
-            self._ga_spawn(self._ga_sync_pending_join_requests())
+        elif event_type in ("READY", "RESUMED"):
+            if event_type == "READY":  # a new session; RESUMED continues the old one (issue #42)
+                self._ga_spawn(self._ga_self_check())
+            if not self._ga_sync_running:
+                # Requests filed while we were offline are not pushed again; fetch them (issue #3).
+                self._ga_sync_running = True
+                self._ga_spawn(self._ga_sync_pending_join_requests())
 
     def _ga_spawn(self, coro) -> None:
         task = self._create_task(coro)
@@ -279,6 +288,63 @@ class GroupAdminQQAdapter(QQAdapter):
         """The bare question of an agent turn: no chat context above it, no snippets below it."""
         return ga.question_part(kb.strip_kb_context(str(text or "")))
 
+    _GA_SELF_CHECK_GAP = 2.0  # seconds between groups; bot_state allows 30 requests a minute
+
+    async def _ga_self_check(self, *, manual: bool = False) -> str:
+        """Check the bot's settings in every configured group (``bot_state``, issue #42): admin role,
+        proactive messages, message scope. One INFO line when all is well. An automatic run (READY,
+        GROUP_MSG_REJECT / RECEIVE) tells the owner only when the problems changed since the last
+        reminder (fingerprint on disk); *manual* (the owner's 自检) always returns the report."""
+        async with self._ga_self_check_lock:
+            cfg = self._ga_config()
+            if not cfg.active:
+                return "机器人自检：没有配置群主或群，跳过。"
+            results = []
+            for i, group_openid in enumerate(sorted(cfg.groups)):
+                if i:
+                    await asyncio.sleep(self._GA_SELF_CHECK_GAP)
+                state, error = None, ""
+                try:
+                    state = await self._api_request("GET", f"/v2/groups/{quote(group_openid, safe='')}/bot_state")
+                except Exception as exc:
+                    error = str(exc) or type(exc).__name__
+                if isinstance(state, dict):
+                    self._ga_bot_ids[group_openid] = str(state.get("member_openid") or "")
+                    logger.info("[%s] Group %s message setting: %s", self._log_tag, group_openid,
+                                state.get("recv_msg_setting", "?"))
+                problems = ga.check_bot_state(state, error, want_all_messages=cfg.chat_window_seconds > 0)
+                results.append((group_openid, await self._ga_group_label(group_openid), problems))
+            bad = [(g, problems) for g, _label, problems in results if problems]
+            if bad:
+                logger.warning("[%s] Self-check: %d of %d groups need attention: %s", self._log_tag, len(bad),
+                               len(results), "; ".join(f"{g}={','.join(p.key for p in problems)}"
+                                                       for g, problems in bad))
+            else:
+                logger.info("[%s] Self-check: %d groups OK", self._log_tag, len(results))
+            fingerprint = ga.self_check_fingerprint(results)
+            previous = self._ga_self_check_store.load()
+            if not manual and previous.get("fingerprint") != fingerprint and (bad or previous.get("problems")):
+                try:
+                    await self._send_c2c_text(cfg.owner_openid,
+                                              ga.format_self_check_report(results, recovered=not bad))
+                except Exception as exc:
+                    # Not saved: the next automatic run (READY, GROUP_MSG_*) tries the reminder again.
+                    logger.warning("[%s] Self-check: could not tell the owner, will retry next time: %s",
+                                   self._log_tag, exc)
+                    return ""
+            try:
+                self._ga_self_check_store.save(fingerprint, bool(bad))
+            except Exception as exc:
+                logger.warning("[%s] Self-check: could not save the result: %s", self._log_tag, exc)
+            if manual:
+                return ga.format_self_check_report(results, manual=True)
+            return ""
+
+    async def _ga_on_msg_setting_change(self, d: dict) -> None:
+        logger.info("[%s] Message setting changed in group_openid=%s; checking again", self._log_tag,
+                    d.get("group_openid", ""))
+        await self._ga_self_check()
+
     async def _ga_bot_openid(self, group_openid: str) -> str:
         """The bot's own member_openid in *group_openid* (GET /v2/groups/{id}/bot_state), cached."""
         if group_openid not in self._ga_bot_ids:
@@ -322,6 +388,10 @@ class GroupAdminQQAdapter(QQAdapter):
         command = ga.parse_owner_command(content)
         if command is not None and is_owner:
             await self._ga_run_owner_command(command, user_openid, msg_id)
+            return
+        if is_owner and ga.is_self_check_command(content):
+            logger.info("[%s] Owner self-check command intercepted (not sent to agent)", self._log_tag)
+            await self._ga_reply_owner(user_openid, await self._ga_self_check(manual=True), msg_id)
             return
         if is_owner and ga.is_spam_stats_command(content):
             logger.info("[%s] Owner spam stats command intercepted (not sent to agent)", self._log_tag)
@@ -755,9 +825,11 @@ class GroupAdminQQAdapter(QQAdapter):
 
     async def _ga_send_broadcast(self, cfg: ga.GroupAdminConfig, draft: ga.BroadcastDraft) -> str:
         """Active message to every configured group, ``BROADCAST_GAP_SECONDS`` apart; returns the
-        summary for the owner. A group's @全体成员 quota is only used up by a successful send."""
+        summary for the owner. A group's @全体成员 quota is only used up by a successful send; failing
+        to record it is logged and reported, and never stops the remaining groups (issue #44)."""
         text = ga.broadcast_text(draft.body, draft.at_all)
         results = []
+        quota_unsaved = False
         for index, group_openid in enumerate(sorted(cfg.groups)):
             if index:
                 await asyncio.sleep(ga.BROADCAST_GAP_SECONDS)
@@ -770,12 +842,17 @@ class GroupAdminQQAdapter(QQAdapter):
                                group_openid, exc)
             else:
                 if draft.at_all:
-                    self._ga_at_all.mark(group_openid, time.time())
+                    try:
+                        self._ga_at_all.mark(group_openid, time.time())
+                    except Exception as exc:
+                        quota_unsaved = True
+                        logger.warning("[%s] Broadcast %s: could not record @all use for group_openid=%s: %s",
+                                       self._log_tag, draft.code, group_openid, exc)
             results.append((await self._ga_group_label(group_openid), error))
         failed = sum(1 for _label, err in results if err)
         logger.info("[%s] Broadcast %s sent: at_all=%s ok=%d failed=%d", self._log_tag, draft.code, draft.at_all,
                     len(results) - failed, failed)
-        return ga.format_broadcast_result(draft.at_all, results)
+        return ga.format_broadcast_result(draft.at_all, results, quota_unsaved)
 
     async def _ga_reply_owner(self, owner: str, text: str, msg_id: str) -> None:
         try:

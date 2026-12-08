@@ -8,7 +8,9 @@
 Credentials: QQ_APP_ID / QQ_CLIENT_SECRET from --env (a .env file) or the environment. The secret
 and the access token are never printed. Only panels whose remark is ``lingmou-qqbot:<key>`` are
 touched; panels made by hand on the web console are left alone. Without a ``menu`` section the
-menu is not touched. Run it by hand when the file changes (PUT /v2/menu allows 5 calls a minute),
+menu is not touched. A group panel's ``groups`` (issue #45) is ``all`` (every group), ``open``
+(QQBOT_OPEN_GROUP_OPENIDS) or ``review`` (QQBOT_GROUP_OPENIDS minus the open ones); the openids come
+from the same .env, never from the repository. Run it by hand when the file changes (PUT /v2/menu allows 5 calls a minute),
 not on every container start.
 """
 
@@ -34,6 +36,9 @@ MENU_MAX_ITEMS, SUB_MENU_MAX_ITEMS = 10, 5
 MENU_NAME_MAX, SUB_MENU_NAME_MAX = 10, 14
 MAX_PANELS, PANEL_MAX_ITEMS = 20, 20
 PANEL_NAME_MAX, PANEL_DESC_MAX, REMARK_MAX = 14, 30, 255
+TARGET_BATCH = 20  # group_openids per POST /v2/panels or PUT /v2/panels/{id}/target
+GROUP_ROLES = ("all", "open", "review")
+ENV_GROUPS, ENV_OPEN_GROUPS = "QQBOT_GROUP_OPENIDS", "QQBOT_OPEN_GROUP_OPENIDS"
 
 
 class ConfigError(ValueError):
@@ -143,7 +148,12 @@ def parse_panels(raw: Any) -> list:
         remark = REMARK_PREFIX + key
         if qq_len(remark) > REMARK_MAX:
             raise ConfigError(f"{where} 的 key 太长")
-        panels.append({"key": key, "scope": scope, "panel": {
+        groups = str(panel.get("groups") or "all").strip()
+        if groups not in GROUP_ROLES:
+            raise ConfigError(f"{where} 的 groups 只能是 {' / '.join(GROUP_ROLES)}，现在是 {groups}")
+        if groups != "all" and scope != "group":
+            raise ConfigError(f"{where} 的 groups 只对 scope: group 有用，私聊面板不按用户分")
+        panels.append({"key": key, "scope": scope, "groups": groups, "panel": {
             "items": [_panel_item(item, f"{where} 第 {m} 项") for m, item in enumerate(items, 1)],
             "remark": remark}})
     return panels
@@ -252,8 +262,29 @@ def _norm_items(items: Any) -> list:
     return out
 
 
+def _short(openid: str) -> str:
+    return openid[:8]
+
+
+def _short_list(openids) -> str:
+    return "、".join(_short(o) for o in openids)
+
+
+def _target_actions(key: str, panel_id: str, have: set, want: set) -> list:
+    """PUT /v2/panels/{id}/target add / del, at most TARGET_BATCH openids per call."""
+    actions = []
+    for op, word, openids in (("add", "加上", sorted(want - have)), ("del", "去掉", sorted(have - want))):
+        for i in range(0, len(openids), TARGET_BATCH):
+            batch = openids[i:i + TARGET_BATCH]
+            actions.append((f"面板 {key} 关联的群：{word} {len(batch)} 个（{_short_list(batch)}）", "PUT",
+                            f"/v2/panels/{panel_id}/target", {"op": op, "group_openids": batch}))
+    return actions
+
+
 def plan(api: QQApi, menu: Optional[dict], panels: list) -> list:
-    """Actions ``(description, method, path, body)``; empty when everything already matches."""
+    """Actions ``(description, method, path, body)``; empty when everything already matches. Panels
+    with ``group_openids`` (resolved from ``groups``) are ``target_type: specific``; the list call
+    does not return their groups, so each is read once with GET /v2/panels/{id}."""
     actions = []
     if menu is not None:
         remote = api.request("GET", "/v2/menu").get("menu") or {}
@@ -269,20 +300,75 @@ def plan(api: QQApi, menu: Optional[dict], panels: list) -> list:
                 continue  # made by hand on the console: not ours
             key, panel_id = remark[len(REMARK_PREFIX):], str(record.get("panel_id") or "")
             want = wanted.get(key)
-            if want is None or key in seen or want["scope"] != record.get("scope", scope):
-                reason = "配置里没有了" if want is None else ("重复" if key in seen else "scope 变了，删掉重建")
+            want_type = "specific" if want is not None and want.get("group_openids") is not None else "all"
+            if want is None or key in seen or want["scope"] != record.get("scope", scope) \
+                    or record.get("target_type", "all") != want_type or want.get("group_openids") == []:
+                reason = ("配置里没有了" if want is None else "重复" if key in seen else
+                          f"没有要挂的群（groups: {want['groups']}）" if want.get("group_openids") == [] else
+                          "scope 变了，删掉重建" if want["scope"] != record.get("scope", scope) else
+                          "生效范围变了（全部群 / 指定群），删掉重建")
                 actions.append((f"删除面板 {key}（{scope}，{reason}）", "DELETE", f"/v2/panels/{panel_id}", None))
                 continue
             seen.add(key)
-            if _norm_items((record.get("panel") or {}).get("items")) != _norm_items(want["panel"]["items"]) \
-                    or record.get("target_type", "all") != "all":
+            if _norm_items((record.get("panel") or {}).get("items")) != _norm_items(want["panel"]["items"]):
                 actions.append((f"修改面板 {key}（{scope}，{len(want['panel']['items'])} 项）", "PUT",
-                                f"/v2/panels/{panel_id}", {"panel": want["panel"], "target_type": "all"}))
+                                f"/v2/panels/{panel_id}", {"panel": want["panel"]}))
+            if want_type == "specific":
+                detail = api.request("GET", f"/v2/panels/{panel_id}")
+                have = {str(g) for g in detail.get("group_openids") or []}
+                actions += _target_actions(key, panel_id, have, set(want["group_openids"]))
     for key, want in wanted.items():
-        if key not in seen:
-            actions.append((f"新建面板 {key}（{want['scope']}，{len(want['panel']['items'])} 项）", "POST",
-                            "/v2/panels", {"scope": want["scope"], "target_type": "all", "panel": want["panel"]}))
+        if key in seen or want.get("group_openids") == []:
+            continue
+        body = {"scope": want["scope"], "target_type": "all", "panel": want["panel"]}
+        where = "全部群" if want["scope"] == "group" else "全部私聊"
+        if want.get("group_openids") is not None:
+            body.update(target_type="specific", group_openids=want["group_openids"])
+            where = f"{len(want['group_openids'])} 个群（{_short_list(want['group_openids'])}）"
+        actions.append((f"新建面板 {key}（{want['scope']}，{len(want['panel']['items'])} 项，{where}）", "POST",
+                        "/v2/panels", body))
     return actions
+
+
+def resolve_groups(panels: list, env: dict) -> list:
+    """Fill ``group_openids`` for panels with ``groups: open / review`` from the .env (issue #45).
+    Raises ConfigError (in Chinese) when the variables needed are missing or do not fit together."""
+    def split(name: str) -> list:
+        return [part.strip() for part in str(env.get(name) or "").split(",") if part.strip()]
+    roles = {p["groups"] for p in panels}
+    if roles <= {"all"}:
+        return panels
+    groups, open_groups = split(ENV_GROUPS), split(ENV_OPEN_GROUPS)
+    if not groups:
+        raise ConfigError(f"面板按群分（groups: open / review）要用 {ENV_GROUPS}，--env 指定的 .env 里没有")
+    stray = [g for g in open_groups if g not in groups]
+    if stray:
+        raise ConfigError(f"{ENV_OPEN_GROUPS} 里有 {len(stray)} 个群不在 {ENV_GROUPS} 里（{_short_list(stray)}）")
+    if "all" in roles:
+        raise ConfigError("有面板按群分（groups: open / review）时，不要再留 groups: all 的群面板：同一个群同时挂两个"
+                          "面板时 QQ 怎么显示没有文档")
+    targets = {"open": [g for g in groups if g in open_groups], "review": [g for g in groups if g not in open_groups]}
+    out = []
+    for panel in panels:
+        if panel["groups"] == "all":
+            out.append(panel)
+            continue
+        chosen = targets[panel["groups"]]  # may be empty, e.g. a bot without a presale group: not created
+        if len(chosen) > TARGET_BATCH:
+            raise ConfigError(f"面板 {panel['key']} 要挂 {len(chosen)} 个群，新建时一次最多 {TARGET_BATCH} 个，"
+                              "脚本还不支持更多")
+        out.append({**panel, "group_openids": chosen})
+    return out
+
+
+def masked(body: Any) -> Any:
+    """*body* with every openid list cut to 8-character prefixes, for printing."""
+    if isinstance(body, dict):
+        return {k: ([_short(str(v)) + "…" for v in value] if k.endswith("_openids") and isinstance(value, list)
+                    else masked(value)) for k, value in body.items()}
+    if isinstance(body, list):
+        return [masked(v) for v in body]
+    return body
 
 
 # ── CLI ──
@@ -300,7 +386,8 @@ def read_env_file(path: Path) -> dict:
 def main(argv: Optional[list] = None, transport: Transport = urllib_transport, out=sys.stdout) -> int:
     parser = argparse.ArgumentParser(description="把 config/qq_menus.yaml 同步到 QQ 开放平台（私聊菜单 + 指令面板）")
     parser.add_argument("--config", type=Path, default=DEFAULT_CONFIG, help="配置文件，默认 config/qq_menus.yaml")
-    parser.add_argument("--env", type=Path, help="读 QQ_APP_ID / QQ_CLIENT_SECRET 的 .env 文件；不给就用环境变量")
+    parser.add_argument("--env", type=Path, help="读 QQ_APP_ID / QQ_CLIENT_SECRET（面板按群分时还有 QQBOT_GROUP_OPENIDS、"
+                        "QQBOT_OPEN_GROUP_OPENIDS）的 .env 文件；不给就用环境变量")
     parser.add_argument("--dry-run", action="store_true", help="只查询并打印差异，不做任何修改")
     args = parser.parse_args(argv)
 
@@ -317,6 +404,11 @@ def main(argv: Optional[list] = None, transport: Transport = urllib_transport, o
     if not app_id or not secret:
         say("缺少 QQ_APP_ID 或 QQ_CLIENT_SECRET（用 --env 指定 .env 文件，或设环境变量）")
         return 2
+    try:
+        panels = resolve_groups(panels, env)
+    except ConfigError as exc:
+        say(f"配置有误，没有同步：{exc}")
+        return 2
     api = QQApi(app_id, secret, transport)
     try:
         actions = plan(api, menu, panels)
@@ -328,7 +420,7 @@ def main(argv: Optional[list] = None, transport: Transport = urllib_transport, o
         if args.dry_run:
             for desc, method, path, body in actions:
                 if body is not None:
-                    say(f"\n{method} {path}\n{json.dumps(body, ensure_ascii=False, indent=2)}")
+                    say(f"\n{method} {path}\n{json.dumps(masked(body), ensure_ascii=False, indent=2)}")
             return 0
         for desc, method, path, body in actions:
             api.request(method, path, body)

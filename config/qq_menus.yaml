@@ -30,17 +30,32 @@ menu:
 
 # 快捷指令面板：群里输入框里 @机器人 或输入 / 时弹出。一个机器人最多 20 个面板，每个最多 20 项。
 # key：面板的标识，写进备注，改了 key 等于删旧面板、建新面板。scope：group（群聊）或 c2c（私聊）。
-# 面板对机器人所在的全部群（或全部私聊用户）生效。
+# groups（只对 scope: group 有用，选填，默认 all）：面板挂在哪些群上（issue #45）。
+#   all：机器人所在的全部群；open：QQBOT_OPEN_GROUP_OPENIDS 里的群（售前群这类开放审批的群）；
+#   review：QQBOT_GROUP_OPENIDS 里除去开放审批的群（售后群）。群 openid 不写在这里，同步时从 --env 的 .env 读。
+#   用了 open / review 就不要再留 all 的群面板：一个群同时挂两个面板时 QQ 怎么显示没有文档。
+#   加了新群、或者改了 QQBOT_OPEN_GROUP_OPENIDS 以后，要重新跑一次同步。
 # 每项：name 最多 14 个字符；desc 是面板上显示的说明，最多 30 个字符；
 # type 是 command 或 link（跳转，要写 link）。command 点了会发出「/name」，机器人靠 qq_group_admin.yaml 的
 # command_aliases 把它换成一句问题，所以每个 command 都要在那里加一行（单元测试会查），否则会回「不认识的命令」。
 panels:
-  - key: group-main
+  - key: group-presale
     scope: group
+    groups: open
     items:
       - {name: "怎么开通", desc: "注册、开通、请求地址怎么填", type: command}
+      - {name: "套餐和充值区别", desc: "订阅套餐和直接充值有什么区别", type: command}
+      - {name: "能用哪些模型", desc: "能调哪些模型、在哪看", type: command}
+      - {name: "企业方案", desc: "企业标准版和企业旗舰版", type: command}
+      - {name: "国内站和国际站", desc: "两个站有什么区别、怎么选", type: command}
+      - {name: "找人工客服", desc: "怎么联系群主或管理员", type: command}
+  - key: group-aftersale
+    scope: group
+    groups: review
+    items:
       - {name: "Claude Code", desc: "Claude Code 怎么接", type: command}
       - {name: "Codex怎么接", desc: "Codex CLI / Codex App 怎么接", type: command}
       - {name: "常见报错", desc: "401、429、503 等报错是什么意思", type: command}
       - {name: "怎么查余额", desc: "余额和用量在哪看", type: command}
+      - {name: "能开发票吗", desc: "增值税发票怎么开", type: command}
       - {name: "找人工客服", desc: "怎么联系群主或管理员", type: command}
