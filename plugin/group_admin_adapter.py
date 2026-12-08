@@ -287,18 +287,21 @@ class GroupAdminQQAdapter(QQAdapter):
                 logger.info("[%s] Self-check: %d groups OK", self._log_tag, len(results))
             fingerprint = ga.self_check_fingerprint(results)
             previous = self._ga_self_check_store.load()
+            if not manual and previous.get("fingerprint") != fingerprint and (bad or previous.get("problems")):
+                try:
+                    await self._send_c2c_text(cfg.owner_openid,
+                                              ga.format_self_check_report(results, recovered=not bad))
+                except Exception as exc:
+                    # Not saved: the next automatic run (READY, GROUP_MSG_*) tries the reminder again.
+                    logger.warning("[%s] Self-check: could not tell the owner, will retry next time: %s",
+                                   self._log_tag, exc)
+                    return ""
             try:
                 self._ga_self_check_store.save(fingerprint, bool(bad))
             except Exception as exc:
                 logger.warning("[%s] Self-check: could not save the result: %s", self._log_tag, exc)
             if manual:
                 return ga.format_self_check_report(results, manual=True)
-            if previous.get("fingerprint") != fingerprint and (bad or previous.get("problems")):
-                try:
-                    await self._send_c2c_text(cfg.owner_openid,
-                                              ga.format_self_check_report(results, recovered=not bad))
-                except Exception as exc:
-                    logger.warning("[%s] Self-check: could not tell the owner: %s", self._log_tag, exc)
             return ""
 
     async def _ga_on_msg_setting_change(self, d: dict) -> None:
@@ -777,9 +780,11 @@ class GroupAdminQQAdapter(QQAdapter):
 
     async def _ga_send_broadcast(self, cfg: ga.GroupAdminConfig, draft: ga.BroadcastDraft) -> str:
         """Active message to every configured group, ``BROADCAST_GAP_SECONDS`` apart; returns the
-        summary for the owner. A group's @全体成员 quota is only used up by a successful send."""
+        summary for the owner. A group's @全体成员 quota is only used up by a successful send; failing
+        to record it is logged and reported, and never stops the remaining groups (issue #44)."""
         text = ga.broadcast_text(draft.body, draft.at_all)
         results = []
+        quota_unsaved = False
         for index, group_openid in enumerate(sorted(cfg.groups)):
             if index:
                 await asyncio.sleep(ga.BROADCAST_GAP_SECONDS)
@@ -792,12 +797,17 @@ class GroupAdminQQAdapter(QQAdapter):
                                group_openid, exc)
             else:
                 if draft.at_all:
-                    self._ga_at_all.mark(group_openid, time.time())
+                    try:
+                        self._ga_at_all.mark(group_openid, time.time())
+                    except Exception as exc:
+                        quota_unsaved = True
+                        logger.warning("[%s] Broadcast %s: could not record @all use for group_openid=%s: %s",
+                                       self._log_tag, draft.code, group_openid, exc)
             results.append((await self._ga_group_label(group_openid), error))
         failed = sum(1 for _label, err in results if err)
         logger.info("[%s] Broadcast %s sent: at_all=%s ok=%d failed=%d", self._log_tag, draft.code, draft.at_all,
                     len(results) - failed, failed)
-        return ga.format_broadcast_result(draft.at_all, results)
+        return ga.format_broadcast_result(draft.at_all, results, quota_unsaved)
 
     async def _ga_reply_owner(self, owner: str, text: str, msg_id: str) -> None:
         try:

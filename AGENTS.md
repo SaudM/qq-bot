@@ -18,6 +18,8 @@
 
 ### 按顺序做，每步把结果贴回给人
 
+用 Claude Code 的话，直接说「发布上线」：项目 skill [`.claude/skills/qqbot-release/`](.claude/skills/qqbot-release/SKILL.md) 按下面的流程走，并提供只读盘点、改线上 `.env`（先备份）、群内设置检查、面板同步、日志验收的脚本。不用 Claude Code 的，照 skill 的 SKILL.md 手工做也一样。
+
 1. **读文档**：`README.md`、`deploy/发布检查清单.md`。
 2. **出包发布**：拉取最新的 `main`，用 `scripts/deploy.sh`（或 `scripts/release.sh` 加部署说明里的步骤）发布。发布后确认 `.env` 里的 `IMAGE_TAG` 对应这次的提交。
 3. **核对 `.env`**（清单第二节）：
@@ -37,8 +39,9 @@
    ```
 6. **发布后验收**（清单第四节）：贴出下面这条命令的输出，再把清单里的群内测试列给人测，收回结果。
    ```bash
-   docker compose logs --since 30m | grep -E 'Using user plugin adapter|QQ group admin: config loaded|Ready, session_id|message setting'
+   docker compose exec -T lingmou-qqbot grep -E 'Using user plugin adapter|QQ group admin: config loaded|Ready, session_id|message setting|Self-check' /opt/data/logs/agent.log | tail -20
    ```
+   这几行只写在 `data/logs/agent.log`，`docker compose logs` 里搜不到。用 skill 的话跑 `.claude/skills/qqbot-release/scripts/verify.sh`。
 
 ### 负责人本地验收时的配置（照这个对齐）
 
@@ -48,10 +51,10 @@
 | 机器人在群里 | 群管理员；「主动在群聊内发言」打开 |
 | IP 白名单 | 关闭 |
 | 「移除群成员」 | q.qq.com 上机器人的开关、群主在群设置 → 机器人里的开关，两处都打开（#7 的踢人按钮要用） |
-| 按钮 / Markdown | 能发（发不了时插件会自动改发文字，日志里有 `sending without buttons`） |
+| 按钮 / Markdown | 能发（发不了按钮时，插件会去掉按钮重发同一条消息，仍是 Markdown，日志里有 `sending without buttons`；Markdown 本身发不出去时没有兜底） |
 | `QQ_ALLOW_ALL_USERS` | `true` |
 | `NO_PROXY` | `.qq.com`（本机走代理） |
-| 指令面板 / 私聊菜单 | 已同步：群面板 6 项，私聊菜单 3 项（官方文档 / 官方网址 / 官方社区） |
+| 指令面板 / 私聊菜单 | 已同步：群面板按群分（#45），售前群 `group-presale`、售后群 `group-aftersale` 各 6 项；私聊菜单 3 项（官方文档 / 官方网址 / 官方社区） |
 | 关键词、拒绝名单、开放审批的群 | 向机器人负责人要，不在仓库里（开放审批的群填 `QQBOT_OPEN_GROUP_OPENIDS`，见 #37） |
 | 知识库检索 `LMU_KB_*` | 负责人本机已开启（`search_test`，1 个知识库）；apikey 和知识库 ID 向负责人要，不在仓库里 |
 

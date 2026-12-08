@@ -2340,6 +2340,27 @@ def test_self_check_does_not_repeat_and_tells_when_things_change(no_self_check_g
         assert len(restarted.c2c) == 2
 
 
+def test_self_check_reminder_that_failed_to_send_is_retried(no_self_check_gap, caplog):
+    with tmpdir() as t:
+        env = Env(Path(t))
+        env.bot_states[GROUP] = {**GOOD_BOT_STATE, "allow_proactive_msg": False}
+        sent = env.adapter._send_c2c_text
+
+        async def timeout(*args, **kwargs):
+            raise RuntimeError("QQ Bot API error [504] timeout")
+
+        env.adapter._send_c2c_text = timeout
+        with caplog.at_level(logging.WARNING):
+            _self_check(env)
+        assert "could not tell the owner, will retry" in caplog.text
+        assert not (Path(t) / ga.SELF_CHECK_FILENAME).exists()  # not remembered as reported
+        env.adapter._send_c2c_text = sent
+        _self_check(env)  # e.g. the next READY
+        assert len(env.c2c) == 1 and "主动在群聊内发言" in env.c2c[0][1]
+        _self_check(env)
+        assert len(env.c2c) == 1  # reported now; not repeated
+
+
 def test_self_check_command_only_for_owner(no_self_check_gap):
     with tmpdir() as t:
         env = Env(Path(t))
@@ -2395,3 +2416,44 @@ def test_msg_setting_events_run_the_check(no_self_check_gap):
         env.bot_states[GROUP] = {**GOOD_BOT_STATE, "allow_proactive_msg": False}
         env.event("GROUP_MSG_REJECT", {"group_openid": GROUP, "op_member_openid": OWNER})
         assert "主动在群聊内发言" in env.c2c[-1][1]
+
+
+# ── Broadcast follow-ups (issue #44) ──
+
+def test_quota_write_failure_does_not_stop_the_broadcast(no_gap, caplog):
+    with tmpdir() as t:
+        env = Env(Path(t), groups=(GROUP, OTHER_GROUP))
+
+        def broken_mark(group_openid, now):
+            raise OSError("No space left on device")
+
+        env.adapter._ga_at_all.mark = broken_mark
+        env.c2c_message("公告全体 升级")
+        with caplog.at_level(logging.WARNING):
+            env.c2c_message(f"确认发送 {_code(env.c2c[-1][1])}")
+        assert sorted(g for g, _, _ in env.group_sends) == sorted([GROUP, OTHER_GROUP])
+        summary = env.c2c[-1][1]
+        assert summary.startswith("@全体成员 公告已发送：成功 2 个群，失败 0 个群。")
+        assert ga.BROADCAST_QUOTA_UNSAVED_HINT in summary and ga.BROADCAST_RESEND_HINT not in summary
+        assert caplog.text.count("could not record @all use") == 2
+
+
+def test_resend_hint_only_when_a_group_failed(no_gap):
+    with tmpdir() as t:
+        env = Env(Path(t), groups=(GROUP, OTHER_GROUP))
+        env.c2c_message("公告 全部成功")
+        env.c2c_message(f"确认发送 {_code(env.c2c[-1][1])}")
+        assert ga.BROADCAST_RESEND_HINT not in env.c2c[-1][1]
+        assert ga.BROADCAST_QUOTA_UNSAVED_HINT not in env.c2c[-1][1]
+
+        async def flaky(group_openid, content, reply_to=None, keyboard=None):
+            if group_openid == OTHER_GROUP:
+                raise RuntimeError("timeout")
+            return SendResult(success=True, message_id="m1")
+
+        env.adapter._send_group_text = flaky
+        env.c2c_message("公告 有一个失败")
+        env.c2c_message(f"确认发送 {_code(env.c2c[-1][1])}")
+        summary = env.c2c[-1][1]
+        assert "失败 1 个群" in summary and summary.splitlines()[-1] == ga.BROADCAST_RESEND_HINT
+

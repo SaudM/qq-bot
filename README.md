@@ -55,6 +55,7 @@ nousresearch/hermes-agent:v0.22.4（digest 钉死）
 
 ```
 AGENTS.md / CLAUDE.md               给 AI agent 的说明：打包部署时逐项核对什么、改代码的规矩
+.claude/skills/qqbot-release/      发布上线的标准流程（Claude Code skill）和配套脚本：盘点、改 .env、验收、回滚
 Dockerfile                          基础镜像（digest 钉死）+ 本仓库的文件；test 阶段跑全部单元测试
 config/config.yaml                  受管 Hermes 配置模板：模型、工具集、群 ACL 结构、人设、斜杠命令权限
 config/qq_group_admin.yaml          受管群管理配置模板：欢迎语、关键词规则
@@ -147,6 +148,7 @@ python3 scripts/sync_qq_menus.py --env deploy/.env             # 只改有差异
 - 字数超限、链接不是 `https://` 等配置错误，脚本会用中文说明哪一项不对，不发任何请求。
 - 菜单整体覆盖（删掉 `menu` 这一段就不碰菜单）。面板只管脚本自己建的（备注是 `lingmou-qqbot:<key>`），在开放平台网页上手工建的不动。
 - 改菜单的接口每分钟最多 5 次，不要放进容器启动流程里。
+- 群面板按群分（#45）：售前群（`QQBOT_OPEN_GROUP_OPENIDS` 里的群）挂 `group-presale`，售后群（其余的群）挂 `group-aftersale`，各 6 项。`qq_menus.yaml` 里只写角色（`groups: open` / `review`），群 openid 由脚本从 `--env` 的 `.env` 读 `QQBOT_GROUP_OPENIDS`、`QQBOT_OPEN_GROUP_OPENIDS`，缺了或对不上就报中文错误、不发请求；某一类群一个都没有时（比如这台机器人没有售前群），那个面板不建，线上已有的会删掉。面板列表接口不返回关联的群，脚本会逐个读面板详情，关联群不一致时增删（每次最多 20 个），`--dry-run` 只显示 openid 前 8 位。**加了新群、或者改了 `QQBOT_OPEN_GROUP_OPENIDS` 以后，要重新同步一次。**
 - 面板里 `type: command` 的项，QQ 点了会发出「/名称」。每个都要在 `config/qq_group_admin.yaml` 的 `command_aliases` 里配一句对应的问题，机器人才会当成提问回答，否则回「不认识的命令」（单元测试会检查有没有漏）。改 `command_aliases` 要重新出包；只改面板文字不用。
 
 ## 出包
