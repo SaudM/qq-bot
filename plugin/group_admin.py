@@ -1124,19 +1124,24 @@ SPAM_STATS_KEEP_DAYS = 30
 SPAM_STATS_REPORT_DAYS = 7
 SPAM_STATS_FLUSH_SECONDS = 60
 NEW_MEMBER_MAX = 5000  # remembered join times (memory only)
+SPAM_CLASSIFY_MAX_CHARS = 2000
 
-_URL_RE = re.compile(r"https?://([^\s/?#:<>\"'，。、）)]+)", re.I)
+# The host is ASCII only, so Chinese text or quotes right after a URL are not part of it (issue #46 review).
+_URL_RE = re.compile(r"https?://([a-z0-9](?:[a-z0-9.-]*[a-z0-9])?)", re.I)
 # Bare domains only count with these endings; file names such as install.sh, lib.so, main.py stay out.
 _TLDS = ("com|cn|net|org|io|ai|top|xyz|cc|me|vip|shop|link|ly|co|dev|site|online|info|club|tk|ml|ga|"
          "work|life|live|fun|icu|biz|asia|tv|gg|wang|ren|store|tech")
-_BARE_DOMAIN_RE = re.compile(r"(?<![\w@.-])((?:[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?\.)+(?:" + _TLDS + r"))(?![\w-])",
+_BARE_DOMAIN_RE = re.compile(r"(?<![a-z0-9_@.-])((?:[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?\.)+(?:" + _TLDS + r"))"
+                             r"(?![a-z0-9_-])",  # ASCII boundaries: 加群看evil.top领福利 still counts
                              re.I)
 _CONTACT_RES = tuple(re.compile(p, re.I) for p in (
-    r"(?<![增添追参附外叠])加\s*(?:v(?!ip)|微|威|薇|卫|徽|wx|vx)",  # 加v / 加微 / 加wx; not 增加微调, 加vip
-    r"(?<![a-z])(?:vx|wx|v信|威信|薇信|微信号|qq号|扣扣)\s*[:：号]?\s*[a-z0-9_-]{5,}",
+    # 加v / 加微 / 加wx; not 增加微调, 加vip, 加 v1 (an API version). Whitespace runs are bounded: unbounded
+    # \s* around optional parts backtracks quadratically on long padded messages (issue #46 review).
+    r"(?<![增添追参附外叠])加\s{0,3}(?:v(?!ip|\d(?!\d))|微|威|薇|卫|徽|wx|vx)",
+    r"(?<![a-z])(?:vx|wx|v信|威信|薇信|微信号|qq号|扣扣)\s{0,3}[:：号]?\s{0,3}[a-z0-9_-]{5,}",
     r"私(?:聊|信|)我|私我|找我(?:买|拿|领|要)|联系我|带你(?:赚|搞|飞)",
     r"(?<!\d)1[3-9]\d(?:[\s-]?\d){8}(?!\d)",  # a mainland mobile number, also 138 0000 0000
-    r"(?:qq|扣扣|企鹅)\s*[:：]?\s*[1-9]\d{4,10}(?!\d)",
+    r"(?:qq|扣扣|企鹅)\s{0,3}[:：]?\s{0,3}[1-9]\d{4,10}(?!\d)",
 ))
 
 
@@ -1167,7 +1172,8 @@ def _domain_allowed(host: str, allowed: tuple) -> bool:
 
 def classify_message(content: str, attachments: Any, rules: SpamWatchRules, *, new_member: bool = False) -> tuple:
     """The kinds (in SPAM_KINDS order) one group message hits. Full-width text is folded first."""
-    text = unicodedata.normalize("NFKC", str(content or ""))
+    # Keys masked first (an sk- key may contain "wx12345"); only the first SPAM_CLASSIFY_MAX_CHARS are looked at.
+    text = redact_secrets(unicodedata.normalize("NFKC", str(content or ""))[:SPAM_CLASSIFY_MAX_CHARS])
     kinds = []
     hosts = [m.group(1) for m in _URL_RE.finditer(text)]
     rest = _URL_RE.sub(" ", text)

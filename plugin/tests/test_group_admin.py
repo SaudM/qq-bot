@@ -2468,6 +2468,9 @@ SPAM_RULES = ga.SpamWatchRules(allowed_domains=("lmuai.ai", "lmuai.com", "github
     "文档在 https://docs.lmuai.ai/cn/docs/guide/faq 里", "看 docs.lmuai.com 就行", "https://github.com/a/b 有例子",
     "API 地址填 https://api.lmuai.ai/v1", "运行 install.sh 报错", "怎么加QQ群", "我想加vip套餐", "增加微调的接口有吗",
     "订单号 ORDER_9F8E 已付款", "429 报错怎么办", "版本 1.52.0 有问题",
+    # issue #46 review: API versions, URLs glued to Chinese text or quotes, and keys are not hits
+    "base_url 后面要加 v1 吗", "我用的https://api.lmuai.com报错了", "https://api.lmuai.com，后面加/v1",
+    "“https://docs.lmuai.com”", "我的 key 是 sk-abcdefgh1wx1234567890123",
 ])
 def test_ordinary_messages_are_not_hits(text):
     assert ga.classify_message(text, None, SPAM_RULES) == ()
@@ -2480,9 +2483,18 @@ def test_ordinary_messages_are_not_hits(text):
     ("需要的加v", "contact"), ("加微 详聊", "contact"), ("vx: abc_12345", "contact"), ("wx号abcdef1", "contact"),
     ("有需要私聊我", "contact"), ("私我", "contact"), ("电话 138 0000 0000", "contact"),
     ("qq：123456789", "contact"), ("带你赚钱", "contact"),
+    ("加群看evil.top领福利", "link"), ("加v12345678", "contact"), ("加 V 详聊", "contact"),
 ])
 def test_ads_and_lead_offs_are_hits(text, kind):
     assert kind in ga.classify_message(text, None, SPAM_RULES)
+
+
+def test_classify_is_fast_on_long_padded_messages():
+    import time as _time
+    for text in ("vx" + " " * 20000 + "!", "qq" + " " * 20000 + "x", "a." * 10000, "https://" + "a" * 20000):
+        start = _time.perf_counter()
+        ga.classify_message(text, None, SPAM_RULES)
+        assert _time.perf_counter() - start < 0.2, text[:10]
 
 
 def test_images_and_new_members():
