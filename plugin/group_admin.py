@@ -66,6 +66,7 @@ class GroupAdminConfig:
     command_aliases: tuple = ()  # (command without "/", question): quick-command panel items
     chat_window_seconds: int = 300  # after an @, the same member may go on without @ this long; 0 = off
     chat_context_messages: int = 10  # recent group messages passed along with a question; 0 = none
+    wakeup: Optional["WakeupRules"] = None  # private-chat follow-up (issue #48); None = off
 
     @property
     def active(self) -> bool:
@@ -367,7 +368,13 @@ def parse_config(data: Any) -> GroupAdminConfig:
     except ValueError as exc:
         logger.warning("QQ group admin: followups ignored, answers go out without them: %s", exc)
         followups = ()
+    try:
+        wakeup = parse_wakeup(data.get("wakeup_followup"))
+    except ValueError as exc:
+        logger.warning("QQ group admin: wakeup_followup ignored, private follow-ups off: %s", exc)
+        wakeup = None
     return GroupAdminConfig(
+        wakeup=wakeup,
         welcome_buttons=welcome_buttons,
         followups=followups,
         command_aliases=aliases,
@@ -409,10 +416,11 @@ class ConfigFile:
                 self._config = parse_config(fast_safe_load(fh))
             logger.info(
                 "QQ group admin: config loaded from %s (active=%s, groups=%d, open_groups=%d, keywords=%d, rejects=%d, "
-                "welcome_button_rows=%d, followup_rules=%d)",
+                "welcome_button_rows=%d, followup_rules=%d, wakeup_followup=%s)",
                 self.path, self._config.active, len(self._config.groups), len(self._config.open_groups),
                 len(self._config.approve_keywords),
-                len(self._config.reject_keywords), len(self._config.welcome_buttons), len(self._config.followups))
+                len(self._config.reject_keywords), len(self._config.welcome_buttons), len(self._config.followups),
+                "on" if self._config.wakeup else "off")
         except Exception as exc:
             logger.warning("QQ group admin: invalid config %s (%s); review/welcome inactive", self.path, exc)
             self._config = EMPTY_CONFIG
@@ -1094,6 +1102,289 @@ class AtAllQuota:
         self._load()[group_openid] = beijing_date(now)
         from utils import atomic_json_write
         atomic_json_write(self.path, self._load(), indent=2, mode=0o600)
+
+
+# ── Private-chat follow-up via QQ "互动召回" messages (issue #48) ──
+#
+# QQ lets a bot send a recall message (``is_wakeup: true``, no msg_id) to a user up to 30 days after the
+# user last talked to it, one per period: same day, 1-3 days, 3-7 days, 7-30 days. We use it once per
+# trigger: a private question about an error gets "上次的问题解决了吗？" about a day later.
+
+WAKEUP_FILENAME = "qq_wakeup_followup.json"
+WAKEUP_PREFIX = "wk:"
+_WAKEUP_DATA_RE = re.compile(r"^wk:(ok|no):([0-9a-f]{8})$")
+WAKEUP_SEND_HOURS = (9, 21)  # Beijing time: send only from 09:00 to 20:59
+WAKEUP_MAX_DAYS = 30  # QQ refuses recall messages after this
+WAKEUP_ANSWER_DAYS = 7  # how long the buttons of a sent follow-up still count
+WAKEUP_MAX_TRIES = 3  # network errors; a QQ error code is final
+WAKEUP_MAX_USERS = 5000
+WAKEUP_QUESTION_CHARS = 40
+# QQ error codes that mean "do not try this recall message again".
+WAKEUP_FINAL_CODES = {40034122: "召回消息已达区间上限", 40034123: "不支持召回消息"}
+WAKEUP_RESOLVED_REPLY = "好的，问题解决了就好～以后有问题随时找我。"
+WAKEUP_HUMAN_REPLY = ("已通知人工客服跟进。着急的话可以在群里 @群主 或 @管理员，"
+                      "附上报错文本和请求 ID，切勿发送完整的 API Key。")
+WAKEUP_STOP_REPLY = "好的，之后不再给你发回访消息。"
+WAKEUP_EXPIRED_REPLY = "这条回访已经过期了，有问题直接发给我就好。"
+_WAKEUP_STOP_WORDS = ("不用了", "不需要了", "别发了", "别再发", "不要再发", "退订")
+_WAKEUP_TEXT_ANSWERS = {"已解决": "ok", "解决了": "ok", "还没解决": "no", "没解决": "no"}
+
+
+@dataclass(frozen=True)
+class WakeupRules:
+    keywords: tuple  # lower-cased; a private question containing one schedules a follow-up
+    delay_seconds: int = 24 * 3600
+
+
+def parse_wakeup(raw: Any) -> Optional[WakeupRules]:
+    """``wakeup_followup: {enabled, keywords, delay_hours}``; None when absent or not enabled.
+    Raises ValueError on a wrong shape."""
+    if raw is None:
+        return None
+    if not isinstance(raw, dict):
+        raise ValueError("wakeup_followup must be a mapping")
+    if raw.get("enabled") is not True:
+        return None
+    keywords = tuple(k.lower() for k in _str_list(raw.get("keywords"), "wakeup_followup keywords"))
+    if not keywords:
+        raise ValueError("wakeup_followup needs at least one keyword")
+    hours = raw.get("delay_hours", 24)
+    try:
+        hours = float(hours)
+    except (TypeError, ValueError):
+        raise ValueError("wakeup_followup delay_hours must be a number") from None
+    if not 0 <= hours <= 24 * 29:
+        raise ValueError("wakeup_followup delay_hours must be between 0 and 696 (29 days)")
+    return WakeupRules(keywords=keywords, delay_seconds=int(hours * 3600))
+
+
+def wakeup_matches(question: Any, rules: Optional[WakeupRules]) -> bool:
+    if rules is None:
+        return False
+    text = unicodedata.normalize("NFKC", str(question or "")).lower()
+    return bool(text.strip()) and not text.lstrip().startswith("/") and any(k in text for k in rules.keywords)
+
+
+def _beijing_day(ts: float) -> int:
+    return int((ts + 8 * 3600) // 86400)
+
+
+def wakeup_period(anchor: float, now: float) -> Optional[int]:
+    """QQ's recall period for *now*, counted in Beijing calendar days since the user's last message
+    (*anchor*): 0 = same day, 1 = days 1-2, 2 = days 3-6, 3 = days 7-30; None = no longer allowed."""
+    days = _beijing_day(now) - _beijing_day(anchor)
+    if days < 0 or days > WAKEUP_MAX_DAYS:
+        return None
+    return 0 if days == 0 else 1 if days < 3 else 2 if days < 7 else 3
+
+
+def in_send_window(now: float) -> bool:
+    hour = int(((now + 8 * 3600) % 86400) // 3600)
+    return WAKEUP_SEND_HOURS[0] <= hour < WAKEUP_SEND_HOURS[1]
+
+
+def next_send_time(ts: float) -> float:
+    """*ts* if it is inside the Beijing send window, else the next 09:00 Beijing time."""
+    if in_send_window(ts):
+        return ts
+    day_start = (_beijing_day(ts) * 86400) - 8 * 3600  # 00:00 Beijing of ts's day, as a Unix time
+    start = day_start + WAKEUP_SEND_HOURS[0] * 3600
+    return start if ts < start else start + 86400
+
+
+def is_wakeup_stop(text: Any) -> bool:
+    """"不用了" and the like: a short message asking not to be followed up again."""
+    folded = "".join(unicodedata.normalize("NFKC", str(text or "")).split())
+    return 0 < len(folded) <= 12 and any(word in folded for word in _WAKEUP_STOP_WORDS)
+
+
+def wakeup_text_answer(text: Any) -> Optional[str]:
+    """"ok" / "no" when the user typed the answer instead of clicking (clients without buttons)."""
+    folded = "".join(unicodedata.normalize("NFKC", str(text or "")).split()).rstrip("。.!！~～")
+    return _WAKEUP_TEXT_ANSWERS.get(folded)
+
+
+def wakeup_data(kind: str, wakeup_id: str) -> str:
+    return f"{WAKEUP_PREFIX}{kind}:{wakeup_id}"
+
+
+def parse_wakeup_data(data: Any) -> Optional[tuple]:
+    """``("ok" | "no", wakeup_id)`` or None."""
+    match = _WAKEUP_DATA_RE.match(str(data or ""))
+    return (match.group(1), match.group(2)) if match else None
+
+
+def format_wakeup_message(question: str) -> str:
+    return f"你好，上次你问的「{excerpt(question, WAKEUP_QUESTION_CHARS)}」解决了吗？"
+
+
+def wakeup_keyboard_rows(wakeup_id: str) -> list:
+    """[✅ 已解决] [🙋 还没解决]: one group, one click. ``permission.type = 2`` as for the owner's review
+    buttons (C2C refuses ``type = 0``, issue #31); the click handler checks the clicker is the user."""
+    def button(kind: str, label: str, visited: str, style: int) -> dict:
+        return {"id": f"wk-{kind}", "group_id": f"wk-{wakeup_id}",
+                "render_data": {"label": label, "visited_label": visited, "style": style},
+                "action": {"type": 1, "data": wakeup_data(kind, wakeup_id), "click_limit": 1,
+                           "permission": {"type": 2}, "unsupport_tips": "请回复：已解决 / 还没解决"}}
+    return [{"buttons": [button("ok", "✅ 已解决", "已解决", 1), button("no", "🙋 还没解决", "已转人工", 0)]}]
+
+
+def format_wakeup_ticket(record: dict, username: str, openid: str) -> str:
+    """Private ticket to the owner after "还没解决" on a follow-up."""
+    who_text = clean_name(username) or "（无昵称）"
+    return "\n".join([
+        "🙋 私聊回访：还没解决",
+        f"用户：{who_text}（openid 前 8 位 {openid[:8]}）",
+        f"提问时间：{time.strftime('%m-%d %H:%M', time.gmtime(float(record.get('asked') or 0) + 8 * 3600))}",
+        f"问题：{record.get('question') or '（无）'}",
+        "已告诉用户可以在群里 @群主 或 @管理员。",
+    ])
+
+
+class WakeupStore:
+    """Follow-ups per user openid, in a JSON file (mode 0600) so a restart keeps the queue:
+    ``seen`` (the user's last private message: QQ counts recall periods from it), ``off`` (the user
+    said "不用了" or turned proactive messages off), ``task`` (scheduled: id, question excerpt, asked,
+    due, tries), ``sent`` (sent, waiting for a click) and ``used`` (periods already used since ``seen``)."""
+
+    def __init__(self, path: Path):
+        self.path = Path(path)
+        self._data: Optional[dict] = None
+
+    def _load(self) -> dict:
+        if self._data is None:
+            self._data = {}
+            try:
+                with open(self.path, encoding="utf-8") as fh:
+                    raw = json.load(fh)
+                if isinstance(raw, dict):
+                    self._data = {str(k): v for k, v in raw.items() if isinstance(v, dict)}
+            except FileNotFoundError:
+                pass
+            except Exception as exc:
+                logger.warning("QQ group admin: unreadable follow-up file %s (%s); starting empty", self.path, exc)
+        return self._data
+
+    def _save(self) -> None:
+        from utils import atomic_json_write
+        atomic_json_write(self.path, self._load(), indent=2, mode=0o600)
+
+    def get(self, openid: str) -> dict:
+        return dict(self._load().get(openid) or {})
+
+    def touch(self, openid: str, now: float) -> None:
+        """A private message from a user we track moves QQ's recall anchor."""
+        entry = self._load().get(openid)
+        if entry is not None:
+            entry["seen"] = now
+            self._save()
+
+    def schedule(self, openid: str, question: str, now: float, delay_seconds: int) -> Optional[str]:
+        """Queue one follow-up (replacing a queued one); None if the user opted out."""
+        import secrets
+        entry = self._load().setdefault(openid, {})
+        entry["seen"] = now
+        if entry.get("off"):
+            self._save()
+            return None
+        wakeup_id = secrets.token_hex(4)
+        entry["task"] = {"id": wakeup_id, "question": excerpt(question), "asked": now,
+                         "due": next_send_time(now + delay_seconds), "tries": 0}
+        self.prune(now)  # saves
+        return wakeup_id
+
+    def due(self, now: float) -> list:
+        """``[(openid, task)]`` to send now: due, inside the send window, period not used yet."""
+        if not in_send_window(now):
+            return []
+        out = []
+        for openid, entry in self._load().items():
+            task = entry.get("task")
+            if not isinstance(task, dict) or entry.get("off") or float(task.get("due") or 0) > now:
+                continue
+            seen = float(entry.get("seen") or task.get("asked") or 0)
+            period = wakeup_period(seen, now)
+            used = entry.get("used") or {}
+            if period is None or (used.get("anchor") == seen and period in (used.get("periods") or [])):
+                continue
+            out.append((openid, dict(task)))
+        return out
+
+    def mark_sent(self, openid: str, now: float) -> None:
+        entry = self._load().get(openid) or {}
+        task = entry.pop("task", None)
+        if not isinstance(task, dict):
+            return
+        seen = float(entry.get("seen") or task.get("asked") or 0)
+        used = entry.get("used") or {}
+        periods = list(used.get("periods") or []) if used.get("anchor") == seen else []
+        period = wakeup_period(seen, now)
+        if period is not None:
+            periods.append(period)
+        entry["used"] = {"anchor": seen, "periods": periods}
+        entry["sent"] = {"id": task.get("id"), "question": task.get("question"), "asked": task.get("asked"),
+                         "at": now}
+        self._save()
+
+    def mark_failed(self, openid: str, *, final: bool) -> bool:
+        """Count a failed send; True if the task was dropped (QQ error code, or too many tries)."""
+        entry = self._load().get(openid) or {}
+        task = entry.get("task")
+        if not isinstance(task, dict):
+            return True
+        task["tries"] = int(task.get("tries") or 0) + 1
+        dropped = final or task["tries"] >= WAKEUP_MAX_TRIES
+        if dropped:
+            entry.pop("task", None)
+        self._save()
+        return dropped
+
+    def has_followup(self, openid: str) -> bool:
+        entry = self._load().get(openid) or {}
+        return bool(entry.get("task") or entry.get("sent"))
+
+    def opt_out(self, openid: str) -> None:
+        entry = self._load().setdefault(openid, {})
+        entry["off"] = True
+        entry.pop("task", None)
+        entry.pop("sent", None)
+        self._save()
+
+    def opt_in(self, openid: str) -> None:
+        entry = self._load().get(openid)
+        if entry is not None and entry.pop("off", None):
+            self._save()
+
+    def take_sent(self, openid: str, wakeup_id: Optional[str], now: float) -> Optional[dict]:
+        """The sent follow-up the user answers (by button id, or the open one for a typed answer)."""
+        entry = self._load().get(openid) or {}
+        sent = entry.get("sent")
+        if not isinstance(sent, dict) or (wakeup_id is not None and sent.get("id") != wakeup_id):
+            return None
+        entry.pop("sent", None)
+        self._save()
+        if now - float(sent.get("at") or 0) > WAKEUP_ANSWER_DAYS * 86400:
+            return None
+        return sent
+
+    def prune(self, now: float) -> None:
+        data = self._load()
+        for openid in list(data):
+            entry = data[openid]
+            task = entry.get("task")
+            if isinstance(task, dict) and wakeup_period(float(entry.get("seen") or task.get("asked") or 0),
+                                                         max(now, float(task.get("due") or 0))) is None:
+                entry.pop("task", None)
+            sent = entry.get("sent")
+            if isinstance(sent, dict) and now - float(sent.get("at") or 0) > WAKEUP_ANSWER_DAYS * 86400:
+                entry.pop("sent", None)
+            if not (entry.get("task") or entry.get("sent") or entry.get("off")):
+                del data[openid]
+        if len(data) > WAKEUP_MAX_USERS:
+            oldest = sorted(data, key=lambda o: data[o].get("seen") or 0)
+            for openid in oldest[:len(data) - WAKEUP_MAX_USERS]:
+                del data[openid]
+        self._save()
 
 
 def default_paths() -> tuple:
