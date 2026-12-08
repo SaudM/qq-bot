@@ -10,10 +10,11 @@
 |---|---|---|---|
 | 1 | 插件代码、人设、欢迎语和按钮、追问规则、面板指令对照 | 镜像（仓库） | 出包就带上 |
 | 2 | AppID 和密钥、群 openid、开放审批的群、群主 openid、关键词、拒绝名单、`LLM_*`、`LMU_KB_*`（知识库，选填） | 服务器部署目录的 `.env` | 部署方 |
-| 3 | 群管理员、主动发言、消息范围、IP 白名单、私聊开关、「移除群成员」 | QQ 开放平台网页（q.qq.com） | 有后台权限的人，**agent 做不了** |
+| 3 | IP 白名单、私聊开关、「移除群成员」 | QQ 开放平台网页（q.qq.com） | 有后台权限的人，**agent 做不了** |
+| 3′ | 机器人是群管理员、主动在群聊内发言、消息范围、群里的「移除群成员」 | **每个群里单独设**（群成员里点机器人头像 → 资料页右上角设置），不在 q.qq.com | 群主或群管理员，**agent 做不了**；机器人启动时会自检并私聊提醒群主（#42） |
 | 4 | 指令面板、私聊底部菜单 | QQ 平台上，按机器人存 | 用这个机器人的凭据跑 `scripts/sync_qq_menus.py` |
 
-2、3、4 漏了，就会「代码合了、功能没上线」。逐项核对的依据是 **[deploy/发布检查清单.md](deploy/发布检查清单.md)**。
+2、3、3′、4 漏了，就会「代码合了、功能没上线」。逐项核对的依据是 **[deploy/发布检查清单.md](deploy/发布检查清单.md)**。
 
 ### 按顺序做，每步把结果贴回给人
 
@@ -29,7 +30,7 @@
      ```
      有 `Review button click refused: ... operator=XXXX` 的，把 `QQBOT_OWNER_OPENID` 改成 `XXXX`；没有的，从群主私聊或 @ 机器人那条 `inbound message: user=...` 里取。改完 `docker compose up -d`。
    - 服务器走代理（设了 `HTTP_PROXY` / `HTTPS_PROXY`）时加 `NO_PROXY=.qq.com`。
-4. **QQ 开放平台**（清单第一节）：你做不了，把要设的几项列出来交给人，等人确认设好了再往下。
+4. **QQ 上的设置**（清单第一节，分 q.qq.com 和每个群里两部分）：你做不了，把要设的几项列出来交给人，等人确认设好了再往下。发布后看启动日志的 `Self-check` 一行，确认每个群都正常。
 5. **同步指令面板和私聊菜单**（清单第三节），用这个机器人的凭据：
    ```bash
    python3 scripts/sync_qq_menus.py --env <服务器上的 .env> --dry-run
@@ -38,7 +39,7 @@
    ```
 6. **发布后验收**（清单第四节）：贴出下面这条命令的输出，再把清单里的群内测试列给人测，收回结果。
    ```bash
-   docker compose exec -T lingmou-qqbot grep -E 'Using user plugin adapter|QQ group admin: config loaded|Ready, session_id|message setting' /opt/data/logs/agent.log | tail -20
+   docker compose exec -T lingmou-qqbot grep -E 'Using user plugin adapter|QQ group admin: config loaded|Ready, session_id|message setting|Self-check' /opt/data/logs/agent.log | tail -20
    ```
    这几行只写在 `data/logs/agent.log`，`docker compose logs` 里搜不到。用 skill 的话跑 `.claude/skills/qqbot-release/scripts/verify.sh`。
 
