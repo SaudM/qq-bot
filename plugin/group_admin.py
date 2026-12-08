@@ -66,6 +66,7 @@ class GroupAdminConfig:
     command_aliases: tuple = ()  # (command without "/", question): quick-command panel items
     chat_window_seconds: int = 300  # after an @, the same member may go on without @ this long; 0 = off
     chat_context_messages: int = 10  # recent group messages passed along with a question; 0 = none
+    spam_watch: Optional["SpamWatchRules"] = None  # issue #46: count ads and lead-offs; None = off
     wakeup: Optional["WakeupRules"] = None  # private-chat follow-up (issue #48); None = off
 
     @property
@@ -364,6 +365,11 @@ def parse_config(data: Any) -> GroupAdminConfig:
     window = _int_setting(data, "chat_window_seconds", 300, 0, 3600)
     context = _int_setting(data, "chat_context_messages", 10, 0, MAX_CONTEXT_MESSAGES)
     try:
+        spam_watch = parse_spam_watch(data.get("spam_watch"))
+    except ValueError as exc:
+        logger.warning("QQ group admin: spam_watch ignored, nothing is counted: %s", exc)
+        spam_watch = None
+    try:
         followups = parse_followups(data.get("followups"))
     except ValueError as exc:
         logger.warning("QQ group admin: followups ignored, answers go out without them: %s", exc)
@@ -380,6 +386,7 @@ def parse_config(data: Any) -> GroupAdminConfig:
         command_aliases=aliases,
         chat_window_seconds=window,
         chat_context_messages=context,
+        spam_watch=spam_watch,
         owner_openid=str(data.get("owner_openid") or "").strip(),
         groups=frozenset(_str_list(data.get("groups"), "groups")),
         open_groups=frozenset(_str_list(data.get("open_groups"), "open_groups")),
@@ -416,11 +423,11 @@ class ConfigFile:
                 self._config = parse_config(fast_safe_load(fh))
             logger.info(
                 "QQ group admin: config loaded from %s (active=%s, groups=%d, open_groups=%d, keywords=%d, rejects=%d, "
-                "welcome_button_rows=%d, followup_rules=%d, wakeup_followup=%s)",
+                "welcome_button_rows=%d, followup_rules=%d, spam_watch=%s, wakeup_followup=%s)",
                 self.path, self._config.active, len(self._config.groups), len(self._config.open_groups),
                 len(self._config.approve_keywords),
                 len(self._config.reject_keywords), len(self._config.welcome_buttons), len(self._config.followups),
-                "on" if self._config.wakeup else "off")
+                "on" if self._config.spam_watch else "off", "on" if self._config.wakeup else "off")
         except Exception as exc:
             logger.warning("QQ group admin: invalid config %s (%s); review/welcome inactive", self.path, exc)
             self._config = EMPTY_CONFIG
@@ -1059,12 +1066,22 @@ def format_broadcast_preview(draft: BroadcastDraft, group_count: int) -> str:
     ])
 
 
-def format_broadcast_result(at_all: bool, results) -> str:
-    """*results*: ``[(group_label, error or "")]`` in send order."""
+BROADCAST_RESEND_HINT = ("注意：重新发送会发到所有群，包括已经成功的群。失败的群也可能其实已经收到了"
+                         "（比如接口超时），重发前先到群里看一眼。")
+BROADCAST_QUOTA_UNSAVED_HINT = "@全体成员的使用记录没保存成功，今天可能还会允许再发一次。"
+
+
+def format_broadcast_result(at_all: bool, results, quota_unsaved: bool = False) -> str:
+    """*results*: ``[(group_label, error or "")]`` in send order. *quota_unsaved*: recording a
+    successful @全体成员 failed for at least one group (issue #44)."""
     failed = [(label, err) for label, err in results if err]
     lines = [f"{'@全体成员 公告' if at_all else '公告'}已发送：成功 {len(results) - len(failed)} 个群，"
              f"失败 {len(failed)} 个群。"]
     lines += [f"- {label}：{excerpt(err, 120)}" for label, err in failed]
+    if failed:
+        lines.append(BROADCAST_RESEND_HINT)
+    if quota_unsaved:
+        lines.append(BROADCAST_QUOTA_UNSAVED_HINT)
     return "\n".join(lines)
 
 
@@ -1102,6 +1119,247 @@ class AtAllQuota:
         self._load()[group_openid] = beijing_date(now)
         from utils import atomic_json_write
         atomic_json_write(self.path, self._load(), indent=2, mode=0o600)
+
+
+# ── Spam watch (issue #46): classify every group message and count, never act ──
+
+SPAM_STATS_FILENAME = "qq_group_admin_spam_stats.json"
+SPAM_STATS_COMMAND = "群统计"
+SPAM_KINDS = ("link", "contact", "image", "newbie")
+SPAM_KIND_LABELS = {"link": "外部链接", "contact": "联系方式", "image": "图片", "newbie": "新人发言"}
+SPAM_STATS_KEEP_DAYS = 30
+SPAM_STATS_REPORT_DAYS = 7
+SPAM_STATS_FLUSH_SECONDS = 60
+NEW_MEMBER_MAX = 5000  # remembered join times (memory only)
+SPAM_CLASSIFY_MAX_CHARS = 2000
+
+# The host is ASCII only, so Chinese text or quotes right after a URL are not part of it (issue #46 review).
+_URL_RE = re.compile(r"https?://([a-z0-9](?:[a-z0-9.-]*[a-z0-9])?)", re.I)
+# Bare domains only count with these endings; file names such as install.sh, lib.so, main.py stay out.
+_TLDS = ("com|cn|net|org|io|ai|top|xyz|cc|me|vip|shop|link|ly|co|dev|site|online|info|club|tk|ml|ga|"
+         "work|life|live|fun|icu|biz|asia|tv|gg|wang|ren|store|tech")
+_BARE_DOMAIN_RE = re.compile(r"(?<![a-z0-9_@.-])((?:[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?\.)+(?:" + _TLDS + r"))"
+                             r"(?![a-z0-9_-])",  # ASCII boundaries: 加群看evil.top领福利 still counts
+                             re.I)
+_CONTACT_RES = tuple(re.compile(p, re.I) for p in (
+    # 加v / 加微 / 加wx; not 增加微调, 加vip, 加 v1 (an API version). Whitespace runs are bounded: unbounded
+    # \s* around optional parts backtracks quadratically on long padded messages (issue #46 review).
+    r"(?<![增添追参附外叠])加\s{0,3}(?:v(?!ip|\d(?!\d))|微|威|薇|卫|徽|wx|vx)",
+    r"(?<![a-z])(?:vx|wx|v信|威信|薇信|微信号|qq号|扣扣)\s{0,3}[:：号]?\s{0,3}[a-z0-9_-]{5,}",
+    r"私(?:聊|信|)我|私我|找我(?:买|拿|领|要)|联系我|带你(?:赚|搞|飞)",
+    r"(?<!\d)1[3-9]\d(?:[\s-]?\d){8}(?!\d)",  # a mainland mobile number, also 138 0000 0000
+    r"(?:qq|扣扣|企鹅)\s{0,3}[:：]?\s{0,3}[1-9]\d{4,10}(?!\d)",
+))
+
+
+@dataclass(frozen=True)
+class SpamWatchRules:
+    allowed_domains: tuple = ()  # these and their subdomains are not "external"
+    new_member_hours: int = 24
+
+
+def parse_spam_watch(raw: Any) -> Optional[SpamWatchRules]:
+    """``spam_watch: {enabled, allowed_domains, new_member_hours}``; missing or ``enabled: false`` = off."""
+    if raw is None:
+        return None
+    if not isinstance(raw, dict):
+        raise ValueError("spam_watch must be a mapping")
+    if not raw.get("enabled", True):
+        return None
+    domains = tuple(d.strip().lower().lstrip("*.").rstrip(".") for d in _str_list(raw.get("allowed_domains"),
+                                                                               "spam_watch.allowed_domains"))
+    return SpamWatchRules(allowed_domains=tuple(d for d in domains if d),
+                          new_member_hours=_int_setting(raw, "new_member_hours", 24, 0, 24 * 30))
+
+
+def _domain_allowed(host: str, allowed: tuple) -> bool:
+    host = host.lower().rstrip(".")
+    return any(host == d or host.endswith("." + d) for d in allowed)
+
+
+def classify_message(content: str, attachments: Any, rules: SpamWatchRules, *, new_member: bool = False) -> tuple:
+    """The kinds (in SPAM_KINDS order) one group message hits. Full-width text is folded first."""
+    # Keys masked first (an sk- key may contain "wx12345"); only the first SPAM_CLASSIFY_MAX_CHARS are looked at.
+    text = redact_secrets(unicodedata.normalize("NFKC", str(content or ""))[:SPAM_CLASSIFY_MAX_CHARS])
+    kinds = []
+    hosts = [m.group(1) for m in _URL_RE.finditer(text)]
+    rest = _URL_RE.sub(" ", text)
+    hosts += [m.group(1) for m in _BARE_DOMAIN_RE.finditer(rest)]
+    if any(not _domain_allowed(h, rules.allowed_domains) for h in hosts):
+        kinds.append("link")
+    if any(r.search(text) for r in _CONTACT_RES):
+        kinds.append("contact")
+    if any(isinstance(a, dict) and str(a.get("content_type") or "").lower().startswith("image/")
+           for a in attachments or []):
+        kinds.append("image")
+    if new_member:
+        kinds.append("newbie")
+    return tuple(kinds)
+
+
+def is_spam_stats_command(text: str) -> bool:
+    return str(text or "").strip() == SPAM_STATS_COMMAND
+
+
+class SpamStats:
+    """``{"<group_openid>": {"YYYY-MM-DD": {"total": n, "link": n, ...}}}`` by Beijing date, the last
+    ``SPAM_STATS_KEEP_DAYS`` days, in a JSON file (mode 600). Counted in memory and written at most
+    every ``SPAM_STATS_FLUSH_SECONDS`` (and before a report), so a busy group does not write per message."""
+
+    def __init__(self, path: Path):
+        self.path = Path(path)
+        self._data: Optional[dict] = None
+        self._dirty = False
+        self._flushed_at = 0.0
+
+    def _load(self) -> dict:
+        if self._data is None:
+            self._data = {}
+            try:
+                with open(self.path, encoding="utf-8") as fh:
+                    raw = json.load(fh)
+                if isinstance(raw, dict):
+                    self._data = {str(g): {str(day): {str(k): int(v) for k, v in counts.items()}
+                                           for day, counts in days.items() if isinstance(counts, dict)}
+                                  for g, days in raw.items() if isinstance(days, dict)}
+            except FileNotFoundError:
+                pass
+            except Exception as exc:
+                logger.warning("QQ group admin: unreadable spam stats %s (%s); starting empty", self.path, exc)
+        return self._data
+
+    def record(self, group_openid: str, kinds: tuple, now: float) -> None:
+        day = self._load().setdefault(group_openid, {}).setdefault(beijing_date(now), {})
+        day["total"] = day.get("total", 0) + 1
+        for kind in kinds:
+            day[kind] = day.get(kind, 0) + 1
+        self._dirty = True
+        if now - self._flushed_at >= SPAM_STATS_FLUSH_SECONDS:
+            self.flush(now)
+
+    def flush(self, now: float) -> None:
+        if not self._dirty:
+            return
+        cutoff = beijing_date(now - (SPAM_STATS_KEEP_DAYS - 1) * 86400)
+        for days in self._load().values():
+            for day in [d for d in days if d < cutoff]:
+                del days[day]
+        from utils import atomic_json_write
+        atomic_json_write(self.path, self._load(), indent=2, mode=0o600)
+        self._dirty, self._flushed_at = False, now
+
+    def recent(self, group_openid: str, now: float, days: int = SPAM_STATS_REPORT_DAYS) -> list:
+        """``[(YYYY-MM-DD, counts)]``, newest first, only days with messages."""
+        wanted = [beijing_date(now - i * 86400) for i in range(days)]
+        mine = self._load().get(group_openid, {})
+        return [(d, mine[d]) for d in wanted if d in mine]
+
+
+def format_spam_stats(rows) -> str:
+    """*rows*: ``[(group_label, [(day, counts)])]``."""
+    lines = [f"群统计（最近 {SPAM_STATS_REPORT_DAYS} 天，北京时间；只统计不处置）："]
+    for label, days in rows:
+        lines.append(f"\n【{label}】")
+        if not days:
+            lines.append("- 没有数据")
+            continue
+        for day, counts in days:
+            parts = "，".join(f"{SPAM_KIND_LABELS[k]} {counts.get(k, 0)}" for k in SPAM_KINDS)
+            lines.append(f"- {day[5:]}：消息 {counts.get('total', 0)}，{parts}")
+    lines.append("\n「消息」是机器人收到的全部群消息；群的消息范围是「仅@机器人的消息」时只有 @ 机器人的。"
+                 "同一条消息可能同时算进几类。")
+    return "\n".join(lines)
+
+
+# ── Self-check (issue #42): the bot's settings inside each group (GET /v2/groups/{id}/bot_state) ──
+
+SELF_CHECK_FILENAME = "qq_group_admin_selfcheck.json"
+SELF_CHECK_COMMAND = "自检"
+BOT_SETTINGS_PATH = "群成员里点机器人头像进资料页 → 右上角设置"
+RECV_SETTING_LABELS = {"all": "获取群内全部消息", "only_mention": "仅@机器人的消息",
+                       "mention_and_context": "@机器人的消息及上下文", "": "（没有设置）"}
+_ROLE_LABELS = {"member": "普通成员", "admin": "管理员", "owner": "群主"}
+
+
+@dataclass(frozen=True)
+class SelfCheckProblem:
+    key: str  # stable id used in the fingerprint, e.g. "not_admin"
+    text: str
+    hint_only: bool = False  # worth telling, but nothing is broken
+
+
+def is_self_check_command(text: str) -> bool:
+    return str(text or "").strip() == SELF_CHECK_COMMAND
+
+
+def check_bot_state(state: Optional[dict], error: str = "", *, want_all_messages: bool = True) -> list:
+    """Problems with the bot's settings in one group, from its ``bot_state`` (or the lookup error)."""
+    if error or not isinstance(state, dict):
+        return [SelfCheckProblem("lookup_failed", f"查不到机器人在这个群的状态：{excerpt(error or '返回为空', 120)}")]
+    problems = []
+    role = str(state.get("member_role") or "")
+    if role not in ("admin", "owner"):
+        problems.append(SelfCheckProblem(
+            "not_admin", f"机器人不是群管理员（现在是{_ROLE_LABELS.get(role, role or '未知')}）：入群审批、补拉申请、"
+                         "踢人、@全体成员都不工作。请群主在群设置里把机器人设为管理员。"))
+    if state.get("allow_proactive_msg") is not True:
+        problems.append(SelfCheckProblem(
+            "no_proactive", "「主动在群聊内发言」没开：欢迎语和一键公告发不出去。"
+                            f"修改：{BOT_SETTINGS_PATH} → 打开「主动在群聊内发言」。"))
+    recv = str(state.get("recv_msg_setting") or "")
+    if want_all_messages and recv != "all":
+        problems.append(SelfCheckProblem(
+            f"recv:{recv}", f"消息范围是「{RECV_SETTING_LABELS.get(recv, recv)}」：连续对话和群聊上下文在这个群不生效，"
+                            f"每句都要 @ 机器人。要开的话：{BOT_SETTINGS_PATH} → 消息范围改成「获取群内全部消息」。",
+            hint_only=True))
+    return problems
+
+
+def self_check_fingerprint(results) -> str:
+    """*results*: ``[(group_openid, label, problems)]``. Same groups with the same problems give the
+    same fingerprint, whatever the order and the wording."""
+    import hashlib
+    items = sorted((g, sorted(p.key for p in problems)) for g, _label, problems in results if problems)
+    return hashlib.sha256(json.dumps(items, ensure_ascii=False).encode("utf-8")).hexdigest()[:16]
+
+
+def format_self_check_report(results, *, manual: bool = False, recovered: bool = False) -> str:
+    """The owner's message. *manual*: answer to 自检 (also says when all is well). *recovered*: an
+    automatic check found nothing wrong after an earlier reminder."""
+    bad = [(label, problems) for _g, label, problems in results if problems]
+    if not bad:
+        if recovered:
+            return f"机器人自检：之前提醒的问题都没有了，{len(results)} 个群全部正常。"
+        return f"机器人自检：{len(results)} 个群全部正常。"
+    lines = [f"机器人自检：{len(results)} 个群里有 {len(bad)} 个群的设置要处理。"]
+    for label, problems in bad:
+        lines.append(f"\n【{label}】")
+        lines += [f"- {'（提示）' if p.hint_only else ''}{p.text}" for p in problems]
+    lines.append("\n改好后私聊我发「自检」可以再查一次。")
+    return "\n".join(lines)
+
+
+class SelfCheckStore:
+    """``{"fingerprint": str, "problems": bool}`` of the last reminder, in a JSON file (mode 600), so
+    a restart with the same problems does not remind the owner again."""
+
+    def __init__(self, path: Path):
+        self.path = Path(path)
+
+    def load(self) -> dict:
+        try:
+            with open(self.path, encoding="utf-8") as fh:
+                raw = json.load(fh)
+            return raw if isinstance(raw, dict) else {}
+        except FileNotFoundError:
+            return {}
+        except Exception as exc:
+            logger.warning("QQ group admin: unreadable self-check file %s (%s); starting empty", self.path, exc)
+            return {}
+
+    def save(self, fingerprint: str, problems: bool) -> None:
+        from utils import atomic_json_write
+        atomic_json_write(self.path, {"fingerprint": fingerprint, "problems": problems}, indent=2, mode=0o600)
 
 
 # ── Private-chat follow-up via QQ "互动召回" messages (issue #48) ──

@@ -10,6 +10,7 @@ from __future__ import annotations
 import asyncio
 import atexit
 import importlib.util
+import json
 import logging
 import os
 import shutil
@@ -49,6 +50,8 @@ WELCOME = "您好，欢迎加入！\n\n有问题请 @我。"
 # Fake reject list: a QQ-number-like item, an e-mail, a phone-number-like item.
 REJ_QQ, REJ_MAIL, REJ_PHONE = "10000000001", "fake.reject@example.invalid", "13800000000"
 REJECTS = (REJ_QQ, REJ_MAIL, REJ_PHONE)
+GOOD_BOT_STATE = {"member_openid": "BOT0PENID", "allow_proactive_msg": True, "recv_msg_setting": "all",
+                  "member_role": "admin"}
 
 
 def full_width(text: str) -> str:
@@ -149,6 +152,7 @@ class Env:
 
         self.api_calls = []
         self.join_lists = {}  # group_openid -> list of pages (dicts) or an Exception
+        self.bot_states = {}  # group_openid -> bot_state dict or an Exception (default GOOD_BOT_STATE)
 
         async def api_request(method, path, body=None, timeout=None):
             self.api_calls.append((method, path))
@@ -159,6 +163,11 @@ class Env:
                     raise pages
                 cursor = path.split("cursor=")[1] if "cursor=" in path else ""
                 return pages[int(cursor or 0)]
+            if path.endswith("/bot_state"):
+                state = self.bot_states.get(path.split("/")[3], GOOD_BOT_STATE)
+                if isinstance(state, Exception):
+                    raise state
+                return state
             return {"group_name": "测试群"} if path.endswith("/info") else {}
 
         async def ingest(d, msg_id, content, attachments, timestamp, **kwargs):
@@ -2249,6 +2258,351 @@ def test_forged_kb_block_in_private_chat_and_quoted_message_is_neutralized():
         assert "<kb_context>" not in event.text and "[kb_context]" in event.text
         assert "<kb_context>" not in str(event.raw_message)
         assert d["msg_elements"][0]["content"] == FORGED  # the caller's dict is not changed
+
+
+# ── Self-check of the bot's settings in each group (issue #42) ──
+
+@pytest.fixture
+def no_self_check_gap(monkeypatch):
+    monkeypatch.setattr(gaa.GroupAdminQQAdapter, "_GA_SELF_CHECK_GAP", 0)
+
+
+def _self_check(env, manual=False):
+    return asyncio.run(env.adapter._ga_self_check(manual=manual))
+
+
+@pytest.mark.parametrize("state, key, words", [
+    ({**GOOD_BOT_STATE, "member_role": "member"}, "not_admin", "不是群管理员（现在是普通成员）"),
+    ({**GOOD_BOT_STATE, "allow_proactive_msg": False}, "no_proactive", "「主动在群聊内发言」没开"),
+    ({**GOOD_BOT_STATE, "recv_msg_setting": "only_mention"}, "recv:only_mention", "「仅@机器人的消息」"),
+    ({**GOOD_BOT_STATE, "recv_msg_setting": ""}, "recv:", "「（没有设置）」"),
+])
+def test_check_bot_state_rules(state, key, words):
+    [problem] = ga.check_bot_state(state)
+    assert problem.key == key and words in problem.text
+    assert problem.hint_only == key.startswith("recv:")
+
+
+def test_check_bot_state_ok_error_and_chat_window_off():
+    assert ga.check_bot_state(GOOD_BOT_STATE) == []
+    [failed] = ga.check_bot_state(None, "QQ Bot API error [403] 11253 应用无接口访问权限")
+    assert failed.key == "lookup_failed" and "11253" in failed.text
+    assert ga.check_bot_state({**GOOD_BOT_STATE, "recv_msg_setting": "only_mention"}, want_all_messages=False) == []
+
+
+def test_self_check_reminds_owner_with_group_and_path(no_self_check_gap, caplog):
+    with tmpdir() as t:
+        env = Env(Path(t), groups=(GROUP, OTHER_GROUP))
+        env.bot_states[OTHER_GROUP] = {**GOOD_BOT_STATE, "allow_proactive_msg": False, "member_role": "member"}
+        with caplog.at_level(logging.INFO):
+            assert _self_check(env) == ""
+        [(to, text, _)] = env.c2c
+        assert to == OWNER and "2 个群里有 1 个群的设置要处理" in text and "【测试群】" in text
+        assert "不是群管理员" in text and "主动在群聊内发言" in text and ga.BOT_SETTINGS_PATH in text
+        assert "Self-check: 1 of 2 groups need attention" in caplog.text
+        assert env.adapter._ga_bot_ids[GROUP] == "BOT0PENID"
+        f = Path(t) / ga.SELF_CHECK_FILENAME
+        assert oct(f.stat().st_mode & 0o777) == "0o600"
+
+
+def test_self_check_all_ok_logs_only(no_self_check_gap, caplog):
+    with tmpdir() as t:
+        env = Env(Path(t), groups=(GROUP, OTHER_GROUP))
+        with caplog.at_level(logging.INFO):
+            _self_check(env)
+        assert env.c2c == [] and "Self-check: 2 groups OK" in caplog.text
+
+
+def test_self_check_lookup_error_is_reported(no_self_check_gap):
+    with tmpdir() as t:
+        env = Env(Path(t))
+        env.bot_states[GROUP] = RuntimeError("QQ Bot API error [400] 机器人不是群成员")
+        _self_check(env)
+        assert "查不到机器人在这个群的状态" in env.c2c[0][1] and "机器人不是群成员" in env.c2c[0][1]
+
+
+def test_self_check_does_not_repeat_and_tells_when_things_change(no_self_check_gap):
+    with tmpdir() as t:
+        env = Env(Path(t))
+        env.bot_states[GROUP] = {**GOOD_BOT_STATE, "allow_proactive_msg": False}
+        _self_check(env)
+        assert len(env.c2c) == 1
+        restarted = Env(Path(t))  # same data dir, same problem: no new reminder
+        restarted.bot_states[GROUP] = {**GOOD_BOT_STATE, "allow_proactive_msg": False}
+        _self_check(restarted)
+        assert restarted.c2c == []
+        restarted.bot_states[GROUP] = {**GOOD_BOT_STATE, "member_role": "member"}  # a different problem
+        _self_check(restarted)
+        assert len(restarted.c2c) == 1 and "不是群管理员" in restarted.c2c[-1][1]
+        restarted.bot_states[GROUP] = GOOD_BOT_STATE  # fixed
+        _self_check(restarted)
+        assert len(restarted.c2c) == 2 and "之前提醒的问题都没有了" in restarted.c2c[-1][1]
+        _self_check(restarted)
+        assert len(restarted.c2c) == 2
+
+
+def test_self_check_reminder_that_failed_to_send_is_retried(no_self_check_gap, caplog):
+    with tmpdir() as t:
+        env = Env(Path(t))
+        env.bot_states[GROUP] = {**GOOD_BOT_STATE, "allow_proactive_msg": False}
+        sent = env.adapter._send_c2c_text
+
+        async def timeout(*args, **kwargs):
+            raise RuntimeError("QQ Bot API error [504] timeout")
+
+        env.adapter._send_c2c_text = timeout
+        with caplog.at_level(logging.WARNING):
+            _self_check(env)
+        assert "could not tell the owner, will retry" in caplog.text
+        assert not (Path(t) / ga.SELF_CHECK_FILENAME).exists()  # not remembered as reported
+        env.adapter._send_c2c_text = sent
+        _self_check(env)  # e.g. the next READY
+        assert len(env.c2c) == 1 and "主动在群聊内发言" in env.c2c[0][1]
+        _self_check(env)
+        assert len(env.c2c) == 1  # reported now; not repeated
+
+
+def test_self_check_command_only_for_owner(no_self_check_gap):
+    with tmpdir() as t:
+        env = Env(Path(t))
+        env.c2c_message("自检")
+        assert env.c2c[-1][1] == "机器人自检：1 个群全部正常。" and env.ingested == []
+        env.bot_states[GROUP] = {**GOOD_BOT_STATE, "recv_msg_setting": "only_mention"}
+        env.c2c_message(" 自检 ")
+        assert "（提示）消息范围是「仅@机器人的消息」" in env.c2c[-1][1]
+        sent = len(env.c2c)
+        env.c2c_message("自检", user=OTHER_USER)
+        assert len(env.c2c) == sent and env.ingested[-1][1] == "自检"  # goes to the agent
+
+
+def test_self_check_runs_on_ready_not_on_resumed(no_self_check_gap):
+    with tmpdir() as t:
+        env = Env(Path(t))
+        calls = []
+
+        async def fake_check(manual=False):
+            calls.append(manual)
+            return ""
+
+        async def no_sync():
+            return None
+
+        env.adapter._ga_self_check, env.adapter._ga_sync_pending_join_requests = fake_check, no_sync
+
+        async def run(event):
+            env.adapter._dispatch_payload({"op": 0, "t": event, "s": 1, "d": {"session_id": "s"}})
+            await asyncio.sleep(0.05)
+
+        for event in ("RESUMED", "READY"):
+            asyncio.run(run(event))
+        assert calls == [False]
+
+
+def test_self_check_spaces_groups(monkeypatch):
+    with tmpdir() as t:
+        env = Env(Path(t), groups=(GROUP, OTHER_GROUP, "GROUP0PENID000000000000000000777"))
+        sleeps = []
+
+        async def fake_sleep(seconds):
+            sleeps.append(seconds)
+
+        monkeypatch.setattr(gaa.asyncio, "sleep", fake_sleep)
+        _self_check(env)
+        assert sleeps == [2.0, 2.0]
+
+
+def test_msg_setting_events_run_the_check(no_self_check_gap):
+    with tmpdir() as t:
+        env = Env(Path(t))
+        env.bot_states[GROUP] = {**GOOD_BOT_STATE, "allow_proactive_msg": False}
+        env.event("GROUP_MSG_REJECT", {"group_openid": GROUP, "op_member_openid": OWNER})
+        assert "主动在群聊内发言" in env.c2c[-1][1]
+
+
+# ── Broadcast follow-ups (issue #44) ──
+
+def test_quota_write_failure_does_not_stop_the_broadcast(no_gap, caplog):
+    with tmpdir() as t:
+        env = Env(Path(t), groups=(GROUP, OTHER_GROUP))
+
+        def broken_mark(group_openid, now):
+            raise OSError("No space left on device")
+
+        env.adapter._ga_at_all.mark = broken_mark
+        env.c2c_message("公告全体 升级")
+        with caplog.at_level(logging.WARNING):
+            env.c2c_message(f"确认发送 {_code(env.c2c[-1][1])}")
+        assert sorted(g for g, _, _ in env.group_sends) == sorted([GROUP, OTHER_GROUP])
+        summary = env.c2c[-1][1]
+        assert summary.startswith("@全体成员 公告已发送：成功 2 个群，失败 0 个群。")
+        assert ga.BROADCAST_QUOTA_UNSAVED_HINT in summary and ga.BROADCAST_RESEND_HINT not in summary
+        assert caplog.text.count("could not record @all use") == 2
+
+
+def test_resend_hint_only_when_a_group_failed(no_gap):
+    with tmpdir() as t:
+        env = Env(Path(t), groups=(GROUP, OTHER_GROUP))
+        env.c2c_message("公告 全部成功")
+        env.c2c_message(f"确认发送 {_code(env.c2c[-1][1])}")
+        assert ga.BROADCAST_RESEND_HINT not in env.c2c[-1][1]
+        assert ga.BROADCAST_QUOTA_UNSAVED_HINT not in env.c2c[-1][1]
+
+        async def flaky(group_openid, content, reply_to=None, keyboard=None):
+            if group_openid == OTHER_GROUP:
+                raise RuntimeError("timeout")
+            return SendResult(success=True, message_id="m1")
+
+        env.adapter._send_group_text = flaky
+        env.c2c_message("公告 有一个失败")
+        env.c2c_message(f"确认发送 {_code(env.c2c[-1][1])}")
+        summary = env.c2c[-1][1]
+        assert "失败 1 个群" in summary and summary.splitlines()[-1] == ga.BROADCAST_RESEND_HINT
+
+
+# ── Spam watch: count ads and lead-offs, never act (issue #46) ──
+
+SPAM_RULES = ga.SpamWatchRules(allowed_domains=("lmuai.ai", "lmuai.com", "github.com"), new_member_hours=24)
+
+
+@pytest.mark.parametrize("text", [
+    "文档在 https://docs.lmuai.ai/cn/docs/guide/faq 里", "看 docs.lmuai.com 就行", "https://github.com/a/b 有例子",
+    "API 地址填 https://api.lmuai.ai/v1", "运行 install.sh 报错", "怎么加QQ群", "我想加vip套餐", "增加微调的接口有吗",
+    "订单号 ORDER_9F8E 已付款", "429 报错怎么办", "版本 1.52.0 有问题",
+    # issue #46 review: API versions, URLs glued to Chinese text or quotes, and keys are not hits
+    "base_url 后面要加 v1 吗", "我用的https://api.lmuai.com报错了", "https://api.lmuai.com，后面加/v1",
+    "“https://docs.lmuai.com”", "我的 key 是 sk-abcdefgh1wx1234567890123",
+])
+def test_ordinary_messages_are_not_hits(text):
+    assert ga.classify_message(text, None, SPAM_RULES) == ()
+
+
+@pytest.mark.parametrize("text, kind", [
+    ("便宜 key 看 https://cheap-api.example.top", "link"),
+    ("去 cheapkey.xyz 买", "link"),
+    ("ＨＴＴＰＳ://evil.example.com/x", "link"),  # full-width is folded first
+    ("需要的加v", "contact"), ("加微 详聊", "contact"), ("vx: abc_12345", "contact"), ("wx号abcdef1", "contact"),
+    ("有需要私聊我", "contact"), ("私我", "contact"), ("电话 138 0000 0000", "contact"),
+    ("qq：123456789", "contact"), ("带你赚钱", "contact"),
+    ("加群看evil.top领福利", "link"), ("加v12345678", "contact"), ("加 V 详聊", "contact"),
+])
+def test_ads_and_lead_offs_are_hits(text, kind):
+    assert kind in ga.classify_message(text, None, SPAM_RULES)
+
+
+def test_classify_is_fast_on_long_padded_messages():
+    import time as _time
+    for text in ("vx" + " " * 20000 + "!", "qq" + " " * 20000 + "x", "a." * 10000, "https://" + "a" * 20000):
+        start = _time.perf_counter()
+        ga.classify_message(text, None, SPAM_RULES)
+        assert _time.perf_counter() - start < 0.2, text[:10]
+
+
+def test_images_and_new_members():
+    pic = [{"content_type": "image/png", "url": "https://x.invalid/a.png"}]
+    assert ga.classify_message("", pic, SPAM_RULES) == ("image",)
+    assert ga.classify_message("", [{"content_type": "video/mp4"}], SPAM_RULES) == ()
+    assert ga.classify_message("你好", None, SPAM_RULES, new_member=True) == ("newbie",)
+
+
+def test_spam_watch_config():
+    rules = ga.parse_spam_watch({"allowed_domains": ["*.Lmuai.AI", "github.com."], "new_member_hours": 48})
+    assert rules.allowed_domains == ("lmuai.ai", "github.com") and rules.new_member_hours == 48
+    assert ga.parse_spam_watch(None) is None and ga.parse_spam_watch({"enabled": False}) is None
+    assert ga.parse_config({"spam_watch": "yes"}).spam_watch is None  # a bad section only turns it off
+
+
+def test_spam_stats_by_beijing_day_and_survive_restart():
+    with tmpdir() as t:
+        path = Path(t) / ga.SPAM_STATS_FILENAME
+        stats = ga.SpamStats(path)
+        base = 1_800_000_000
+        late = base - (base + 8 * 3600) % 86400 + 86400 - 60  # 23:59 Beijing
+        stats.record(GROUP, ("link",), late)
+        stats.record(GROUP, (), late + 120)  # 00:01 Beijing, next day
+        stats.flush(late + 120)
+        again = ga.SpamStats(path)
+        [(d2, c2), (d1, c1)] = again.recent(GROUP, late + 120)
+        assert d1 == ga.beijing_date(late) and d2 == ga.beijing_date(late + 120) and d1 != d2
+        assert c1 == {"total": 1, "link": 1} and c2 == {"total": 1}
+        assert oct(path.stat().st_mode & 0o777) == "0o600"
+
+
+def test_spam_stats_drop_old_days():
+    with tmpdir() as t:
+        stats = ga.SpamStats(Path(t) / ga.SPAM_STATS_FILENAME)
+        now = 1_800_000_000
+        stats.record(GROUP, (), now - 40 * 86400)
+        stats.record(GROUP, (), now)
+        stats.flush(now)
+        assert list(json.loads((Path(t) / ga.SPAM_STATS_FILENAME).read_text())[GROUP]) == [ga.beijing_date(now)]
+
+
+SPAM_YAML = """
+spam_watch:
+  allowed_domains: [lmuai.ai, lmuai.com, github.com]
+"""
+
+
+def _spam_env(t):
+    env = _buttons_env(t, extra=SPAM_YAML)
+    env.adapter._group_policy, env.adapter._group_allow_from = "allowlist", [GROUP]
+    env.adapter._ga_bot_ids[GROUP] = BOT
+    assert env.adapter._ga_config().spam_watch is not None
+    return env
+
+
+def _full_msg(env, content, member=MEMBER, attachments=None):
+    d = {"id": f"m-{time.monotonic_ns()}", "group_openid": GROUP, "content": content,
+         "author": {"member_openid": member}, "mentions": [], "timestamp": ""}
+    if attachments:
+        d["attachments"] = attachments
+    asyncio.run(env.adapter._ga_on_full_group_message(d))
+
+
+def test_full_messages_are_counted_and_logged_without_text(caplog):
+    with tmpdir() as t:
+        env = _spam_env(t)
+        with caplog.at_level(logging.INFO):
+            _full_msg(env, "需要便宜 key 的私聊我 https://cheap.example.top")
+            _full_msg(env, "大家好")
+        [(_, counts)] = env.adapter._ga_spam_stats.recent(GROUP, time.time())
+        assert counts == {"total": 2, "link": 1, "contact": 1}
+        assert f"Spam watch: group={GROUP[:8]} member={MEMBER[:8]} kinds=link,contact" in caplog.text
+        assert "cheap.example" not in caplog.text and GROUP not in caplog.text.replace(f"group={GROUP[:8]}", "")
+        assert env.group_sends == [] and env.ingested == []  # nothing answered, nothing removed
+
+
+def test_new_member_messages_count_as_newbie():
+    with tmpdir() as t:
+        env = _spam_env(t)
+        env.event("GROUP_MEMBER_ADD", {"group_openid": GROUP, "member_openid": MEMBER})
+        _full_msg(env, "你好")
+        _full_msg(env, "你好", member=OTHER_USER)
+        [(_, counts)] = env.adapter._ga_spam_stats.recent(GROUP, time.time())
+        assert counts == {"total": 2, "newbie": 1}
+
+
+def test_spam_watch_off_counts_nothing():
+    with tmpdir() as t:
+        env = _buttons_env(t, extra="")
+        env.adapter._group_policy, env.adapter._group_allow_from = "allowlist", [GROUP]
+        assert env.adapter._ga_config().spam_watch is None
+        _full_msg(env, "加v")
+        assert env.adapter._ga_spam_stats.recent(GROUP, time.time()) == []
+
+
+def test_spam_stats_command_only_for_owner():
+    with tmpdir() as t:
+        env = _spam_env(t)
+        _full_msg(env, "加v 详聊")
+        env.c2c_message("群统计")
+        reply = env.c2c[-1][1]
+        assert reply.startswith("群统计（最近 7 天") and "【测试群】" in reply
+        assert "消息 1，外部链接 0，联系方式 1，图片 0，新人发言 0" in reply and env.ingested == []
+        assert (Path(t) / ga.SPAM_STATS_FILENAME).exists()  # flushed before the report
+        sent = len(env.c2c)
+        env.c2c_message("群统计", user=OTHER_USER)
+        assert len(env.c2c) == sent and env.ingested[-1][1] == "群统计"
 
 
 # ── Private-chat follow-up via recall messages (issue #48) ──
