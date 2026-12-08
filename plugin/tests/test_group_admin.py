@@ -10,6 +10,7 @@ from __future__ import annotations
 import asyncio
 import atexit
 import importlib.util
+import json
 import logging
 import os
 import shutil
@@ -2457,3 +2458,148 @@ def test_resend_hint_only_when_a_group_failed(no_gap):
         summary = env.c2c[-1][1]
         assert "失败 1 个群" in summary and summary.splitlines()[-1] == ga.BROADCAST_RESEND_HINT
 
+
+# ── Spam watch: count ads and lead-offs, never act (issue #46) ──
+
+SPAM_RULES = ga.SpamWatchRules(allowed_domains=("lmuai.ai", "lmuai.com", "github.com"), new_member_hours=24)
+
+
+@pytest.mark.parametrize("text", [
+    "文档在 https://docs.lmuai.ai/cn/docs/guide/faq 里", "看 docs.lmuai.com 就行", "https://github.com/a/b 有例子",
+    "API 地址填 https://api.lmuai.ai/v1", "运行 install.sh 报错", "怎么加QQ群", "我想加vip套餐", "增加微调的接口有吗",
+    "订单号 ORDER_9F8E 已付款", "429 报错怎么办", "版本 1.52.0 有问题",
+    # issue #46 review: API versions, URLs glued to Chinese text or quotes, and keys are not hits
+    "base_url 后面要加 v1 吗", "我用的https://api.lmuai.com报错了", "https://api.lmuai.com，后面加/v1",
+    "“https://docs.lmuai.com”", "我的 key 是 sk-abcdefgh1wx1234567890123",
+])
+def test_ordinary_messages_are_not_hits(text):
+    assert ga.classify_message(text, None, SPAM_RULES) == ()
+
+
+@pytest.mark.parametrize("text, kind", [
+    ("便宜 key 看 https://cheap-api.example.top", "link"),
+    ("去 cheapkey.xyz 买", "link"),
+    ("ＨＴＴＰＳ://evil.example.com/x", "link"),  # full-width is folded first
+    ("需要的加v", "contact"), ("加微 详聊", "contact"), ("vx: abc_12345", "contact"), ("wx号abcdef1", "contact"),
+    ("有需要私聊我", "contact"), ("私我", "contact"), ("电话 138 0000 0000", "contact"),
+    ("qq：123456789", "contact"), ("带你赚钱", "contact"),
+    ("加群看evil.top领福利", "link"), ("加v12345678", "contact"), ("加 V 详聊", "contact"),
+])
+def test_ads_and_lead_offs_are_hits(text, kind):
+    assert kind in ga.classify_message(text, None, SPAM_RULES)
+
+
+def test_classify_is_fast_on_long_padded_messages():
+    import time as _time
+    for text in ("vx" + " " * 20000 + "!", "qq" + " " * 20000 + "x", "a." * 10000, "https://" + "a" * 20000):
+        start = _time.perf_counter()
+        ga.classify_message(text, None, SPAM_RULES)
+        assert _time.perf_counter() - start < 0.2, text[:10]
+
+
+def test_images_and_new_members():
+    pic = [{"content_type": "image/png", "url": "https://x.invalid/a.png"}]
+    assert ga.classify_message("", pic, SPAM_RULES) == ("image",)
+    assert ga.classify_message("", [{"content_type": "video/mp4"}], SPAM_RULES) == ()
+    assert ga.classify_message("你好", None, SPAM_RULES, new_member=True) == ("newbie",)
+
+
+def test_spam_watch_config():
+    rules = ga.parse_spam_watch({"allowed_domains": ["*.Lmuai.AI", "github.com."], "new_member_hours": 48})
+    assert rules.allowed_domains == ("lmuai.ai", "github.com") and rules.new_member_hours == 48
+    assert ga.parse_spam_watch(None) is None and ga.parse_spam_watch({"enabled": False}) is None
+    assert ga.parse_config({"spam_watch": "yes"}).spam_watch is None  # a bad section only turns it off
+
+
+def test_spam_stats_by_beijing_day_and_survive_restart():
+    with tmpdir() as t:
+        path = Path(t) / ga.SPAM_STATS_FILENAME
+        stats = ga.SpamStats(path)
+        base = 1_800_000_000
+        late = base - (base + 8 * 3600) % 86400 + 86400 - 60  # 23:59 Beijing
+        stats.record(GROUP, ("link",), late)
+        stats.record(GROUP, (), late + 120)  # 00:01 Beijing, next day
+        stats.flush(late + 120)
+        again = ga.SpamStats(path)
+        [(d2, c2), (d1, c1)] = again.recent(GROUP, late + 120)
+        assert d1 == ga.beijing_date(late) and d2 == ga.beijing_date(late + 120) and d1 != d2
+        assert c1 == {"total": 1, "link": 1} and c2 == {"total": 1}
+        assert oct(path.stat().st_mode & 0o777) == "0o600"
+
+
+def test_spam_stats_drop_old_days():
+    with tmpdir() as t:
+        stats = ga.SpamStats(Path(t) / ga.SPAM_STATS_FILENAME)
+        now = 1_800_000_000
+        stats.record(GROUP, (), now - 40 * 86400)
+        stats.record(GROUP, (), now)
+        stats.flush(now)
+        assert list(json.loads((Path(t) / ga.SPAM_STATS_FILENAME).read_text())[GROUP]) == [ga.beijing_date(now)]
+
+
+SPAM_YAML = """
+spam_watch:
+  allowed_domains: [lmuai.ai, lmuai.com, github.com]
+"""
+
+
+def _spam_env(t):
+    env = _buttons_env(t, extra=SPAM_YAML)
+    env.adapter._group_policy, env.adapter._group_allow_from = "allowlist", [GROUP]
+    env.adapter._ga_bot_ids[GROUP] = BOT
+    assert env.adapter._ga_config().spam_watch is not None
+    return env
+
+
+def _full_msg(env, content, member=MEMBER, attachments=None):
+    d = {"id": f"m-{time.monotonic_ns()}", "group_openid": GROUP, "content": content,
+         "author": {"member_openid": member}, "mentions": [], "timestamp": ""}
+    if attachments:
+        d["attachments"] = attachments
+    asyncio.run(env.adapter._ga_on_full_group_message(d))
+
+
+def test_full_messages_are_counted_and_logged_without_text(caplog):
+    with tmpdir() as t:
+        env = _spam_env(t)
+        with caplog.at_level(logging.INFO):
+            _full_msg(env, "需要便宜 key 的私聊我 https://cheap.example.top")
+            _full_msg(env, "大家好")
+        [(_, counts)] = env.adapter._ga_spam_stats.recent(GROUP, time.time())
+        assert counts == {"total": 2, "link": 1, "contact": 1}
+        assert f"Spam watch: group={GROUP[:8]} member={MEMBER[:8]} kinds=link,contact" in caplog.text
+        assert "cheap.example" not in caplog.text and GROUP not in caplog.text.replace(f"group={GROUP[:8]}", "")
+        assert env.group_sends == [] and env.ingested == []  # nothing answered, nothing removed
+
+
+def test_new_member_messages_count_as_newbie():
+    with tmpdir() as t:
+        env = _spam_env(t)
+        env.event("GROUP_MEMBER_ADD", {"group_openid": GROUP, "member_openid": MEMBER})
+        _full_msg(env, "你好")
+        _full_msg(env, "你好", member=OTHER_USER)
+        [(_, counts)] = env.adapter._ga_spam_stats.recent(GROUP, time.time())
+        assert counts == {"total": 2, "newbie": 1}
+
+
+def test_spam_watch_off_counts_nothing():
+    with tmpdir() as t:
+        env = _buttons_env(t, extra="")
+        env.adapter._group_policy, env.adapter._group_allow_from = "allowlist", [GROUP]
+        assert env.adapter._ga_config().spam_watch is None
+        _full_msg(env, "加v")
+        assert env.adapter._ga_spam_stats.recent(GROUP, time.time()) == []
+
+
+def test_spam_stats_command_only_for_owner():
+    with tmpdir() as t:
+        env = _spam_env(t)
+        _full_msg(env, "加v 详聊")
+        env.c2c_message("群统计")
+        reply = env.c2c[-1][1]
+        assert reply.startswith("群统计（最近 7 天") and "【测试群】" in reply
+        assert "消息 1，外部链接 0，联系方式 1，图片 0，新人发言 0" in reply and env.ingested == []
+        assert (Path(t) / ga.SPAM_STATS_FILENAME).exists()  # flushed before the report
+        sent = len(env.c2c)
+        env.c2c_message("群统计", user=OTHER_USER)
+        assert len(env.c2c) == sent and env.ingested[-1][1] == "群统计"

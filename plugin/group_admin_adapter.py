@@ -96,6 +96,8 @@ class GroupAdminQQAdapter(QQAdapter):
         self._ga_self_check_store = ga.SelfCheckStore(
             Path(ga_pending_path or default_pending).parent / ga.SELF_CHECK_FILENAME)
         self._ga_self_check_lock = asyncio.Lock()
+        self._ga_spam_stats = ga.SpamStats(Path(ga_pending_path or default_pending).parent / ga.SPAM_STATS_FILENAME)
+        self._ga_joined: dict = {}  # (group, member) -> join time, memory only (issue #46)
         self._ga_draft: Optional[ga.BroadcastDraft] = None  # the owner's broadcast waiting for 确认发送
         self._ga_group_names: dict[str, str] = {}
         self._ga_tasks: set = set()
@@ -178,6 +180,8 @@ class GroupAdminQQAdapter(QQAdapter):
                         self._log_tag, self._group_policy, group_openid)
             await super()._handle_group_message(d, msg_id, content, author, timestamp)
             return
+        if group_openid and not author.get("bot"):  # "仅@机器人的消息" mode: only @ messages get counted
+            self._ga_watch_spam(d, group_openid, member, content)
         await self._ga_group_turn(d, msg_id, content, author, timestamp)
 
     # ── Continuous chat: GROUP_MESSAGE_CREATE, recent messages as context, follow-ups without @ ──
@@ -198,6 +202,7 @@ class GroupAdminQQAdapter(QQAdapter):
         if not group_openid or not self._is_group_allowed(group_openid, member) or author.get("bot"):
             return
         content = kb.neutralize_tags(d.get("content")).strip()
+        self._ga_watch_spam(d, group_openid, member, content)
         mentions = [m for m in d.get("mentions") or [] if isinstance(m, dict)]
         bot_id = await self._ga_bot_openid(group_openid)
         to_bot = [m for m in mentions if m.get("is_you") or (bot_id and m.get("member_openid") == bot_id)
@@ -216,6 +221,37 @@ class GroupAdminQQAdapter(QQAdapter):
         if to_others:
             self._ga_chat.close_window(group_openid, member)
         self._ga_chat.record(group_openid, ga.display_name(author), self._ga_strip_mentions(content), now)
+
+    def _ga_watch_spam(self, d: dict, group_openid: str, member: str, content: str) -> None:
+        """Count one group message for 群统计 (issue #46): links, contact lead-offs, images, people
+        who joined lately. Never acts on the message; logs only kinds and 8-character id prefixes."""
+        rules = self._ga_config().spam_watch
+        if rules is None:
+            return
+        try:
+            now = time.time()
+            joined = self._ga_joined.get((group_openid, member))
+            newbie = joined is not None and now - joined <= rules.new_member_hours * 3600
+            kinds = ga.classify_message(self._ga_strip_mentions(content), d.get("attachments"), rules,
+                                        new_member=newbie)
+            self._ga_spam_stats.record(group_openid, kinds, now)
+            if kinds:
+                logger.info("[%s] Spam watch: group=%s member=%s kinds=%s", self._log_tag, group_openid[:8],
+                            member[:8], ",".join(kinds))
+        except Exception as exc:  # counting must never get in the way of answering
+            logger.warning("[%s] Spam watch failed: %s", self._log_tag, exc)
+
+    async def _ga_spam_stats_reply(self) -> str:
+        cfg = self._ga_config()
+        now = time.time()
+        try:
+            self._ga_spam_stats.flush(now)
+        except Exception as exc:
+            logger.warning("[%s] Spam stats: could not save: %s", self._log_tag, exc)
+        if cfg.spam_watch is None:
+            return "群统计没有开：qq_group_admin.yaml 里没有 spam_watch，或者 enabled 是 false。"
+        rows = [(await self._ga_group_label(g), self._ga_spam_stats.recent(g, now)) for g in sorted(cfg.groups)]
+        return ga.format_spam_stats(rows)
 
     @staticmethod
     def _ga_strip_mentions(content: str) -> str:
@@ -356,6 +392,10 @@ class GroupAdminQQAdapter(QQAdapter):
         if is_owner and ga.is_self_check_command(content):
             logger.info("[%s] Owner self-check command intercepted (not sent to agent)", self._log_tag)
             await self._ga_reply_owner(user_openid, await self._ga_self_check(manual=True), msg_id)
+            return
+        if is_owner and ga.is_spam_stats_command(content):
+            logger.info("[%s] Owner spam stats command intercepted (not sent to agent)", self._log_tag)
+            await self._ga_reply_owner(user_openid, await self._ga_spam_stats_reply(), msg_id)
             return
         if is_owner and await self._ga_broadcast_step(cfg, content, user_openid, msg_id):
             return
@@ -685,6 +725,11 @@ class GroupAdminQQAdapter(QQAdapter):
             logger.info("[%s] GROUP_MEMBER_ADD ignored (group not configured): group_openid=%s",
                         self._log_tag, group_openid)
             return
+        if member_openid:  # for 群统计's "新人发言" (issue #46)
+            self._ga_joined.pop((group_openid, member_openid), None)
+            self._ga_joined[(group_openid, member_openid)] = time.time()
+            while len(self._ga_joined) > ga.NEW_MEMBER_MAX:
+                del self._ga_joined[next(iter(self._ga_joined))]
         cleared = self._ga_pending.discard_member(group_openid, member_openid)
         if cleared is not None:
             logger.info("[%s] Pending join request #%d cleared: member joined", self._log_tag, cleared)
