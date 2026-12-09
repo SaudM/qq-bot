@@ -1,0 +1,11 @@
+# 仓库是公开的，任何人都能提 PR。下面这些文件决定发布时在本机和生产服务器上执行什么
+# （发布的人带着生产 SSH 权限跑 scripts/deploy.sh 和 .claude/skills/ 里的脚本，Claude Code 也会照 SKILL.md 做），
+# 以及镜像里跑什么，所以改动必须由负责人审过才能合并（main 开了分支保护：要求代码负责人审核）。
+/.claude/        @SaudM
+/.github/        @SaudM
+/scripts/        @SaudM
+/deploy/         @SaudM
+/docker/         @SaudM
+/Dockerfile      @SaudM
+/plugin/         @SaudM
+/config/         @SaudM
