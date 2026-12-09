@@ -3349,3 +3349,22 @@ def test_feedback_ticket_goes_to_admin_group():
         assert env.c2c == []
         assert [g for g, text, _ in env.group_sends if "转人工工单" in text] == [ADMIN]
 
+
+
+def test_admin_group_in_full_message_mode_takes_at_commands_ignores_chat():
+    """"获取群内全部消息" in the admin group: QQ sends only GROUP_MESSAGE_CREATE, @-messages included."""
+    with tmpdir() as t:
+        env = _admin_env(t)
+        env.bot_states[ADMIN] = {**GOOD_BOT_STATE, "member_openid": "ADMINBOT"}
+
+        def full(content, mentions=()):
+            d = {"id": f"m-{time.monotonic_ns()}", "group_openid": ADMIN, "content": content, "timestamp": "",
+                 "author": {"member_openid": TEAM_A, "member_nickname": "小李"},
+                 "mentions": [{"member_openid": m, "bot": True} for m in mentions]}
+            asyncio.run(env.adapter._ga_on_full_group_message(d))
+            return d["id"]
+
+        full("大家下午好")  # team chat, no @: ignored
+        assert env.group_sends == [] and env.ingested == []
+        msg_id = full("<@ADMINBOT> 你好", mentions=["ADMINBOT"])
+        assert env.group_sends == [(ADMIN, ga.ADMIN_GROUP_HELP, msg_id)] and env.ingested == []
