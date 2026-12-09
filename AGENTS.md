@@ -71,6 +71,8 @@
 
 - 开工前先 `git fetch`，从最新的 `origin/main` 切分支（一个 issue 一个分支），提 PR 到 `main`，不直接推 `main`。
 - PR 正文按 `.github/pull_request_template.md` 写，尤其是「发布时要做的事」：有没有新的 `.env` 变量、要不要改 QQ 开放平台、要不要重新同步面板菜单、要人工验收什么。新增了这类事项，同时更新 `deploy/发布检查清单.md` 和本文的「本地验收时的配置」。
+- 推送、提 PR 之前，先把 `origin/main` 的最新提交合进自己的功能分支，冲突在功能分支上解决，解决完重跑测试。不要把功能分支合进本地 `main`：本地 `main` 只用 `git merge --ff-only origin/main` 跟远端，自己不在上面提交，这样它永远不会和远端分叉。几个 PR 改同一批文件时先定合并顺序，前一个合进 `main` 后，后一个再更新一次分支。
+- PR 合并后：本地 `main` 快进到 `origin/main`，跑一遍测试，删掉已合并的本地分支。负责人本机的插件（`~/.hermes/plugins/platforms/qqbot/`）也重新装成 `main` 的 `plugin/` 再重启，因为审查的人可能在 GitHub 上加了提交、解决了冲突，不重装的话本机跑的就和 `main` 对不上（12-08 出现过一次）。
 - 测试一律用假值，不写真实的群号、openid、关键词、密钥。
 - 跑测试：本机用 Hermes 的 Python 跑 `python -m pytest -q plugin/tests docker/tests`（插件依赖 Hermes 的模块）；出包时 `scripts/release.sh` 会在镜像里再跑一遍。
 - 插件只复写内置 QQ 适配器的最小钩子，不整段拷贝内置代码。
