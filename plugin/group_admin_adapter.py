@@ -497,7 +497,12 @@ class GroupAdminQQAdapter(QQAdapter):
     def _build_text_body(self, content: str, reply_to: Optional[str] = None) -> dict[str, Any]:
         """Passive replies quote the message they answer (``ignore_get_message_error``: still sent
         when that message was recalled). The bundled body adds message_reference only without
-        markdown; if QQ ever refuses it with markdown, ``_send_text_to`` drops it."""
+        markdown; if QQ ever refuses it with markdown, ``_send_text_to`` drops it.
+
+        ``message_id`` is the event's message id (``ROBOT1.0_…``), not the ``REFIDX_…`` msg_idx the
+        API docs describe: checked by hand (issue #43), the quote shows above the answer in group and
+        private chats on Mac QQ (2026-12-08) and iOS QQ (2026-12-09). If it stops showing, switch to
+        the msg_idx from the event's ``message_scene.ext`` (plan in #43)."""
         body = super()._build_text_body(content, reply_to)
         if reply_to and self._ga_quote_ok and "message_reference" not in body:
             body["message_reference"] = {"message_id": reply_to, "ignore_get_message_error": True}
