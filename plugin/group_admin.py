@@ -13,6 +13,7 @@ import re
 import time
 import unicodedata
 from dataclasses import dataclass
+from datetime import date, timedelta
 from pathlib import Path
 from typing import Any, Optional
 
@@ -26,6 +27,13 @@ ALREADY_APPROVED = "already_approved"
 REJECT = "reject"
 APPROVE = "approve"
 FORWARD = "forward"
+
+# Order numbers (issue #64): prefix + order date YYYYMMDD + 8 letters/digits, as sub2api writes them
+# (generateOutTradeNo). A review group's applicant passes with one dated within the last N days.
+DEFAULT_ORDER_PREFIX = "sub2_"
+DEFAULT_ORDER_MAX_AGE_DAYS = 30
+MAX_ORDER_MAX_AGE_DAYS = 365
+ORDER_PREFIX_RE = re.compile(r"^[A-Za-z0-9_-]{1,32}$")
 
 # Reason sent with an automatic decline (shown to the applicant by QQ).
 AUTO_REJECT_REASON = "未通过审核"
@@ -57,8 +65,9 @@ class FollowupRule:
 class GroupAdminConfig:
     owner_openid: str = ""
     groups: frozenset = frozenset()
-    open_groups: frozenset = frozenset()  # join requests pass without a keyword (reject list still applies)
-    approve_keywords: tuple = ()
+    open_groups: frozenset = frozenset()  # join requests pass without an order number (reject list still applies)
+    order_prefix: str = DEFAULT_ORDER_PREFIX  # issue #64
+    order_max_age_days: int = DEFAULT_ORDER_MAX_AGE_DAYS  # today and the N-1 days before it, Beijing time
     reject_keywords: tuple = ()
     welcome_text: str = ""
     welcome_buttons: tuple = ()  # rows (tuples) of WelcomeButton
@@ -78,7 +87,7 @@ class GroupAdminConfig:
         return self.active and str(group_openid or "") in self.groups
 
     def is_open(self, group_openid: str) -> bool:
-        """An open-review group: applicants need no keyword. Only counts for groups in ``groups``."""
+        """An open-review group: applicants need no order number. Only counts for groups in ``groups``."""
         group = str(group_openid or "")
         return group in self.open_groups and group in self.groups
 
@@ -379,6 +388,14 @@ def parse_config(data: Any) -> GroupAdminConfig:
     except ValueError as exc:
         logger.warning("QQ group admin: wakeup_followup ignored, private follow-ups off: %s", exc)
         wakeup = None
+    if _str_list(data.get("approve_keywords"), "approve_keywords"):
+        logger.warning("QQ group admin: approve_keywords is no longer used (issue #64): review groups pass on a "
+                       "recent order number; remove it (QQBOT_APPROVE_KEYWORDS in .env)")
+    order_prefix = str(data.get("order_prefix") or "").strip()
+    if not ORDER_PREFIX_RE.match(order_prefix):
+        if data.get("order_prefix") is not None:
+            logger.warning("QQ group admin: order_prefix must be 1-32 letters, digits, _ or -; using the default")
+        order_prefix = DEFAULT_ORDER_PREFIX
     return GroupAdminConfig(
         wakeup=wakeup,
         welcome_buttons=welcome_buttons,
@@ -390,7 +407,9 @@ def parse_config(data: Any) -> GroupAdminConfig:
         owner_openid=str(data.get("owner_openid") or "").strip(),
         groups=frozenset(_str_list(data.get("groups"), "groups")),
         open_groups=frozenset(_str_list(data.get("open_groups"), "open_groups")),
-        approve_keywords=tuple(_str_list(data.get("approve_keywords"), "approve_keywords")),
+        order_prefix=order_prefix,
+        order_max_age_days=_int_setting(data, "order_max_age_days", DEFAULT_ORDER_MAX_AGE_DAYS, 1,
+                                        MAX_ORDER_MAX_AGE_DAYS),
         reject_keywords=tuple(_str_list(data.get("reject_keywords"), "reject_keywords")),
         welcome_text=welcome.strip("\n"),
     )
@@ -422,10 +441,10 @@ class ConfigFile:
             with open(self.path, encoding="utf-8-sig") as fh:
                 self._config = parse_config(fast_safe_load(fh))
             logger.info(
-                "QQ group admin: config loaded from %s (active=%s, groups=%d, open_groups=%d, keywords=%d, rejects=%d, "
+                "QQ group admin: config loaded from %s (active=%s, groups=%d, open_groups=%d, order_days=%d, rejects=%d, "
                 "welcome_button_rows=%d, followup_rules=%d, spam_watch=%s, wakeup_followup=%s)",
                 self.path, self._config.active, len(self._config.groups), len(self._config.open_groups),
-                len(self._config.approve_keywords),
+                self._config.order_max_age_days,
                 len(self._config.reject_keywords), len(self._config.welcome_buttons), len(self._config.followups),
                 "on" if self._config.spam_watch else "off", "on" if self._config.wakeup else "off")
         except Exception as exc:
@@ -451,15 +470,6 @@ def _applicant_texts(event: dict) -> list:
     texts = [str(_verify_info(event).get("verify_message") or "")]
     texts += [str(item.get("answer") or "") for item in _qa_list(event)]
     return [text for text in texts if text]
-
-
-def matches_keywords(event: dict, keywords) -> bool:
-    """True when verify_message or any review answer contains a keyword (case-insensitive,
-    keywords stripped of surrounding whitespace, empty keywords ignored)."""
-    needles = [str(k).strip().lower() for k in keywords or () if str(k).strip()]
-    if not needles:
-        return False
-    return any(needle in text.lower() for text in _applicant_texts(event) for needle in needles)
 
 
 # Spaces, "-" and "." between two digits: "1000 000-0001" is read as "10000000001".
@@ -500,18 +510,48 @@ def find_reject(event: dict, rejects) -> Optional[int]:
     return None
 
 
-def decide_join_request(event: dict, keywords, rejects=(), open_group: bool = False) -> str:
+def beijing_today(now: Optional[float] = None) -> date:
+    """Today's date in Beijing (UTC+8, no DST) at Unix time *now* (default: the current time)."""
+    return date(1970, 1, 1) + timedelta(days=_beijing_day(time.time() if now is None else now))
+
+
+def has_recent_order(event: dict, prefix: str, max_age_days: int, today: date) -> bool:
+    """True when the applicant's text holds an order number ``prefix + YYYYMMDD + 8 letters/digits``
+    whose date is a real day from *today* back to ``max_age_days - 1`` days before it (issue #64).
+
+    The text is NFKC-folded and lower-cased, so full-width characters and any letter case count; the
+    letters and digits right before the prefix and right after the 8-character tail must not be
+    letters or digits (a 7- or 9-character tail is not an order number). Future dates and impossible
+    dates (month 13 ...) never pass. Any one valid number among several is enough."""
+    prefix = _fold(prefix).strip()
+    if not prefix or max_age_days < 1:
+        return False
+    pattern = re.compile(rf"(?<![0-9a-z]){re.escape(prefix)}([0-9]{{4}})([0-9]{{2}})([0-9]{{2}})[0-9a-z]{{8}}(?![0-9a-z])")
+    for text in _applicant_texts(event):
+        for match in pattern.finditer(_fold(text)):
+            try:
+                ordered = date(int(match.group(1)), int(match.group(2)), int(match.group(3)))
+            except ValueError:
+                continue
+            if 0 <= (today - ordered).days < max_age_days:
+                return True
+    return False
+
+
+def decide_join_request(event: dict, prefix: str, max_age_days: int, rejects=(), open_group: bool = False,
+                        today: Optional[date] = None) -> str:
     """a) auto_approved present -> ALREADY_APPROVED (the adapter still checks the reject list, to warn
-    the owner); b) reject-list hit -> REJECT, even with a correct answer or risk tips;
-    c) risk_tips -> FORWARD regardless of answers; d) open group (no keyword needed) or keyword hit
-    -> APPROVE; e) otherwise FORWARD."""
+    the owner); b) reject-list hit -> REJECT, even with a recent order number or risk tips;
+    c) risk_tips -> FORWARD regardless of answers; d) open group (no order number needed) or an order
+    number dated within the last *max_age_days* days, Beijing time (issue #64) -> APPROVE;
+    e) otherwise FORWARD."""
     if event.get("auto_approved") is not None:
         return ALREADY_APPROVED
     if find_reject(event, rejects) is not None:
         return REJECT
     if str(event.get("risk_tips") or "").strip():
         return FORWARD
-    if open_group or matches_keywords(event, keywords):
+    if open_group or has_recent_order(event, prefix, max_age_days, today or beijing_today()):
         return APPROVE
     return FORWARD
 

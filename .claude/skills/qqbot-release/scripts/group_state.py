@@ -81,7 +81,7 @@ def main():
             issues.append("消息范围不是「获取群内全部消息」：没有连续对话（只是提示）")
         if sj != 200:
             issues.append("入群申请接口不可用")
-        print(f"{name:<14} {'开放' if g in open_groups else '关键词':<4} {role:<6} {str(proactive):<6} {recv:<14} {join}")
+        print(f"{name:<14} {'开放' if g in open_groups else '订单号':<4} {role:<6} {str(proactive):<6} {recv:<14} {join}")
         for msg in issues:
             print(f"    - {msg}")
         problems += sum(1 for m in issues if "只是提示" not in m)
