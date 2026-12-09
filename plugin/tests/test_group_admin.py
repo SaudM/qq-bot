@@ -2943,3 +2943,200 @@ def test_typed_answer_works_like_the_button_and_strangers_or_group_clicks_get_no
         assert [c[0] for c in env.c2c] == [OWNER, MEMBER] and env.c2c[1][1] == ga.WAKEUP_HUMAN_REPLY
         env.c2c_message("还没解决", user=MEMBER)  # nothing open any more: the agent answers
         assert len(env.ingested) == ingested + 1
+
+
+# ── Blacklist (issue #66): 最近退群 → 拉黑 N, blacklisted members are declined ──
+
+def _left(env, member=MEMBER, group=GROUP, when=None):
+    env.event("GROUP_MEMBER_REMOVE", {"group_openid": group, "member_openid": member,
+                                      "timestamp": int(when if when is not None else time.time()), "union_openid": ""})
+
+
+def test_blacklist_commands_and_button_parse():
+    assert ga.parse_owner_command("拉黑 3") == ga.OwnerCommand("blacklist", "拉黑", 3)
+    assert ga.parse_owner_command(" 移出黑名单3 ") == ga.OwnerCommand("unblacklist", "移出黑名单", 3)
+    assert ga.parse_owner_command("踢出拉黑 3") == ga.OwnerCommand("ban", "踢出拉黑", 3)  # unchanged
+    assert ga.parse_button_data("ga:blacklist:2") == ga.OwnerCommand("blacklist", "拉黑", 2)
+    assert ga.parse_button_data("ga:unblacklist:2") is None  # no button for that, text only
+    assert ga.is_leaves_command(" 最近退群 ") and not ga.is_leaves_command("最近退群了吗")
+    assert ga.is_blacklist_command("黑名单") and not ga.is_blacklist_command("黑名单 1")
+
+
+def test_member_remove_is_recorded_with_seen_nickname_only_for_configured_groups(caplog):
+    with tmpdir() as t:
+        env = Env(Path(t))
+        env.event("GROUP_JOIN_REQUEST", join_request())  # the nickname 小明 is seen here
+        env.c2c.clear()
+        caplog.set_level(logging.INFO)
+        _left(env, when=1_800_000_000)
+        _left(env, group=OTHER_GROUP)
+        assert env.adapter._ga_leaves.numbers() == [1]
+        assert env.adapter._ga_leaves.get(1) == {"group_openid": GROUP, "member_openid": MEMBER,
+                                                 "username": "小明", "left_at": 1_800_000_000}
+        assert env.c2c == []  # leaving never messages the owner
+        logs = "\n".join(r.getMessage() for r in caplog.records)
+        assert "leave #1" in logs and "小明" not in logs
+        assert env.make_adapter()._ga_leaves.numbers() == [1]  # survives a restart
+        assert oct((Path(t) / ga.LEAVES_FILENAME).stat().st_mode & 0o777) == "0o600"
+
+
+def test_member_add_looks_the_nickname_up_while_the_member_is_still_there():
+    with tmpdir() as t:
+        env = Env(Path(t))
+        env.event("GROUP_MEMBER_ADD", {"group_openid": GROUP, "member_openid": "NEWBIE0000000000000000000000001"})
+        assert any(path.endswith("/members/NEWBIE0000000000000000000000001") for _, path in env.api_calls)
+
+
+def test_leave_log_keeps_30_days_and_100_entries():
+    with tmpdir() as t:
+        log = ga.LeaveLog(Path(t) / ga.LEAVES_FILENAME)
+        now = 1_800_000_000
+        log.add(GROUP, "OLD", "", now - 31 * 86400)
+        log.add(GROUP, "M0", "", now)
+        assert [e["member_openid"] for _, e in log.recent(now)] == ["M0"] and log.numbers() == [2]
+        for i in range(1, 120):
+            log.add(GROUP, f"M{i}", "", now)
+        assert len(log.numbers()) == ga.LEAVES_MAX_ENTRIES and log.numbers()[-1] == 121
+        log.add(GROUP, "LATE", "", now)
+        assert [n for n, _ in log.recent(now, limit=3)] == [122, 121, 120]
+        assert log.recent(now + 8 * 86400) == []  # older than 7 days: not reported
+
+
+def test_leaves_command_lists_newest_first_with_buttons_and_text_fallback():
+    with tmpdir() as t:
+        env = Env(Path(t))
+        _left(env, member="AAAA0000BBBB")
+        _left(env)
+        msg_id = env.c2c_message("最近退群")
+        (to, text, reply_to), = env.c2c
+        assert to == OWNER and reply_to == msg_id
+        lines = text.splitlines()
+        assert lines[1].startswith("2. （无昵称）（MEMBER0P），测试群，") and lines[1].endswith("离开")
+        assert lines[2].startswith("1. （无昵称）（AAAA0000），测试群，")
+        assert lines[-1] == "要拉黑的，点下面的按钮，或回复：拉黑 编号"
+        rows = env.keyboards[-1].to_dict()["content"]["rows"]
+        assert [b["action"]["data"] for r in rows for b in r["buttons"]] == ["ga:blacklist:2", "ga:blacklist:1"]
+        assert all(b["action"]["permission"] == {"type": 2} for r in rows for b in r["buttons"])
+        env.keyboard_error = RuntimeError("no buttons")
+        env.c2c_message("最近退群")
+        assert env.c2c[-1][1] == text and env.keyboards[-1] is None
+
+
+def test_leaves_and_blacklist_commands_only_for_the_owner():
+    with tmpdir() as t:
+        env = Env(Path(t))
+        _left(env)
+        for word in ("最近退群", "黑名单", "拉黑 1"):
+            env.c2c_message(word, user=OTHER_USER)
+            assert env.ingested[-1][1] == word  # an ordinary question for the model
+        assert env.c2c == [] and env.adapter._ga_blacklist.numbers() == []
+        _click(env, "ga:blacklist:1", operator=OTHER_USER)
+        assert env.adapter._ga_blacklist.numbers() == [] and env.acks[-1][1] != 0
+
+
+def test_blacklist_from_leaves_then_join_is_declined_in_every_group_and_owner_told(caplog):
+    with tmpdir() as t:
+        env = Env(Path(t), open_groups=(GROUP,))  # an open group: still declined
+        env.event("GROUP_JOIN_REQUEST", join_request(verify_info=None))
+        _left(env)
+        env.c2c.clear()
+        _click(env, "ga:blacklist:1")
+        assert "已拉黑 1：小明（黑名单编号 1）" in _last_reply(env)
+        assert env.adapter._ga_blacklist.find(MEMBER) == 1
+        env.c2c_message("拉黑 1")
+        assert env.c2c[-1][1] == "小明 已经在黑名单里了（黑名单编号 1）。"
+        env.http.calls.clear()
+        env.c2c.clear()
+        caplog.set_level(logging.INFO)
+        env.event("GROUP_JOIN_REQUEST", join_request(join_request_id="JRID-9", apply_at="2026-12-09T12:00:00+08:00"))
+        [call] = env.http.calls
+        assert call["json"] == {"op": "decline", "join_request_id": "JRID-9", "reject_reason": "未通过审核"}
+        assert env.c2c == [(OWNER, "已自动拒绝入群申请：申请人 小明，在机器人黑名单里（编号 1），群：测试群\n"
+                                   "误拉黑的话回复：移出黑名单 1", None)]
+        assert "blacklist #1" in "\n".join(r.getMessage() for r in caplog.records)
+        env.c2c_message("黑名单")
+        assert env.c2c[-1][1].splitlines()[1].startswith("1. 小明，测试群，")
+
+
+def test_unblacklist_brings_back_normal_review():
+    with tmpdir() as t:
+        env = Env(Path(t))
+        _left(env)
+        env.c2c_message("拉黑 1")
+        env.c2c_message("移出黑名单 1")
+        assert env.c2c[-1][1].startswith("已移出黑名单 1：")
+        env.c2c_message("移出黑名单 1")
+        assert env.c2c[-1][1].startswith("黑名单里没有编号 1")
+        env.http.calls.clear()
+        env.event("GROUP_JOIN_REQUEST", join_request())
+        assert env.http.calls[-1]["json"]["op"] == "approve"  # the keyword passes again
+
+
+def test_pending_request_of_a_member_blacklisted_later_is_not_approved():
+    with tmpdir() as t:
+        env = Env(Path(t))
+        env.event("GROUP_JOIN_REQUEST", join_request(verify_info=None))  # no keyword: pending #1 for the owner
+        assert env.adapter._ga_pending.numbers() == [1]
+        _left(env)
+        env.c2c_message("拉黑 1")  # leave #1 is the same member
+        assert env.adapter._ga_blacklist.find(MEMBER) == 1
+        env.http.calls.clear()
+        env.c2c_message("通过 1")  # e.g. the old ✅ 通过 button / text on the review notice
+        assert env.http.calls == [] and env.adapter._ga_pending.numbers() == [1]
+        assert "在机器人黑名单里（编号 1），没有通过 1" in env.c2c[-1][1] and "移出黑名单 1" in env.c2c[-1][1]
+        env.c2c_message("拒绝 1")  # declining still works
+        assert env.http.calls[-1]["json"]["op"] == "decline" and env.adapter._ga_pending.numbers() == []
+
+
+def test_blacklisted_decline_failure_goes_to_owner_never_approves():
+    with tmpdir() as t:
+        env = Env(Path(t), http_status=500)
+        env.adapter._ga_blacklist.add(GROUP, MEMBER, "小明", "leave")
+        env.event("GROUP_JOIN_REQUEST", join_request())
+        assert [c["json"]["op"] for c in env.http.calls] == ["decline"]
+        [(to, text, _)] = env.c2c
+        assert to == OWNER and "在机器人黑名单里（编号 1），自动拒绝失败，请回复 拒绝 1" in text
+        assert env.adapter._ga_pending.numbers() == [1]
+
+
+def test_blacklisted_member_let_in_by_qq_gets_the_kick_buttons_and_kick_keeps_them_banned():
+    with tmpdir() as t:
+        env = Env(Path(t))
+        env.adapter._ga_blacklist.add(GROUP, MEMBER, "小明", "leave")
+        env.event("GROUP_JOIN_REQUEST", join_request(auto_approved={"strategy_id": "st_1"}))
+        assert env.http.calls == []
+        [(_, text, _)] = env.c2c
+        assert text.startswith("QQ 已自动通过入群申请，但申请人在机器人黑名单里（编号 1）")
+        assert text.splitlines()[-1] == "回复：踢出 1 / 踢出拉黑 1 / 忽略 1" and env.adapter._ga_kicks.numbers() == [1]
+        _click(env, "ga:kick:1")
+        assert "已加入机器人黑名单（编号 1）" in _last_reply(env) and env.adapter._ga_blacklist.numbers() == [1]
+
+
+def test_kick_through_the_buttons_puts_the_member_on_the_blacklist():
+    with tmpdir() as t:
+        env = _env_with_removal(Path(t))
+        _click(env, "ga:kick:1")
+        assert _last_reply(env) == "已踢出 1：小明。已加入机器人黑名单（编号 1），再申请入群会被自动拒绝。"
+        entry = env.adapter._ga_blacklist.get(1)
+        assert (entry["member_openid"], entry["username"], entry["source"]) == (MEMBER, "小明", "kick")
+
+
+def test_owner_is_never_blacklisted():
+    with tmpdir() as t:
+        env = Env(Path(t))
+        _left(env, member=OWNER)
+        env.c2c_message("最近退群")
+        assert env.keyboards[-1] is None  # no button for the owner
+        env.c2c_message("拉黑 1")
+        assert env.c2c[-1][1] == "编号 1 是群主本人，不会拉黑。" and env.adapter._ga_blacklist.numbers() == []
+
+
+def test_empty_leaves_and_blacklist_replies():
+    with tmpdir() as t:
+        env = Env(Path(t))
+        env.c2c_message("最近退群")
+        assert env.c2c[-1][1].startswith("最近 7 天没有人离开") and env.keyboards[-1] is None
+        env.c2c_message("黑名单")
+        assert env.c2c[-1][1].startswith("黑名单是空的")
+        env.c2c_message("拉黑 5")
+        assert env.c2c[-1][1].startswith("没有编号 5 的退群记录")
