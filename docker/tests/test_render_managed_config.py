@@ -385,6 +385,49 @@ def test_plugin_parses_rendered_open_groups(tmp_path):
     assert cfg.active and cfg.is_open(G2) and not cfg.is_open(G1)
 
 
+# ── admin group (#62) ──
+
+ADMIN = "FAKEADMINGROUP000000000000000C3"
+
+
+def test_admin_group_optional_and_filled_from_env():
+    for value in (None, "", "  ", " , "):
+        env = dict(ENV) if value is None else {**ENV, rmc.ENV_ADMIN_GROUP: value}
+        assert load(rmc.render_all(TEMPLATES, env)["qq_group_admin.yaml"])["admin_group"] == "", value
+    out = rmc.render_all(TEMPLATES, {**ENV, rmc.ENV_ADMIN_GROUP: f" {ADMIN} "})
+    assert load(out["qq_group_admin.yaml"])["admin_group"] == ADMIN
+    assert load(out["qq_group_admin.yaml"])["groups"] == [G1, G2]  # not a customer group
+    assert out["config.yaml"] == rmc.render_all(TEMPLATES, ENV)["config.yaml"]  # ACL and persona unchanged
+
+
+@pytest.mark.parametrize("value, needle", [
+    (G1, "不能同时写在 QQBOT_GROUP_OPENIDS 里"),
+    (f"{ADMIN},{G2}", "只能填一个群 openid"),
+    ("bad openid!", "不是合法的 openid"),
+])
+def test_admin_group_in_groups_or_malformed_is_refused(value, needle):
+    with pytest.raises(rmc.RenderError, match=needle):
+        rmc.read_all_inputs({**ENV, rmc.ENV_ADMIN_GROUP: value})
+
+
+def test_template_with_committed_admin_group_is_refused(tmp_path):
+    for name in ("config.yaml", "qq_group_admin.yaml", rmc.KNOWLEDGE_NAME):
+        (tmp_path / name).write_text((TEMPLATES / name).read_text(encoding="utf-8"), encoding="utf-8")
+    ga_file = tmp_path / "qq_group_admin.yaml"
+    ga_file.write_text(ga_file.read_text(encoding="utf-8").replace('admin_group: ""', f'admin_group: "{ADMIN}"'),
+                       encoding="utf-8")
+    with pytest.raises(rmc.RenderError, match="admin_group 应该是空字符串"):
+        rmc.render_all(tmp_path, ENV)
+
+
+def test_main_says_where_notices_go(tmp_path, capsys):
+    assert rmc.main(["--templates", str(TEMPLATES), "--out", str(tmp_path)], env={**ENV, rmc.ENV_ADMIN_GROUP: ADMIN}) == 0
+    out = capsys.readouterr().out
+    assert "通知发到负责人群" in out and ADMIN not in out
+    assert rmc.main(["--templates", str(TEMPLATES), "--out", str(tmp_path)], env=ENV) == 0
+    assert "通知私聊群主" in capsys.readouterr().out
+
+
 def test_plugin_parses_rendered_group_admin(rendered, tmp_path):
     """The plugin's own parser must accept what we write (only when the plugin is importable)."""
     ga_path = HERE.parent / "plugin" / "group_admin.py"

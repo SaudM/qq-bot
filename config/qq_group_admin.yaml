@@ -1,7 +1,7 @@
 # QQ 群管理插件配置（插件 platforms/qqbot 读取）
-# 本文件是模板：owner_openid、groups、open_groups、reject_keywords 在仓库里留空，容器每次启动时
+# 本文件是模板：owner_openid、groups、open_groups、reject_keywords、admin_group 在仓库里留空，容器每次启动时
 # 由启动钩子按 .env 里的 QQBOT_OWNER_OPENID、QQBOT_GROUP_OPENIDS、QQBOT_OPEN_GROUP_OPENIDS（选填）、
-# QQBOT_REJECT_KEYWORDS（选填）填好，order_prefix、order_max_age_days 按 QQBOT_ORDER_PREFIX、
+# QQBOT_REJECT_KEYWORDS（选填）、QQBOT_ADMIN_GROUP_OPENID（选填）填好，order_prefix、order_max_age_days 按 QQBOT_ORDER_PREFIX、
 # QQBOT_ORDER_MAX_AGE_DAYS（都选填，不填用下面的默认值）改写，写到 /opt/data/qq_group_admin.yaml。
 # 直接改服务器 /opt/data 里的那份没有用，下次启动会被覆盖；要改欢迎语，改这个模板后重新出包。
 # groups 为空时，入群审批、欢迎、群主「通过 N / 拒绝 N」命令都不起作用，所以启动钩子不允许它为空。
@@ -11,6 +11,12 @@ owner_openid: ""
 
 # 生效的群 openid 列表
 groups: []
+
+# 负责人群（选填，#62）：团队内部群的 openid，不能写在 groups 里。配了以后，入群审批、拒绝提醒、转人工工单、
+# 自检提醒都发到这个群，群里任何人点按钮或 @我 发群主命令（通过 N、公告 …、群统计、自检、最近退群 等）都算数；
+# 机器人在这个群不回答问题、不审批入群、不做群统计。发不进去时改私聊群主。空字符串表示不用，通知照旧私聊群主。
+# 由启动钩子按 .env 的 QQBOT_ADMIN_GROUP_OPENID 填写。
+admin_group: ""
 
 # 开放审批的群（选填，可以为空，每个也必须在 groups 里）：入群申请不看订单号，
 # 没命中拒绝名单、QQ 也没标风险提示的就自动通过。例如售前群。

@@ -34,6 +34,7 @@ DEFAULT_ORDER_PREFIX = "sub2_"
 DEFAULT_ORDER_MAX_AGE_DAYS = 30
 MAX_ORDER_MAX_AGE_DAYS = 365
 ORDER_PREFIX_RE = re.compile(r"^[A-Za-z0-9_-]{1,32}$")
+ADMIN_GROUP_RE = re.compile(r"^[A-Za-z0-9_-]{1,128}$")
 
 # Reason sent with an automatic decline (shown to the applicant by QQ).
 AUTO_REJECT_REASON = "未通过审核"
@@ -79,6 +80,8 @@ class GroupAdminConfig:
     chat_context_messages: int = 10  # recent group messages passed along with a question; 0 = none
     spam_watch: Optional["SpamWatchRules"] = None  # issue #46: count ads and lead-offs; None = off
     wakeup: Optional["WakeupRules"] = None  # private-chat follow-up (issue #48); None = off
+    # issue #62: the team's group for notices and owner commands; "" = everything goes to the owner's DM
+    admin_group: str = ""
 
     @property
     def active(self) -> bool:
@@ -393,6 +396,15 @@ def parse_config(data: Any) -> GroupAdminConfig:
     if _str_list(data.get("approve_keywords"), "approve_keywords"):
         logger.warning("QQ group admin: approve_keywords is no longer used (issue #64): review groups pass on a "
                        "recent order number; remove it (QQBOT_APPROVE_KEYWORDS in .env)")
+    groups = frozenset(_str_list(data.get("groups"), "groups"))
+    admin_group = str(data.get("admin_group") or "").strip()
+    if admin_group and not ADMIN_GROUP_RE.match(admin_group):
+        logger.warning("QQ group admin: admin_group is not a valid group openid; notices go to the owner's DM")
+        admin_group = ""
+    elif admin_group in groups:
+        logger.warning("QQ group admin: admin_group is also in groups (a customer group); admin_group ignored, "
+                       "notices go to the owner's DM (issue #62)")
+        admin_group = ""
     order_prefix = str(data.get("order_prefix") or "").strip()
     if not ORDER_PREFIX_RE.match(order_prefix):
         if data.get("order_prefix") is not None:
@@ -407,7 +419,8 @@ def parse_config(data: Any) -> GroupAdminConfig:
         chat_context_messages=context,
         spam_watch=spam_watch,
         owner_openid=str(data.get("owner_openid") or "").strip(),
-        groups=frozenset(_str_list(data.get("groups"), "groups")),
+        groups=groups,
+        admin_group=admin_group,
         open_groups=frozenset(_str_list(data.get("open_groups"), "open_groups")),
         order_prefix=order_prefix,
         order_max_age_days=_int_setting(data, "order_max_age_days", DEFAULT_ORDER_MAX_AGE_DAYS, 1,
@@ -444,11 +457,12 @@ class ConfigFile:
                 self._config = parse_config(fast_safe_load(fh))
             logger.info(
                 "QQ group admin: config loaded from %s (active=%s, groups=%d, open_groups=%d, order_days=%d, rejects=%d, "
-                "welcome_button_rows=%d, followup_rules=%d, spam_watch=%s, wakeup_followup=%s)",
+                "welcome_button_rows=%d, followup_rules=%d, spam_watch=%s, wakeup_followup=%s, admin_group=%s)",
                 self.path, self._config.active, len(self._config.groups), len(self._config.open_groups),
                 self._config.order_max_age_days,
                 len(self._config.reject_keywords), len(self._config.welcome_buttons), len(self._config.followups),
-                "on" if self._config.spam_watch else "off", "on" if self._config.wakeup else "off")
+                "on" if self._config.spam_watch else "off", "on" if self._config.wakeup else "off",
+                "on" if self._config.admin_group else "off")
         except Exception as exc:
             logger.warning("QQ group admin: invalid config %s (%s); review/welcome inactive", self.path, exc)
             self._config = EMPTY_CONFIG
@@ -1282,6 +1296,10 @@ class BroadcastDraft:
     at_all: bool
     body: str
     created: float
+    # who drafted it (issue #62): ("c2c", owner openid) or ("group", member openid in the admin group).
+    # Only the author may confirm.
+    author: tuple = ("", "")
+    author_name: str = ""
 
     def expired(self, now: float) -> bool:
         return now - self.created > BROADCAST_CONFIRM_SECONDS
@@ -1593,6 +1611,54 @@ class SelfCheckStore:
     def save(self, fingerprint: str, problems: bool) -> None:
         from utils import atomic_json_write
         atomic_json_write(self.path, {"fingerprint": fingerprint, "problems": problems}, indent=2, mode=0o600)
+
+
+# ── Admin group (issue #62) ──
+#
+# A team group (not a customer group) that gets the notices the owner's DM used to get. Anyone in it
+# may click the buttons and @ the bot with the owner's commands. The bot does not answer questions there.
+
+ADMIN_GROUP_LABEL = "负责人群"
+ADMIN_GROUP_AT_HINT = "（在负责人群里发命令要先 @我）"
+ADMIN_GROUP_HELP = "\n".join([
+    "这是负责人群，我在这里只处理命令，不回答问题。@我 发：",
+    "- 通过 N / 拒绝 N：入群申请",
+    "- 踢出 N / 踢出拉黑 N / 忽略 N：命中拒绝名单、已经进群的人",
+    f"- {LEAVES_COMMAND} / {BLACKLIST_COMMAND} / 拉黑 N / 移出黑名单 N：机器人黑名单",
+    "- 公告 正文 / 公告全体 正文 / 确认发送 确认码 / 取消：给所有客户群发公告（只有起草人能确认）",
+    f"- {SPAM_STATS_COMMAND} / {SELF_CHECK_COMMAND}",
+])
+
+
+def for_admin_group(text: str) -> str:
+    """A notice as the admin group gets it: same text; when it asks for a reply, say that the reply
+    needs an @ (in "仅@机器人的消息" mode the bot never sees the rest)."""
+    text = str(text or "")
+    return f"{text}\n{ADMIN_GROUP_AT_HINT}" if "回复" in text else text
+
+
+def handled_by(actor: str, reply: str) -> str:
+    """The admin group's reply to a click or command: who did it, then what happened."""
+    return f"{actor}：{reply}" if actor else reply
+
+
+def format_already_handled(number: int, record: dict, kind: str) -> str:
+    """Somebody else already acted on N (memory only, so this is lost on restart)."""
+    what = "待审批申请" if kind == "review" else "待处理成员"
+    return f"编号 {number} 的{what}已由 {record.get('actor') or '别人'} 处理（{record.get('word') or '已处理'}）。"
+
+
+def check_admin_group_state(state: Optional[dict], error: str = "") -> list:
+    """Problems in the admin group: only "主动在群聊内发言" matters (notices are active messages); the
+    bot needs no admin role and "仅@机器人的消息" is enough there."""
+    if error or not isinstance(state, dict):
+        return [SelfCheckProblem("lookup_failed", f"查不到机器人在负责人群的状态（机器人在不在这个群里？）："
+                                                  f"{excerpt(error or '返回为空', 120)}")]
+    if state.get("allow_proactive_msg") is not True:
+        return [SelfCheckProblem(
+            "no_proactive", "「主动在群聊内发言」没开：审批通知、工单发不到负责人群，会改发群主私聊。"
+                            f"修改：{BOT_SETTINGS_PATH} → 打开「主动在群聊内发言」。")]
+    return []
 
 
 # ── Private-chat follow-up via QQ "互动召回" messages (issue #48) ──
