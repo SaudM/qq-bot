@@ -1174,8 +1174,17 @@ class GroupAdminQQAdapter(QQAdapter):
         if command.op in ga.BLACKLIST_OPS:
             return await self._ga_execute_blacklist_command(command)
         entry = self._ga_pending.get(command.number)
+        ban_number = (self._ga_blacklist.find(str(entry.get("member_openid") or ""))
+                      if entry is not None and command.op == "approve" else None)
         if entry is None:
             reply = f"没有编号 {command.number} 的待审批申请（可能已处理）。"
+        elif ban_number is not None:
+            # Blacklisted after this request was filed (issue #66 review): an old 通过 button must not let
+            # them in. The request stays pending; 拒绝 N still works.
+            logger.info("[%s] Join request #%d not approved: member is on blacklist #%d", self._log_tag,
+                        command.number, ban_number)
+            reply = (f"{ga.who(entry)} 在机器人黑名单里（编号 {ban_number}），没有通过 {command.number}。"
+                     f"确实要通过的话，先回复「移出黑名单 {ban_number}」再通过。")
         else:
             who = ga.who(entry)
             try:

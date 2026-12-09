@@ -3072,6 +3072,22 @@ def test_unblacklist_brings_back_normal_review():
         assert env.http.calls[-1]["json"]["op"] == "approve"  # the keyword passes again
 
 
+def test_pending_request_of_a_member_blacklisted_later_is_not_approved():
+    with tmpdir() as t:
+        env = Env(Path(t))
+        env.event("GROUP_JOIN_REQUEST", join_request(verify_info=None))  # no keyword: pending #1 for the owner
+        assert env.adapter._ga_pending.numbers() == [1]
+        _left(env)
+        env.c2c_message("拉黑 1")  # leave #1 is the same member
+        assert env.adapter._ga_blacklist.find(MEMBER) == 1
+        env.http.calls.clear()
+        env.c2c_message("通过 1")  # e.g. the old ✅ 通过 button / text on the review notice
+        assert env.http.calls == [] and env.adapter._ga_pending.numbers() == [1]
+        assert "在机器人黑名单里（编号 1），没有通过 1" in env.c2c[-1][1] and "移出黑名单 1" in env.c2c[-1][1]
+        env.c2c_message("拒绝 1")  # declining still works
+        assert env.http.calls[-1]["json"]["op"] == "decline" and env.adapter._ga_pending.numbers() == []
+
+
 def test_blacklisted_decline_failure_goes_to_owner_never_approves():
     with tmpdir() as t:
         env = Env(Path(t), http_status=500)
