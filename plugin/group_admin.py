@@ -31,10 +31,12 @@ FORWARD = "forward"
 AUTO_REJECT_REASON = "未通过审核"
 
 # "通过 3" / "拒绝 3": whole message, optional spaces around and between, ASCII digits only.
-_OWNER_COMMAND_RE = re.compile(r"^\s*(通过|拒绝|踢出拉黑|踢出|忽略)\s*([0-9]+)\s*$")
-_OWNER_OPS = {"通过": "approve", "拒绝": "decline", "踢出": "kick", "踢出拉黑": "ban", "忽略": "ignore"}
+_OWNER_COMMAND_RE = re.compile(r"^\s*(通过|拒绝|踢出拉黑|踢出|忽略|移出黑名单|拉黑)\s*([0-9]+)\s*$")
+_OWNER_OPS = {"通过": "approve", "拒绝": "decline", "踢出": "kick", "踢出拉黑": "ban", "忽略": "ignore",
+              "拉黑": "blacklist", "移出黑名单": "unblacklist"}
 REVIEW_OPS = ("approve", "decline")  # N is a pending join request
 KICK_OPS = ("kick", "ban", "ignore")  # N is a pending removal (issue #7)
+BLACKLIST_OPS = ("blacklist", "unblacklist")  # N: a recent leave / a blacklist entry (issue #66)
 
 
 @dataclass(frozen=True)
@@ -521,7 +523,7 @@ def decide_join_request(event: dict, keywords, rejects=(), open_group: bool = Fa
 @dataclass(frozen=True)
 class OwnerCommand:
     op: str  # REVIEW_OPS or KICK_OPS
-    word: str  # "通过" | "拒绝" | "踢出" | "踢出拉黑" | "忽略"
+    word: str  # "通过" | "拒绝" | "踢出" | "踢出拉黑" | "忽略" | "拉黑" | "移出黑名单"
     number: int
 
 
@@ -535,7 +537,7 @@ def parse_owner_command(text: str) -> Optional[OwnerCommand]:
 
 # Buttons on the owner notice (issue #2): callback data "ga:approve:3" / "ga:decline:3".
 BUTTON_PREFIX = "ga:"
-_BUTTON_DATA_RE = re.compile(r"^ga:(approve|decline|kick|ban|ignore):([0-9]+)$")
+_BUTTON_DATA_RE = re.compile(r"^ga:(approve|decline|kick|ban|ignore|blacklist):([0-9]+)$")
 _OP_WORDS = {op: word for word, op in _OWNER_OPS.items()}
 
 
@@ -953,6 +955,197 @@ class KickStore:
 
     def numbers(self) -> list:
         return sorted(int(k) for k in self._load()["pending"])
+
+
+# ── Blacklist (issue #66): recent leaves the owner can blacklist, and the blacklist itself ──
+# QQ's GROUP_MEMBER_REMOVE does not say who removed the member or why (checked 2026-12-09), so the
+# owner picks people from "最近退群"; the bot never blacklists on its own except after a kick the
+# owner ordered through the #7 buttons. Matching is by member_openid, which stays the same for the
+# same person in the same group across join request, join and leave events.
+
+LEAVES_FILENAME = "qq_group_admin_leaves.json"
+BLACKLIST_FILENAME = "qq_group_admin_blacklist.json"
+LEAVES_COMMAND = "最近退群"
+BLACKLIST_COMMAND = "黑名单"
+LEAVES_KEEP_SECONDS = 30 * 86400
+LEAVES_MAX_ENTRIES = 100
+LEAVES_REPORT_SECONDS = 7 * 86400
+LEAVES_REPORT_MAX = 10
+BLACKLIST_MAX_ENTRIES = 2000
+BLACKLIST_REPORT_MAX = 30
+
+
+def is_leaves_command(text: str) -> bool:
+    return str(text or "").strip() == LEAVES_COMMAND
+
+
+def is_blacklist_command(text: str) -> bool:
+    return str(text or "").strip() == BLACKLIST_COMMAND
+
+
+def beijing_time(ts: Any) -> str:
+    """``MM-DD HH:MM`` in Beijing time for a Unix time (QQ's ``timestamp`` is in seconds)."""
+    try:
+        value = float(ts)
+    except (TypeError, ValueError):
+        return "时间未知"
+    return time.strftime("%m-%d %H:%M", time.gmtime(value + 8 * 3600))
+
+
+class _NumberedStore:
+    """``{"next_id": int, "<key>": {"<id>": record}}`` in a JSON file (mode 600). Numbers start at 1
+    and are never reused; records missing *key* fields are dropped on load."""
+
+    KEY = "items"
+    LABEL = "store"
+
+    def __init__(self, path: Path):
+        self.path = Path(path)
+        self._data: Optional[dict] = None
+
+    def _load(self) -> dict:
+        if self._data is not None:
+            return self._data
+        data = {"next_id": 1, self.KEY: {}}
+        try:
+            with open(self.path, encoding="utf-8") as fh:
+                raw = json.load(fh)
+            if isinstance(raw, dict) and isinstance(raw.get(self.KEY), dict):
+                data[self.KEY] = {str(k): v for k, v in raw[self.KEY].items()
+                                  if str(k).isdigit() and isinstance(v, dict) and v.get("member_openid")}
+                data["next_id"] = max(int(raw.get("next_id") or 1),
+                                      max((int(k) for k in data[self.KEY]), default=0) + 1)
+        except FileNotFoundError:
+            pass
+        except Exception as exc:
+            logger.warning("QQ group admin: unreadable %s file %s (%s); starting empty", self.LABEL, self.path, exc)
+        self._data = data
+        return data
+
+    def _save(self) -> None:
+        from utils import atomic_json_write
+        atomic_json_write(self.path, self._load(), indent=2, mode=0o600)
+
+    def _new_number(self) -> int:
+        data = self._load()
+        number = data["next_id"]
+        data["next_id"] = number + 1
+        return number
+
+    def get(self, number: int) -> Optional[dict]:
+        return self._load()[self.KEY].get(str(number))
+
+    def pop(self, number: int) -> Optional[dict]:
+        entry = self._load()[self.KEY].pop(str(number), None)
+        if entry is not None:
+            self._save()
+        return entry
+
+    def numbers(self) -> list:
+        return sorted(int(k) for k in self._load()[self.KEY])
+
+
+class LeaveLog(_NumberedStore):
+    """People who left a configured group (kicked or not: QQ does not say), newest last. Keeps
+    ``LEAVES_KEEP_SECONDS`` and at most ``LEAVES_MAX_ENTRIES``."""
+
+    KEY = "leaves"
+    LABEL = "leaves"
+
+    def add(self, group_openid: str, member_openid: str, username: str, left_at: float) -> int:
+        data = self._load()
+        number = self._new_number()
+        data[self.KEY][str(number)] = {"group_openid": group_openid, "member_openid": member_openid,
+                                       "username": username, "left_at": int(left_at)}
+        cutoff = left_at - LEAVES_KEEP_SECONDS
+        for key in [k for k, v in data[self.KEY].items() if float(v.get("left_at") or 0) < cutoff]:
+            del data[self.KEY][key]
+        for old in sorted(data[self.KEY], key=int)[:-LEAVES_MAX_ENTRIES]:
+            del data[self.KEY][old]
+        self._save()
+        return number
+
+    def recent(self, now: float, seconds: int = LEAVES_REPORT_SECONDS, limit: int = LEAVES_REPORT_MAX) -> list:
+        """``[(number, entry)]`` that left within *seconds*, newest first, at most *limit*."""
+        rows = [(int(k), v) for k, v in self._load()[self.KEY].items()
+                if float(v.get("left_at") or 0) >= now - seconds]
+        return sorted(rows, key=lambda row: row[0], reverse=True)[:limit]
+
+
+class Blacklist(_NumberedStore):
+    """Members the owner blacklisted, matched by member_openid in every configured group."""
+
+    KEY = "members"
+    LABEL = "blacklist"
+
+    def find(self, member_openid: str) -> Optional[int]:
+        if not member_openid:
+            return None
+        for key, entry in self._load()[self.KEY].items():
+            if entry.get("member_openid") == member_openid:
+                return int(key)
+        return None
+
+    def add(self, group_openid: str, member_openid: str, username: str, source: str) -> tuple:
+        """``(number, is_new)``; an openid already on the list keeps its number and entry."""
+        number = self.find(member_openid)
+        if number is not None:
+            return number, False
+        data = self._load()
+        number = self._new_number()
+        data[self.KEY][str(number)] = {"group_openid": group_openid, "member_openid": member_openid,
+                                       "username": username, "source": source, "added_at": int(time.time())}
+        for old in sorted(data[self.KEY], key=int)[:-BLACKLIST_MAX_ENTRIES]:
+            del data[self.KEY][old]
+        self._save()
+        return number, True
+
+    def entries(self) -> list:
+        """``[(number, entry)]``, newest first."""
+        return sorted(((int(k), v) for k, v in self._load()[self.KEY].items()), key=lambda r: r[0], reverse=True)
+
+
+def format_leaves(rows, group_labels: dict, banned: dict) -> str:
+    """Reply to 最近退群. *banned* maps member_openid -> blacklist number."""
+    if not rows:
+        return "最近 7 天没有人离开机器人管的群（只记机器人在线时离开的人）。"
+    lines = ["最近 7 天离开的人（QQ 不区分被踢和主动退群）："]
+    for number, entry in rows:
+        mark = f"，已在黑名单（{banned[entry['member_openid']]}）" if entry.get("member_openid") in banned else ""
+        lines.append(f"{number}. {who(entry)}，{group_labels.get(entry.get('group_openid'), '')}，"
+                     f"{beijing_time(entry.get('left_at'))} 离开{mark}")
+    lines.append("要拉黑的，点下面的按钮，或回复：拉黑 编号")
+    return "\n".join(lines)
+
+
+def format_blacklist(rows, group_labels: dict) -> str:
+    """Reply to 黑名单; lists the newest ``BLACKLIST_REPORT_MAX``."""
+    if not rows:
+        return "黑名单是空的。从「最近退群」里拉黑，或者用踢人提醒里的按钮踢出的人会进黑名单。"
+    lines = [f"黑名单（共 {len(rows)} 人，这些人申请入群会被自动拒绝）："]
+    for number, entry in rows[:BLACKLIST_REPORT_MAX]:
+        lines.append(f"{number}. {who(entry)}，{group_labels.get(entry.get('group_openid'), '')}，"
+                     f"{beijing_time(entry.get('added_at'))} 拉黑")
+    if len(rows) > BLACKLIST_REPORT_MAX:
+        lines.append(f"……只列出最新的 {BLACKLIST_REPORT_MAX} 个")
+    lines.append("误拉黑的，回复：移出黑名单 编号")
+    return "\n".join(lines)
+
+
+def format_banned_reject_notice(entry: dict, ban_number: int, group_label: str) -> str:
+    """Private notice to the owner after a blacklisted member's join request was declined."""
+    return (f"已自动拒绝入群申请：申请人 {who(entry)}，在机器人黑名单里（编号 {ban_number}），群：{group_label}\n"
+            f"误拉黑的话回复：移出黑名单 {ban_number}")
+
+
+def format_auto_approved_banned_notice(entry: dict, ban_number: int, group_label: str, number: int = 0) -> str:
+    """QQ already let a blacklisted member in; with *number* (a pending removal) the 踢出 reply line."""
+    text = (f"QQ 已自动通过入群申请，但申请人在机器人黑名单里（编号 {ban_number}），已经拒绝不了："
+            f"申请人 {who(entry)}，群：{group_label}")
+    if not number:
+        return text + "。请手动处理（踢出）。"
+    return (f"{text}\n编号：{number}。机器人不会自动踢人，请选择：\n"
+            f"回复：踢出 {number} / 踢出拉黑 {number} / 忽略 {number}")
 
 
 class QQApiError(RuntimeError):

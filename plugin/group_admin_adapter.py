@@ -79,6 +79,7 @@ class GroupAdminQQAdapter(QQAdapter):
         "GROUP_ADD_ROBOT": "_ga_on_add_robot",
         "GROUP_JOIN_REQUEST": "_ga_on_join_request",
         "GROUP_MEMBER_ADD": "_ga_on_member_add",
+        "GROUP_MEMBER_REMOVE": "_ga_on_member_remove",  # left or removed: QQ does not say which (#66)
         # a group admin turned the bot's messages off / on in its profile page: check the settings again
         "GROUP_MSG_REJECT": "_ga_on_msg_setting_change",
         "GROUP_MSG_RECEIVE": "_ga_on_msg_setting_change",
@@ -103,6 +104,8 @@ class GroupAdminQQAdapter(QQAdapter):
         self._ga_joined: dict = {}  # (group, member) -> join time, memory only (issue #46)
         self._ga_wakeups = ga.WakeupStore(Path(ga_pending_path or default_pending).parent / ga.WAKEUP_FILENAME)
         self._ga_wakeup_loop_started = False
+        self._ga_leaves = ga.LeaveLog(Path(ga_pending_path or default_pending).parent / ga.LEAVES_FILENAME)
+        self._ga_blacklist = ga.Blacklist(Path(ga_pending_path or default_pending).parent / ga.BLACKLIST_FILENAME)
         self._ga_draft: Optional[ga.BroadcastDraft] = None  # the owner's broadcast waiting for 确认发送
         self._ga_group_names: dict[str, str] = {}
         self._ga_tasks: set = set()
@@ -208,6 +211,7 @@ class GroupAdminQQAdapter(QQAdapter):
         if not group_openid or not self._is_group_allowed(group_openid, member) or author.get("bot"):
             return
         content = kb.neutralize_tags(d.get("content")).strip()
+        self._ga_remember_name(group_openid, member, ga.display_name(author))  # for 最近退群 (#66)
         self._ga_watch_spam(d, group_openid, member, content)
         mentions = [m for m in d.get("mentions") or [] if isinstance(m, dict)]
         bot_id = await self._ga_bot_openid(group_openid)
@@ -399,6 +403,14 @@ class GroupAdminQQAdapter(QQAdapter):
             logger.info("[%s] Owner self-check command intercepted (not sent to agent)", self._log_tag)
             await self._ga_reply_owner(user_openid, await self._ga_self_check(manual=True), msg_id)
             return
+        if is_owner and ga.is_leaves_command(content):
+            logger.info("[%s] Owner leaves command intercepted (not sent to agent)", self._log_tag)
+            await self._ga_send_leaves(user_openid, msg_id)
+            return
+        if is_owner and ga.is_blacklist_command(content):
+            logger.info("[%s] Owner blacklist command intercepted (not sent to agent)", self._log_tag)
+            await self._ga_reply_owner(user_openid, await self._ga_blacklist_reply(), msg_id)
+            return
         if is_owner and ga.is_spam_stats_command(content):
             logger.info("[%s] Owner spam stats command intercepted (not sent to agent)", self._log_tag)
             await self._ga_reply_owner(user_openid, await self._ga_spam_stats_reply(), msg_id)
@@ -535,6 +547,14 @@ class GroupAdminQQAdapter(QQAdapter):
         # The startup sync and a live (or replayed) event can carry the same application; handle it once.
         if key and self._dedup.is_duplicate(f"group-admin-request:{key}"):
             logger.debug("[%s] Join request from member_openid=%s already handled", self._log_tag, member_openid)
+            return
+        self._ga_remember_name(group_openid, member_openid, ga.display_name(d))
+        ban_number = self._ga_blacklist.find(member_openid) if member_openid != cfg.owner_openid else None
+        if ban_number is not None:  # issue #66: before everything else, open groups included
+            if d.get("auto_approved") is not None:
+                await self._ga_warn_auto_approved_banned(cfg, d, ban_number)
+            else:
+                await self._ga_auto_reject_banned(cfg, d, ban_number)
             return
         open_group = cfg.is_open(group_openid)
         decision = ga.decide_join_request(d, cfg.approve_keywords, cfg.reject_keywords, open_group)
@@ -674,6 +694,56 @@ class GroupAdminQQAdapter(QQAdapter):
             logger.warning("[%s] Could not warn owner about member_openid=%s: %s",
                            self._log_tag, entry["member_openid"], exc)
 
+    async def _ga_auto_reject_banned(self, cfg: ga.GroupAdminConfig, d: dict, ban_number: int) -> None:
+        """A blacklisted member applied (issue #66): decline, tell the owner. On API failure the
+        request goes to the owner instead, never approved."""
+        entry = await self._ga_entry(d)
+        group_openid, member_openid = entry["group_openid"], entry["member_openid"]
+        try:
+            await self._ga_review(group_openid, member_openid, d.get("join_request_id"), "decline",
+                                  reject_reason=ga.AUTO_REJECT_REASON)
+        except Exception as exc:
+            logger.warning("[%s] Auto-reject failed for member_openid=%s (blacklist #%d, %s); forwarding to owner",
+                           self._log_tag, member_openid, ban_number, exc)
+            await self._ga_forward_to_owner(cfg, d, f"blacklist #{ban_number}, auto-reject failed",
+                                            note_for=lambda n: f"在机器人黑名单里（编号 {ban_number}），"
+                                                               f"自动拒绝失败，请回复 拒绝 {n}")
+            return
+        cleared = self._ga_pending.discard_member(group_openid, member_openid)
+        logger.info("[%s] Join request auto-rejected (blacklist #%d): group_openid=%s member_openid=%s%s",
+                    self._log_tag, ban_number, group_openid, member_openid,
+                    f" (pending #{cleared} cleared)" if cleared is not None else "")
+        text = ga.format_banned_reject_notice(entry, ban_number, await self._ga_group_label(group_openid))
+        try:
+            await self._send_c2c_text(cfg.owner_openid, text)
+        except Exception as exc:
+            logger.warning("[%s] Could not notify owner about auto-reject of member_openid=%s: %s",
+                           self._log_tag, member_openid, exc)
+
+    async def _ga_warn_auto_approved_banned(self, cfg: ga.GroupAdminConfig, d: dict, ban_number: int) -> None:
+        """QQ let a blacklisted member in (issue #66): same [踢出] [踢出并拉黑] [忽略] notice as #7."""
+        entry = await self._ga_entry(d)
+        number = 0
+        if entry["group_openid"] and entry["member_openid"]:
+            number = self._ga_kicks.add(entry["group_openid"], entry["member_openid"], entry["username"], -1)
+        logger.warning("[%s] Auto-approved join request is on the blacklist #%d: group_openid=%s member_openid=%s; "
+                       "owner asked to choose (removal #%d)", self._log_tag, ban_number, entry["group_openid"],
+                       entry["member_openid"], number)
+        text = ga.format_auto_approved_banned_notice(entry, ban_number,
+                                                     await self._ga_group_label(entry["group_openid"]), number)
+        if number:
+            try:
+                await self._send_c2c_text(cfg.owner_openid, text, keyboard=self._ga_kick_keyboard(number))
+                return
+            except Exception as exc:
+                logger.warning("[%s] Removal #%d notice with buttons failed (%s); sending without buttons",
+                               self._log_tag, number, exc)
+        try:
+            await self._send_c2c_text(cfg.owner_openid, text)
+        except Exception as exc:
+            logger.warning("[%s] Could not warn owner about member_openid=%s: %s",
+                           self._log_tag, entry["member_openid"], exc)
+
     async def _ga_forward_to_owner(self, cfg: ga.GroupAdminConfig, d: dict, reason: str, note_for=None) -> None:
         entry = await self._ga_entry(d)
         number, is_new = self._ga_pending.upsert(entry)
@@ -741,6 +811,9 @@ class GroupAdminQQAdapter(QQAdapter):
         cleared = self._ga_pending.discard_member(group_openid, member_openid)
         if cleared is not None:
             logger.info("[%s] Pending join request #%d cleared: member joined", self._log_tag, cleared)
+        if member_openid and not self._ga_known_name(group_openid, member_openid):
+            # QQ can no longer look the nickname up once the member has left (issue #66)
+            self._ga_spawn(self._ga_nickname(group_openid, member_openid))
         text = cfg.welcome_text.strip()
         if not text:
             logger.info("[%s] No welcome_text configured; skipping welcome", self._log_tag)
@@ -764,6 +837,118 @@ class GroupAdminQQAdapter(QQAdapter):
                         self._log_tag, group_openid, member_openid)
         except Exception as exc:
             logger.warning("[%s] Welcome to group_openid=%s failed: %s", self._log_tag, group_openid, exc)
+
+    async def _ga_on_member_remove(self, d: dict) -> None:
+        """Someone left or was removed (issue #66): remember them for 最近退群. Nothing is sent."""
+        group_openid = str(d.get("group_openid") or "")
+        member_openid = str(d.get("member_openid") or "")
+        if not self._ga_config().covers(group_openid) or not member_openid:
+            logger.info("[%s] GROUP_MEMBER_REMOVE ignored (group not configured or no member): group_openid=%s",
+                        self._log_tag, group_openid)
+            return
+        try:
+            left_at = float(d.get("timestamp"))
+        except (TypeError, ValueError):
+            left_at = time.time()
+        number = self._ga_leaves.add(group_openid, member_openid, self._ga_known_name(group_openid, member_openid),
+                                     left_at)
+        logger.info("[%s] Member left: group_openid=%s member_openid=%s (leave #%d)",
+                    self._log_tag, group_openid, member_openid, number)
+
+    def _ga_remember_name(self, group_openid: str, member_openid: str, name: str) -> None:
+        """Keep a nickname seen in an event, so 最近退群 can show it after the member left."""
+        if not (group_openid and member_openid and name):
+            return
+        key = (group_openid, member_openid)
+        self._ga_names.pop(key, None)
+        self._ga_names[key] = (time.monotonic() + self._GA_NAME_TTL, name)
+        while len(self._ga_names) > self._GA_NAME_CACHE_MAX:
+            self._ga_names.pop(next(iter(self._ga_names)))
+
+    def _ga_known_name(self, group_openid: str, member_openid: str) -> str:
+        """A nickname seen before (expired cache entries still count: the person is the same), else
+        the one stored with a pending request or removal, else ""."""
+        hit = self._ga_names.get((group_openid, member_openid))
+        if hit is not None and hit[1]:
+            return hit[1]
+        for store in (self._ga_pending, self._ga_kicks):
+            for number in store.numbers():
+                entry = store.get(number) or {}
+                if entry.get("group_openid") == group_openid and entry.get("member_openid") == member_openid:
+                    name = ga.clean_name(entry.get("username"))
+                    if name:
+                        return name
+        return ""
+
+    # ── Blacklist (issue #66) ──
+
+    async def _ga_group_labels(self, entries) -> dict:
+        return {g: await self._ga_group_label(g) for g in {str(e.get("group_openid") or "") for e in entries}}
+
+    @staticmethod
+    def _ga_leaves_keyboard(numbers) -> Optional["_Keyboard"]:
+        """[⛔ 拉黑 N] per recent leave, two per row (at most 5 rows), same rules as the review buttons."""
+        def button(number: int) -> dict:
+            return {"id": f"bl-{number}", "group_id": f"ga-bl-{number}",
+                    "render_data": {"label": f"⛔ 拉黑 {number}", "visited_label": f"已拉黑 {number}", "style": 0},
+                    "action": {"type": 1, "data": ga.button_data("blacklist", number), "click_limit": 1,
+                               "permission": {"type": 2}, "unsupport_tips": f"请回复：拉黑 {number}"}}
+        numbers = list(numbers)[:2 * ga.MAX_BUTTON_ROWS]
+        if not numbers:
+            return None
+        rows = [{"buttons": [button(n) for n in numbers[i:i + 2]]} for i in range(0, len(numbers), 2)]
+        return _Keyboard({"content": {"rows": rows}})
+
+    async def _ga_send_leaves(self, owner: str, msg_id: str) -> None:
+        rows = self._ga_leaves.recent(time.time())
+        banned = {e["member_openid"]: self._ga_blacklist.find(e["member_openid"]) for _, e in rows}
+        banned = {k: v for k, v in banned.items() if v is not None}
+        text = ga.format_leaves(rows, await self._ga_group_labels([e for _, e in rows]), banned)
+        keyboard = self._ga_leaves_keyboard(n for n, e in rows
+                                            if e["member_openid"] not in banned and e["member_openid"] != owner)
+        if keyboard is not None:
+            try:
+                await self._send_c2c_text(owner, text, reply_to=msg_id, keyboard=keyboard)
+                return
+            except Exception as exc:  # e.g. custom buttons not enabled for this bot
+                logger.warning("[%s] Leaves list with buttons failed (%s); sending without buttons", self._log_tag, exc)
+        await self._ga_reply_owner(owner, text, msg_id)
+
+    async def _ga_blacklist_reply(self) -> str:
+        rows = self._ga_blacklist.entries()
+        return ga.format_blacklist(rows, await self._ga_group_labels([e for _, e in rows[:ga.BLACKLIST_REPORT_MAX]]))
+
+    def _ga_ban(self, entry: dict, source: str) -> Optional[tuple]:
+        """Put the member of *entry* on the blacklist; ``(number, is_new)``, None for the owner."""
+        member_openid = str(entry.get("member_openid") or "")
+        if not member_openid or member_openid == self._ga_config().owner_openid:
+            return None
+        number, is_new = self._ga_blacklist.add(str(entry.get("group_openid") or ""), member_openid,
+                                                ga.clean_name(entry.get("username")), source)
+        logger.info("[%s] Blacklist #%d %s: member_openid=%s (%s)", self._log_tag, number,
+                    "added" if is_new else "already there", member_openid, source)
+        return number, is_new
+
+    async def _ga_execute_blacklist_command(self, command: ga.OwnerCommand) -> str:
+        """拉黑 N (N: a recent leave) / 移出黑名单 N (N: a blacklist entry)."""
+        number = command.number
+        if command.op == "unblacklist":
+            entry = self._ga_blacklist.pop(number)
+            if entry is None:
+                return f"黑名单里没有编号 {number}（可以发「{ga.BLACKLIST_COMMAND}」查看）。"
+            logger.info("[%s] Blacklist #%d removed by owner: member_openid=%s", self._log_tag, number,
+                        entry.get("member_openid"))
+            return f"已移出黑名单 {number}：{ga.who(entry)}。以后他申请入群按正常规则审批。"
+        entry = self._ga_leaves.get(number)
+        if entry is None:
+            return f"没有编号 {number} 的退群记录（只保留 30 天，可以发「{ga.LEAVES_COMMAND}」查看）。"
+        result = self._ga_ban(entry, "leave")
+        if result is None:
+            return f"编号 {number} 是群主本人，不会拉黑。"
+        ban_number, is_new = result
+        if not is_new:
+            return f"{ga.who(entry)} 已经在黑名单里了（黑名单编号 {ban_number}）。"
+        return f"已拉黑 {number}：{ga.who(entry)}（黑名单编号 {ban_number}）。以后他申请入群会被自动拒绝。"
 
     # ── Owner commands ──
 
@@ -980,6 +1165,8 @@ class GroupAdminQQAdapter(QQAdapter):
         """Approve / decline pending request N, or act on removal N; returns the reply for the owner."""
         if command.op in ga.KICK_OPS:
             return await self._ga_execute_kick_command(command)
+        if command.op in ga.BLACKLIST_OPS:
+            return await self._ga_execute_blacklist_command(command)
         entry = self._ga_pending.get(command.number)
         if entry is None:
             reply = f"没有编号 {command.number} 的待审批申请（可能已处理）。"
@@ -1023,16 +1210,18 @@ class GroupAdminQQAdapter(QQAdapter):
             return f"踢出 {number} 失败：{ga.explain_kick_error(exc)}"
         self._ga_kicks.pop(number)
         logger.info("[%s] Removal #%d: member_openid=%s removed by owner", self._log_tag, number, member_openid)
+        banned = self._ga_ban(entry, command.op)  # kicked by the owner: on the bot's blacklist (issue #66)
+        bot_note = f"已加入机器人黑名单（编号 {banned[0]}），再申请入群会被自动拒绝。" if banned else ""
         if command.op != "ban":
-            return f"已踢出 {number}：{who}"
+            return f"已踢出 {number}：{who}。{bot_note}"
         try:
             await self._ga_blacklist_member(group_openid, member_openid)
         except Exception as exc:
             logger.warning("[%s] Removal #%d blacklist failed: member_openid=%s %s",
                            self._log_tag, number, member_openid, exc)
-            return f"已踢出 {number}：{who}。但拉黑失败：{ga.explain_kick_error(exc)}"
+            return f"已踢出 {number}：{who}。{bot_note}但 QQ 群黑名单拉黑失败：{ga.explain_kick_error(exc)}"
         logger.info("[%s] Removal #%d: member_openid=%s blacklisted", self._log_tag, number, member_openid)
-        return f"已踢出并拉黑 {number}：{who}"
+        return f"已踢出并拉黑 {number}：{who}。{bot_note}"
 
     # ── REST helpers ──
 
