@@ -176,8 +176,13 @@ cleanup() {
 }
 trap cleanup EXIT
 
+# 机器人可以跑在独立用户的 rootless Docker 里（生产就是这样）。非交互 SSH 不读 ~/.bashrc 里的
+# DOCKER_HOST，所以每条远端命令前先补上：这个用户有自己的 rootless Docker socket 时用它；没有时
+# （用户在 docker 组里用系统 Docker）什么都不改。
+REMOTE_DOCKER_ENV='[ -n "${DOCKER_HOST:-}" ] || { _s="/run/user/$(id -u)/docker.sock"; [ -S "$_s" ] && export DOCKER_HOST="unix://$_s"; };'
+
 remote_sh() {
-    ssh "${SSH_OPTS[@]}" "$DEPLOY_HOST" "$@"
+    ssh "${SSH_OPTS[@]}" "$DEPLOY_HOST" "$REMOTE_DOCKER_ENV" "$@"
 }
 
 # ---------- 1. 远端权限与环境预检（先验权，再打包，避免无权限白等构建） ----------

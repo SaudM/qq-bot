@@ -35,14 +35,18 @@ fi
 
 _quote_args() { local out="" a; for a in "$@"; do out+=" $(printf '%q' "$a")"; done; printf '%s' "$out"; }
 
+# 生产机器人跑在独立用户（qqbot）的 rootless Docker 里。非交互 SSH 不读 ~/.bashrc 里的 DOCKER_HOST，
+# 所以远端命令前先补上：这个用户有自己的 rootless Docker socket 时用它，没有时（老部署，用户在 docker 组里）什么都不改。
+REMOTE_DOCKER_ENV='[ -n "${DOCKER_HOST:-}" ] || { _s="/run/user/$(id -u)/docker.sock"; [ -S "$_s" ] && export DOCKER_HOST="unix://$_s"; };'
+
 # remote CMD...：在服务器上执行一条命令（字符串原样交给远端 shell）。
-remote() { ssh "${SSH_OPTS[@]}" "$DEPLOY_HOST" "$@" </dev/null; }
+remote() { ssh "${SSH_OPTS[@]}" "$DEPLOY_HOST" "$REMOTE_DOCKER_ENV" "$@" </dev/null; }
 
 # remote_bash SCRIPT ARG...：在服务器上用 bash 跑一段脚本，参数安全转义；脚本里 cd 到部署目录用 "$DEPLOY_DIR"。
 remote_bash() {
     local script="$1"; shift
     ssh "${SSH_OPTS[@]}" "$DEPLOY_HOST" \
-        "DEPLOY_DIR=$(printf '%q' "$DEPLOY_DIR") bash -c $(printf '%q' "$script") _$(_quote_args "$@")" </dev/null
+        "$REMOTE_DOCKER_ENV DEPLOY_DIR=$(printf '%q' "$DEPLOY_DIR") bash -c $(printf '%q' "$script") _$(_quote_args "$@")" </dev/null
 }
 
 # remote_py FILE.py [FILES...] -- ARG...：把 Python 脚本（和附带文件）拷到服务器临时目录，

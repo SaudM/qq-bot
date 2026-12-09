@@ -56,3 +56,7 @@ done
 printf '%s\n' "$value" | ssh "${SSH_OPTS[@]}" "$DEPLOY_HOST" \
     "DEPLOY_DIR=$(printf '%q' "$DEPLOY_DIR") bash -c $(printf '%q' "$script") _ $(printf '%q' "$mode") $(printf '%q' "$key")"
 info "没有重启容器。要立即生效：在服务器 $DEPLOY_DIR 执行 docker compose up -d；或者接着发布（deploy.sh 会重建容器）"
+case "$key" in
+    QQBOT_GROUP_OPENIDS|QQBOT_OPEN_GROUP_OPENIDS)
+        info "改了群列表：容器用上新值以后，要重新同步指令面板（S/sync_menus.sh 看差异，再 --apply），面板按售前 / 售后群分别挂（#45）" ;;
+esac
