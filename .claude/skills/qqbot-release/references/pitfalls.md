@@ -14,10 +14,10 @@
 | 改了 `.env` 不生效 | 用了 `docker compose restart`；或 `data/.env` 里有同名变量（优先级更高） | 用 `docker compose up -d`；不要在 `data/.env` 里写这些变量 |
 | 日志里不时有 `WebSocket closed: code=4009 reason=Session timed out` | QQ 定期断开会话，适配器会自动 Resume | 正常，不用处理 |
 | macOS 上自己写的 bash 脚本报 `xxx: unbound variable`，变量名后面跟着乱码 | 系统自带 bash 3.2 会把紧跟在变量名后的中文字符当成变量名的一部分 | 写成 `${VAR}（…）`；也不要用 `declare -A` |
-| `qqbot@…: Permission denied (publickey)` | 2026-12-09 起机器人改在独立用户 `qqbot` 的 rootless Docker 里跑，要用 `qqbot` 登录，你的公钥还没加 | 找负责人把公钥加到 `qqbot` 的 `~/.ssh/authorized_keys`；`.deploy.env` 改成 `DEPLOY_HOST=qqbot@<服务器>`、`DEPLOY_DIR=/home/qqbot/qqbot-agent` |
-| 用 `work` 登录后 `.env` 读不了（Permission denied）、`docker ps` 里没有 `lingmou-qqbot` | 同上：部署目录归 `qqbot`，容器在 `qqbot` 的 rootless Docker 里，系统 Docker 看不到。`/home/work/qqbot-agent` 现在只是指向 `/home/qqbot/qqbot-agent` 的链接 | 改用 `qqbot` 登录，不要用系统 Docker 或 sudo 去动它 |
-| 以 `qqbot` 手工 SSH 上去，`docker` 报 `permission denied ... /var/run/docker.sock` | 非交互 SSH 不读 `~/.bashrc` 里的 `DOCKER_HOST`，连到了系统 Docker | `export DOCKER_HOST=unix:///run/user/$(id -u)/docker.sock`（skill 脚本和 `deploy.sh` 会自动设） |
-| 宿主机上 `data/` 属于 175535 | rootless Docker 把容器里的 UID 10000 映射成宿主机 165536+9999 | 正常；看里面的文件用 `docker compose exec`，不要 chown |
+| 登录部署用户时 `Permission denied (publickey)` | 生产机器人跑在独立的部署用户下（rootless Docker），要用这个用户登录，你的公钥还没加 | 找负责人把公钥加到部署用户的 `~/.ssh/authorized_keys`；`.deploy.env` 的 `DEPLOY_HOST`、`DEPLOY_DIR` 照负责人给的填 |
+| 用别的用户登录后 `.env` 读不了（Permission denied）、`docker ps` 里没有 `lingmou-qqbot` | 部署目录归部署用户，容器在它自己的 rootless Docker 里，系统 Docker 看不到 | 改用部署用户登录，不要用系统 Docker 或 sudo 去动它 |
+| 以部署用户手工 SSH 上去，`docker` 报 `permission denied ... /var/run/docker.sock` | 非交互 SSH 不读 `~/.bashrc` 里的 `DOCKER_HOST`，连到了系统 Docker | `export DOCKER_HOST=unix:///run/user/$(id -u)/docker.sock`（skill 脚本和 `deploy.sh` 会自动设） |
+| 宿主机上 `data/` 属于一个很大的 UID，部署用户也读不了 | rootless Docker 把容器里的 UID 10000 映射成了宿主机上的子 UID | 正常；看里面的文件用 `docker compose exec`，不要 chown |
 | 启动日志提醒 `QQBOT_APPROVE_KEYWORDS 已经不用了` | #64 起售后群按订单号日期审批 | 先别删：回滚到 #64 之前的版本还要它。稳定后再删 |
 | 售后群的申请都转给群主了 | 订单号超过 30 天、前缀不是 `QQBOT_ORDER_PREFIX`（默认 `sub2_`），或格式不对（前缀 + 8 位日期 + 8 位字母数字） | 正常的话由群主审批；前缀不对就改 `.env` |
 | 面板同步中途失败，群里输入框 @机器人 没有面板 | `sync_qq_menus.py` 先删旧面板再建新的 | 再跑一次 `S/sync_menus.sh --apply` |

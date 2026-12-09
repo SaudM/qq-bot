@@ -17,14 +17,14 @@ description: 灵眸 QQ 群机器人（本仓库 qqbot-agent）打包发布上线
 - **一键公告不在生产环境确认发送**：它会发到所有正式群（#44）。生产环境只验证到预览和「取消」。
 - 同一个 AppID 同一时间只能跑一份；不要在服务器上改 `data/` 里的受管文件；让 `.env` 生效用 `docker compose up -d`，`restart` 不会重读 `.env`。
 - 远端命令不要读本地 stdin（`ssh ... </dev/null`，#33）。
-- 不用 sudo、不用系统 Docker 管机器人：它在 `qqbot` 用户的 rootless Docker 里，系统 Docker 的 `docker ps` 看不到它。脚本和 `deploy.sh` 会自动设 `DOCKER_HOST`；自己 SSH 上去手工操作时先 `export DOCKER_HOST=unix:///run/user/$(id -u)/docker.sock`。
+- 不用 sudo、不用系统 Docker 管机器人：生产上它跑在一个独立用户自己的 rootless Docker 里，系统 Docker 的 `docker ps` 看不到它。脚本和 `deploy.sh` 会自动设 `DOCKER_HOST`；自己 SSH 上去手工操作时先 `export DOCKER_HOST=unix:///run/user/$(id -u)/docker.sock`。
 
 ## 前提（第一次用要准备）
 
 | 项 | 怎么确认 |
 |---|---|
-| 服务器 SSH 公钥已授权 | 用**跑机器人的那个用户**登录（生产是 `qqbot`，机器人在它自己的 rootless Docker 里，2026-12-09 起）。`S/status.sh` 能打印线上版本；不行就找负责人把你的公钥加到这个用户的 `~/.ssh/authorized_keys` |
-| `.deploy.env` | 仓库根目录，照 `deploy/.deploy.env.example` 填，向负责人要。生产：`DEPLOY_HOST=qqbot@<服务器>`、`DEPLOY_DIR=/home/qqbot/qqbot-agent` |
+| 服务器 SSH 公钥已授权 | 用**跑机器人的那个用户**登录（生产是一个独立用户，机器人在它自己的 rootless Docker 里；用户名和服务器地址向负责人要，只写在本地 `.deploy.env`）。`S/status.sh` 能打印线上版本；不行就找负责人把你的公钥加到这个用户的 `~/.ssh/authorized_keys` |
+| `.deploy.env` | 仓库根目录，照 `deploy/.deploy.env.example` 填 `DEPLOY_HOST`（部署用户@服务器）和 `DEPLOY_DIR`（部署目录），向负责人要。不进仓库 |
 | `gh` 已登录 | `gh auth status` |
 | Docker Desktop + buildx，能构建 linux/arm64 | `docker buildx ls` 有 linux/arm64；磁盘留 15 GB |
 | 本机走代理时 | 先跑一次 `S/prefetch_base.sh`，避免构建时拉 Docker Hub token 报 EOF |
