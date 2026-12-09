@@ -67,8 +67,10 @@ RECENT_ORDER = f"ORDER_{TODAY}9F8Eab12"
 
 
 def write_config(path: Path, *, groups=(GROUP,), prefix=PREFIX, owner=OWNER, welcome=WELCOME,
-                 rejects=(), open_groups=()) -> None:
+                 rejects=(), open_groups=(), admin_group="") -> None:
     lines = [f'owner_openid: "{owner}"', "groups:" + ("" if groups else " []")]
+    if admin_group:
+        lines.insert(0, f'admin_group: "{admin_group}"')
     lines += [f'  - "{g}"' for g in groups]
     if open_groups:
         lines.append("open_groups:")
@@ -1631,7 +1633,8 @@ def test_repeated_click_is_idempotent():
         _click(env, "ga:approve:1", interaction_id=first)  # same interaction delivered twice
         _click(env, "ga:decline:1")  # the other button, after it was handled
         assert len(env.http.calls) == 1 and [code for _, code in env.acks] == [0, 0]
-        assert "可能已处理" in env.posts[-1][1]["markdown"]["content"]
+        # issue #62: the second click says who handled it
+        assert "编号 1 的待审批申请已由 群主 处理（已通过）" in env.posts[-1][1]["markdown"]["content"]
 
 
 def test_click_review_failure_is_reported_and_kept_pending():
@@ -1962,7 +1965,7 @@ def test_repeated_kick_click_is_idempotent():
         first = _click(env, "ga:kick:1")
         _click(env, "ga:kick:1", interaction_id=first)
         _click(env, "ga:ban:1")
-        assert len(env.http.calls) == 1 and "可能已处理" in _last_reply(env)
+        assert len(env.http.calls) == 1 and "已由 群主 处理（已踢出）" in _last_reply(env)
 
 
 def test_kick_record_survives_restart_and_text_command_works():
@@ -3140,3 +3143,209 @@ def test_empty_leaves_and_blacklist_replies():
         assert env.c2c[-1][1].startswith("黑名单是空的")
         env.c2c_message("拉黑 5")
         assert env.c2c[-1][1].startswith("没有编号 5 的退群记录")
+
+
+# ── Admin group: notices and owner commands for the whole team (issue #62) ──
+
+ADMIN = "ADMINGR0UP0PENID000000000000001"
+TEAM_A, TEAM_B = "TEAMMEMBERA000000000000000000001", "TEAMMEMBERB000000000000000000002"
+
+
+def _admin_env(t, **kwargs):
+    return Env(Path(t), prefix="nomatch_", admin_group=ADMIN, **kwargs)
+
+
+def _admin_click(env, data, *, operator=TEAM_A, group=ADMIN):
+    d = {"id": f"itx-{time.monotonic_ns()}", "chat_type": 1, "group_openid": group, "group_member_openid": operator,
+         "data": {"type": 11, "resolved": {"button_data": data, "button_id": "x"}}}
+    d["_ga_event_id"] = f"INTERACTION_CREATE:{d['id']}"
+    asyncio.run(env.adapter._on_interaction(d))
+    return d["id"]
+
+
+def _admin_say(env, content, *, member=TEAM_A, name="小李", group=ADMIN):
+    msg_id = f"gmsg-{time.monotonic_ns()}"
+    author = {"member_openid": member, "member_nickname": name} if name else {"member_openid": member}
+    asyncio.run(env.adapter._handle_group_message({"id": msg_id, "group_openid": group}, msg_id, content, author, ""))
+    return msg_id
+
+
+def test_admin_group_config_rules(caplog):
+    cfg = ga.parse_config({"owner_openid": OWNER, "groups": [GROUP], "admin_group": ADMIN})
+    assert cfg.admin_group == ADMIN and not cfg.covers(ADMIN)  # never reviewed, welcomed or counted
+    with caplog.at_level(logging.WARNING):
+        same = ga.parse_config({"owner_openid": OWNER, "groups": [GROUP], "admin_group": GROUP})
+        bad = ga.parse_config({"owner_openid": OWNER, "groups": [GROUP], "admin_group": "not an openid!"})
+    assert same.admin_group == "" and bad.admin_group == ""
+    assert "admin_group is also in groups" in caplog.text and "not a valid group openid" in caplog.text
+    assert ga.parse_config({"owner_openid": OWNER, "groups": [GROUP]}).admin_group == ""
+
+
+def test_join_request_notice_goes_to_admin_group_with_buttons():
+    with tmpdir() as t:
+        env = _admin_env(t)
+        env.event("GROUP_JOIN_REQUEST", join_request())
+        assert env.c2c == []  # not the owner's DM any more
+        [(group, text, reply_to)] = env.group_sends
+        assert group == ADMIN and reply_to is None and "编号：1" in text
+        assert text.endswith(ga.ADMIN_GROUP_AT_HINT)
+        [kb] = env.group_keyboards
+        assert [b["action"]["data"] for b in kb["content"]["rows"][0]["buttons"]] == ["ga:approve:1", "ga:decline:1"]
+
+
+def test_admin_group_failure_falls_back_to_owner_dm(caplog):
+    with tmpdir() as t:
+        env = _admin_env(t)
+
+        async def refused(*args, **kwargs):
+            raise RuntimeError("QQ Bot API error [403] 主动消息失败, 无权限")
+
+        env.adapter._send_group_text = refused
+        with caplog.at_level(logging.WARNING):
+            env.event("GROUP_JOIN_REQUEST", join_request())
+        [(owner, text, _)] = env.c2c
+        assert owner == OWNER and "编号：1" in text and ga.ADMIN_GROUP_AT_HINT not in text
+        assert env.keyboards[0] is not None  # the DM still has the buttons
+        assert "to the admin group failed" in caplog.text and "sending it to the owner instead" in caplog.text
+
+
+def test_admin_group_buttons_dropped_when_refused_same_group():
+    with tmpdir() as t:
+        env = _admin_env(t)
+        env.group_keyboard_error = RuntimeError("QQ Bot API error [400] no permission for keyboard")
+        env.event("GROUP_JOIN_REQUEST", join_request())
+        assert env.c2c == [] and [g for g, _, _ in env.group_sends] == [ADMIN] and env.group_keyboards == [None]
+
+
+def test_admin_group_click_approves_and_says_who():
+    with tmpdir() as t:
+        env = _admin_env(t)
+        env.event("GROUP_JOIN_REQUEST", join_request())
+        env.adapter._ga_remember_name(ADMIN, TEAM_A, "小李")
+        _admin_click(env, "ga:approve:1")
+        assert env.acks[-1][1] == 0
+        assert env.http.calls[-1]["json"] == {"op": "approve", "join_request_id": "JRID-1"}
+        path, body = env.posts[-1]
+        assert path == f"/v2/groups/{ADMIN}/messages" and body["event_id"].startswith("INTERACTION_CREATE:")
+        assert "小李：已通过 1：小明" in body["markdown"]["content"]
+        # someone else clicks the other button of the same notice afterwards
+        _admin_click(env, "ga:decline:1", operator=TEAM_B)
+        assert len(env.http.calls) == 1
+        assert "编号 1 的待审批申请已由 小李 处理（已通过）" in env.posts[-1][1]["markdown"]["content"]
+
+
+def test_review_click_in_a_customer_group_is_refused_even_with_admin_group():
+    with tmpdir() as t:
+        env = _admin_env(t)
+        env.event("GROUP_JOIN_REQUEST", join_request())
+        _admin_click(env, "ga:approve:1", group=GROUP)
+        assert env.acks[-1][1] == 4 and env.http.calls == [] and env.adapter._ga_pending.numbers() == [1]
+
+
+def test_owner_dm_commands_and_clicks_still_work_with_admin_group():
+    with tmpdir() as t:
+        env = _admin_env(t)
+        env.event("GROUP_JOIN_REQUEST", join_request())
+        msg_id = env.c2c_message("通过 1")
+        assert env.c2c == [(OWNER, "已通过 1：小明", msg_id)]
+
+
+def test_admin_group_at_command_runs_for_any_member_and_never_reaches_agent():
+    with tmpdir() as t:
+        env = _admin_env(t)
+        env.event("GROUP_JOIN_REQUEST", join_request())
+        env.group_sends.clear()
+        msg_id = _admin_say(env, "<@BOT0PENID> 拒绝 1")
+        assert env.http.calls[-1]["json"]["op"] == "decline"
+        assert env.group_sends == [(ADMIN, "小李：已拒绝 1：小明", msg_id)]
+        assert env.ingested == []
+
+
+def test_admin_group_other_messages_get_the_command_list_not_an_answer():
+    with tmpdir() as t:
+        env = _admin_env(t)
+        msg_id = _admin_say(env, "怎么开通？")
+        assert env.ingested == [] and env.group_sends == [(ADMIN, ga.ADMIN_GROUP_HELP, msg_id)]
+        before = len(env.group_sends)
+        asyncio.run(env.adapter._handle_group_message({"id": "m-bot", "group_openid": ADMIN}, "m-bot", "通过 1",
+                                                      {"member_openid": "BOT", "bot": True}, ""))
+        assert len(env.group_sends) == before  # other bots are ignored
+
+
+def test_admin_group_self_check_spam_stats_blacklist_and_leaves():
+    with tmpdir() as t:
+        env = _admin_env(t)
+        _admin_say(env, "自检")
+        assert "个群全部正常" in env.group_sends[-1][1]
+        _admin_say(env, "黑名单")
+        assert env.group_sends[-1][0] == ADMIN
+        _admin_say(env, "群统计")
+        assert env.group_sends[-1][0] == ADMIN
+        env.event("GROUP_MEMBER_REMOVE", {"group_openid": GROUP, "member_openid": MEMBER, "timestamp": time.time()})
+        _admin_say(env, "最近退群")
+        assert env.group_sends[-1][0] == ADMIN
+        [kb] = [k for k in env.group_keyboards if k]
+        assert kb["content"]["rows"][0]["buttons"][0]["action"]["data"] == "ga:blacklist:1"
+        _admin_click(env, "ga:blacklist:1")
+        assert env.adapter._ga_blacklist.find(MEMBER) == 1
+        assert "已拉黑 1" in env.posts[-1][1]["markdown"]["content"]
+        assert env.c2c == [] and env.ingested == []
+
+
+def test_admin_group_broadcast_only_the_author_confirms(no_gap):
+    with tmpdir() as t:
+        env = _admin_env(t)
+        _admin_say(env, "公告 明天 10 点维护", member=TEAM_A, name="小李")
+        preview = env.group_sends[-1][1]
+        assert "只有起草人 小李 能确认" in preview
+        code = env.adapter._ga_draft.code
+        _admin_say(env, f"确认发送 {code}", member=TEAM_B, name="小王")
+        assert "只有起草人 小李 能确认" in env.group_sends[-1][1] and env.adapter._ga_draft is not None
+        _admin_say(env, code, member=TEAM_B, name="小王")  # bare code from someone else: refused too
+        assert env.adapter._ga_draft is not None
+        _admin_say(env, f"确认发送 {code}", member=TEAM_A, name="小李")
+        sent = [g for g, text, reply_to in env.group_sends if reply_to is None]
+        assert sent == [GROUP]  # every customer group, never the admin group
+        assert "成功 1 个群" in env.group_sends[-1][1] and env.group_sends[-1][0] == ADMIN
+
+
+def test_admin_group_anyone_may_cancel_a_broadcast(no_gap):
+    with tmpdir() as t:
+        env = _admin_env(t)
+        _admin_say(env, "公告 测试", member=TEAM_A, name="小李")
+        _admin_say(env, "取消", member=TEAM_B, name="小王")
+        assert env.adapter._ga_draft is None and "小王：公告已取消，没有发送。" in env.group_sends[-1][1]
+
+
+def test_owner_dm_cannot_confirm_a_draft_from_the_admin_group(no_gap):
+    with tmpdir() as t:
+        env = _admin_env(t)
+        _admin_say(env, "公告 测试", member=TEAM_A, name="小李")
+        env.c2c_message(f"确认发送 {env.adapter._ga_draft.code}")
+        assert "只有起草人 小李 能确认" in env.c2c[-1][1] and env.adapter._ga_draft is not None
+
+
+@pytest.mark.usefixtures("no_self_check_gap")
+def test_self_check_covers_the_admin_group():
+    with tmpdir() as t:
+        env = _admin_env(t)
+        env.bot_states[ADMIN] = {**GOOD_BOT_STATE, "member_role": "member", "recv_msg_setting": "only_mention"}
+        report = _self_check(env, manual=True)
+        assert "2 个群全部正常" in report  # neither admin role nor "全部消息" is needed there
+        env.bot_states[ADMIN] = {**GOOD_BOT_STATE, "allow_proactive_msg": False}
+        report = _self_check(env, manual=True)
+        assert "【负责人群 测试群】" in report and "审批通知、工单发不到负责人群" in report
+        env.bot_states[ADMIN] = RuntimeError("QQ Bot API error [404] bot not in group")
+        assert "机器人在不在这个群里" in _self_check(env, manual=True)
+
+
+def test_feedback_ticket_goes_to_admin_group():
+    with tmpdir() as t:
+        env = _admin_env(t)
+        qa = env.adapter._ga_support.add(GROUP, MEMBER, "小明", "怎么开通", "先注册", time.time())
+        d = {"id": f"itx-{time.monotonic_ns()}", "chat_type": 1, "group_openid": GROUP, "group_member_openid": MEMBER,
+             "data": {"type": 11, "resolved": {"button_data": ga.feedback_data("human", qa), "button_id": "x"}}}
+        asyncio.run(env.adapter._on_interaction(d))
+        assert env.c2c == []
+        assert [g for g, text, _ in env.group_sends if "转人工工单" in text] == [ADMIN]
+
