@@ -76,3 +76,4 @@
 - 测试一律用假值，不写真实的群号、openid、关键词、密钥。
 - 跑测试：本机用 Hermes 的 Python 跑 `python -m pytest -q plugin/tests docker/tests`（插件依赖 Hermes 的模块）；出包时 `scripts/release.sh` 会在镜像里再跑一遍。
 - 插件只复写内置 QQ 适配器的最小钩子，不整段拷贝内置代码。
+- 仓库是公开的：PR、issue、提交说明里不写服务器地址、部署用户名和目录、openid、群名、关键词。`main` 有分支保护，合并要过 `.github/CODEOWNERS` 里负责人的审核；改 `.claude/`、`scripts/`、`deploy/`、`docker/`、`Dockerfile` 的 PR 要特别看清楚，发布时这些脚本带着生产权限执行。
