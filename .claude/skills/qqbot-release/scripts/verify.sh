@@ -39,9 +39,26 @@ for pat in "Using user plugin adapter GroupAdminQQAdapter" "QQ group admin: conf
     grep -q "$pat" /tmp/.qqbot-verify.$$ || { echo "  ✗ 没有：$pat"; fail=1; }
 done
 grep -q "QQ group admin: config loaded.*active=True" /tmp/.qqbot-verify.$$ || { echo "  ✗ config loaded 不是 active=True"; fail=1; }
+echo "== 机器人自检（#42，READY 后约 10 秒）"
+sc="$(grep -E "Self-check: " /tmp/.qqbot-verify.$$ | tail -1 | sed -E "s/.*Self-check: //")"
+if [ -z "$sc" ]; then
+    echo "  （还没有 Self-check 行：刚启动不到 10 秒，或者这个版本还没有自检）"
+elif printf "%s" "$sc" | grep -q "groups OK"; then
+    echo "  $sc"
+else
+    printf "%s\n" "$sc" | sed -E "s/^[^:]*: //" | tr ";" "\n" | sed -E "s/^ +//" | while IFS="=" read -r g kinds; do
+        [ -n "$g" ] || continue
+        for k in $(printf "%s" "$kinds" | tr "," " "); do
+            case "$k" in
+                recv:*) echo "    ${g:0:8}…  ${k}（消息范围不是全部消息，只是提示）" ;;
+                *)      echo "  ! ${g:0:8}…  ${k}（要人去群里改，见 references/pitfalls.md）" ;;
+            esac
+        done
+    done
+fi
 echo "== 本次启动后的 WARNING / ERROR（同类合并）"
 grep -E " (WARNING|ERROR) " /tmp/.qqbot-verify.$$ | sed -E "s/^[0-9-]+ [0-9:,]+ //; s/[A-F0-9]{32}/<openid>/g; s/session_id=[^ ]+/session_id=…/" \
-    | grep -v "code=4009 reason=Session timed out" \
+    | grep -v "code=4009 reason=Session timed out" | grep -v "Self-check: " \
     | cut -c1-200 | sort | uniq -c | sort -rn | head -10
 n4009="$(grep -c "code=4009 reason=Session timed out" /tmp/.qqbot-verify.$$ || true)"
 [ "$n4009" = 0 ] || echo "  （另有 $n4009 次 WebSocket 4009 Session timed out：QQ 定期断开，适配器会自动 Resume，正常）"
