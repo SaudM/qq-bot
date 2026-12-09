@@ -16,6 +16,7 @@ import os
 import shutil
 import sys
 import tempfile
+from datetime import date
 import time
 from pathlib import Path
 
@@ -59,15 +60,20 @@ def full_width(text: str) -> str:
     return "".join(chr(ord(c) + 0xFEE0) if "!" <= c <= "~" else c for c in text)
 
 
-def write_config(path: Path, *, groups=(GROUP,), keywords=("order_",), owner=OWNER, welcome=WELCOME,
+# Fake order-number prefix (issue #64); TODAY is today's Beijing date as an order number writes it.
+PREFIX = "order_"
+TODAY = ga.beijing_today().strftime("%Y%m%d")
+RECENT_ORDER = f"ORDER_{TODAY}9F8Eab12"
+
+
+def write_config(path: Path, *, groups=(GROUP,), prefix=PREFIX, owner=OWNER, welcome=WELCOME,
                  rejects=(), open_groups=()) -> None:
     lines = [f'owner_openid: "{owner}"', "groups:" + ("" if groups else " []")]
     lines += [f'  - "{g}"' for g in groups]
     if open_groups:
         lines.append("open_groups:")
         lines += [f'  - "{g}"' for g in open_groups]
-    lines.append("approve_keywords:" + ("" if keywords else " []"))
-    lines += [f'  - "{k}"' for k in keywords]
+    lines.append(f'order_prefix: "{prefix}"')
     lines.append("reject_keywords:" + ("" if rejects else " []"))
     lines += [f'  - "{r}"' for r in rejects]
     lines.append("welcome_text: |")
@@ -199,7 +205,7 @@ def tmpdir():
 def join_request(**overrides):
     d = {"group_openid": GROUP, "join_request_id": "JRID-1", "member_openid": MEMBER, "username": "小明",
          "apply_at": "2026-12-01T17:00:00+08:00", "apply_source": "self_apply",
-         "verify_info": {"method": "verify_message", "verify_message": "我的订单号 ORDER_9F8E"}}
+         "verify_info": {"method": "verify_message", "verify_message": f"我的订单号 {RECENT_ORDER}"}}
     d.update(overrides)
     return d
 
@@ -208,28 +214,67 @@ def join_request(**overrides):
 
 def test_decide_a_auto_approved_wins_over_everything():
     d = join_request(auto_approved={"strategy_id": "st_1"}, risk_tips="warning_tips")
-    assert ga.decide_join_request(d, ["order_"]) == ga.ALREADY_APPROVED
+    assert ga.decide_join_request(d, PREFIX, 30) == ga.ALREADY_APPROVED
 
 
 def test_decide_b_risk_tips_forwards_even_with_correct_answer():
-    assert ga.decide_join_request(join_request(risk_tips="top_tips"), ["order_"]) == ga.FORWARD
+    assert ga.decide_join_request(join_request(risk_tips="top_tips"), PREFIX, 30) == ga.FORWARD
 
 
-def test_decide_c_keyword_in_verify_message_case_insensitive_and_stripped():
-    assert ga.decide_join_request(join_request(), ["  order_  "]) == ga.APPROVE
+# ── d: order number dated within the last N days (issue #64) ──
+
+ORDER_DAY = date(2026, 12, 9)  # a fixed "today" for the date tests
 
 
-def test_decide_c_keyword_in_any_review_answer():
+def _order(text: str, days: int = 30, prefix: str = PREFIX, today: date = ORDER_DAY) -> str:
+    return ga.decide_join_request(_msg(text), prefix, days, today=today)
+
+
+def test_decide_order_window_is_today_and_the_29_days_before():
+    assert _order("order_20261209abcd1234") == ga.APPROVE  # today
+    assert _order("order_20261110abcd1234") == ga.APPROVE  # 29 days ago: day 30 of the window
+    assert _order("order_20261109abcd1234") == ga.FORWARD  # 30 days ago: day 31
+    assert _order("order_20251209abcd1234") == ga.FORWARD  # a year old
+    assert _order("order_20261210abcd1234") == ga.FORWARD  # tomorrow
+    assert _order("order_20261109abcd1234", days=31) == ga.APPROVE
+    assert _order("order_20261208abcd1234", days=1) == ga.FORWARD
+    assert _order("order_20260101abcd1234", today=date(2026, 1, 30)) == ga.APPROVE  # across a year
+    assert _order("order_20251231abcd1234", today=date(2026, 1, 1), days=2) == ga.APPROVE
+
+
+def test_decide_order_must_be_a_real_date_with_an_8_character_tail():
+    for text in ("order_20261332abcd1234", "order_20260230abcd1234", "order_20261200abcd1234",  # no such day
+                 "order_20261209abcd123", "order_20261209abcd12345",  # 7 / 9 characters
+                 "order_20261209", "order_2026120abcd12345", "order_2026", "order_",  # no tail / short date
+                 "xorder_20261209abcd1234", "1order_20261209abcd1234",  # glued to a letter / digit
+                 "order-20261209abcd1234", "order_ 20261209abcd1234", "你好"):
+        assert _order(text) == ga.FORWARD, text
+
+
+def test_decide_order_found_anywhere_in_message_or_answers_any_case_and_full_width():
+    assert _order("订单号：order_20261201abcd1234，谢谢") == ga.APPROVE
+    assert _order("ORDER_20261201ABcd1234") == ga.APPROVE
+    assert _order(full_width("order_20261201abcd1234")) == ga.APPROVE
+    assert _order("旧单 order_20250101abcd1234 新单 order_20261201abcd1234") == ga.APPROVE  # one recent is enough
     d = join_request(verify_info={"method": "admin_review_qa", "review_qa_list": [
-        {"question": "从哪知道本群", "answer": "朋友"}, {"question": "订单号", "answer": "order_abc"}]})
-    assert ga.decide_join_request(d, ["ORDER_"]) == ga.APPROVE
+        {"question": "从哪知道本群", "answer": "朋友"}, {"question": "订单号", "answer": "order_20261201abcd1234"}]})
+    assert ga.decide_join_request(d, PREFIX, 30, today=ORDER_DAY) == ga.APPROVE
+    assert ga.decide_join_request(d, "sub2_", 30, today=ORDER_DAY) == ga.FORWARD  # another prefix
 
 
-def test_decide_d_no_keyword_or_no_keywords_configured():
-    assert ga.decide_join_request(join_request(verify_info={"verify_message": "你好"}), ["order_"]) == ga.FORWARD
-    assert ga.decide_join_request(join_request(), []) == ga.FORWARD
-    assert ga.decide_join_request(join_request(), ["  "]) == ga.FORWARD
-    assert ga.decide_join_request(join_request(verify_info=None), ["order_"]) == ga.FORWARD
+def test_decide_order_nothing_passes_without_prefix_or_text():
+    assert ga.decide_join_request(join_request(verify_info={"verify_message": "你好"}), PREFIX, 30) == ga.FORWARD
+    assert ga.decide_join_request(join_request(), "", 30) == ga.FORWARD
+    assert ga.decide_join_request(join_request(), "  ", 30) == ga.FORWARD
+    assert ga.decide_join_request(join_request(), PREFIX, 0) == ga.FORWARD
+    assert ga.decide_join_request(join_request(verify_info=None), PREFIX, 30) == ga.FORWARD
+
+
+def test_decide_order_uses_beijing_date_by_default():
+    assert ga.decide_join_request(join_request(), PREFIX, 30) == ga.APPROVE  # RECENT_ORDER is dated today
+    # 2026-12-09 16:00 UTC is 12-10 00:00 in Beijing: a 12-10 order is "today" there, not tomorrow
+    assert ga.beijing_today(1796832000) == date(2026, 12, 10)
+    assert ga.beijing_today(1796831999) == date(2026, 12, 9)
 
 
 # ── a-d: what the adapter does with each outcome ──
@@ -297,7 +342,7 @@ def test_flow_d_self_apply_shows_verify_message():
 
 def test_reapplication_keeps_number_and_latest_request_id():
     with tmpdir() as t:
-        env = Env(Path(t), keywords=())
+        env = Env(Path(t), prefix="nomatch_")
         env.event("GROUP_JOIN_REQUEST", join_request(join_request_id="OLD"))
         env.event("GROUP_JOIN_REQUEST", join_request(join_request_id="NEW", apply_at="2026-12-01T18:00:00+08:00"))
         env.event("GROUP_JOIN_REQUEST", join_request(member_openid="SOMEONE2", join_request_id="X"))
@@ -316,7 +361,7 @@ def test_unconfigured_group_is_ignored():
 
 def test_duplicate_event_id_handled_once():
     with tmpdir() as t:
-        env = Env(Path(t), keywords=())
+        env = Env(Path(t), prefix="nomatch_")
         env.event("GROUP_JOIN_REQUEST", join_request(), event_id="same")
         env.event("GROUP_JOIN_REQUEST", join_request(), event_id="same")
         assert len(env.c2c) == 1
@@ -364,19 +409,19 @@ def test_reject_checks_review_answers_and_reports_first_item():
 
 
 def test_decide_reject_beats_keyword_and_risk_tips_but_not_auto_approved():
-    hit = _msg(f"我的订单号 ORDER_9F8E 邮箱 {REJ_MAIL}")
-    assert ga.decide_join_request(hit, ["order_"], REJECTS) == ga.REJECT
-    assert ga.decide_join_request({**hit, "risk_tips": "top_tips"}, ["order_"], REJECTS) == ga.REJECT
-    assert ga.decide_join_request({**hit, "auto_approved": {}}, ["order_"], REJECTS) == ga.ALREADY_APPROVED
-    assert ga.decide_join_request(join_request(), ["order_"], REJECTS) == ga.APPROVE  # no hit: unchanged
-    assert ga.decide_join_request(hit, ["order_"]) == ga.APPROVE  # no list configured: unchanged
+    hit = _msg(f"我的订单号 {RECENT_ORDER} 邮箱 {REJ_MAIL}")
+    assert ga.decide_join_request(hit, PREFIX, 30, REJECTS) == ga.REJECT
+    assert ga.decide_join_request({**hit, "risk_tips": "top_tips"}, PREFIX, 30, REJECTS) == ga.REJECT
+    assert ga.decide_join_request({**hit, "auto_approved": {}}, PREFIX, 30, REJECTS) == ga.ALREADY_APPROVED
+    assert ga.decide_join_request(join_request(), PREFIX, 30, REJECTS) == ga.APPROVE  # no hit: unchanged
+    assert ga.decide_join_request(hit, PREFIX, 30) == ga.APPROVE  # no list configured: unchanged
 
 
 # ── Reject list: what the adapter does ──
 
 def test_flow_reject_declines_without_blacklist_notifies_owner_and_clears_pending(caplog):
     with tmpdir() as t:
-        env = Env(Path(t), keywords=(), rejects=REJECTS)
+        env = Env(Path(t), prefix="nomatch_", rejects=REJECTS)
         env.event("GROUP_JOIN_REQUEST", join_request(verify_info={"verify_message": "先等等"}))
         assert env.adapter._ga_pending.numbers() == [1]
         env.c2c.clear()
@@ -395,7 +440,7 @@ def test_flow_reject_declines_without_blacklist_notifies_owner_and_clears_pendin
 
 def test_flow_reject_api_failure_goes_to_owner_never_approves():
     with tmpdir() as t:
-        env = Env(Path(t), http_status=500, rejects=REJECTS)  # keywords=("order_",) would match too
+        env = Env(Path(t), http_status=500, rejects=REJECTS)  # an order number would match too
         env.event("GROUP_JOIN_REQUEST", join_request(verify_info={"verify_message": f"ORDER_1 {REJ_MAIL}"}))
         [call] = env.http.calls
         assert call["json"]["op"] == "decline"
@@ -430,12 +475,26 @@ def test_config_counts_rejects_and_old_config_without_field_is_fine(caplog):
         caplog.set_level(logging.INFO)
         env = Env(Path(t), rejects=REJECTS)
         assert env.adapter._ga_config().reject_keywords == REJECTS
-        assert any("keywords=1, rejects=3" in r.getMessage() for r in caplog.records)
+        assert any("order_days=30, rejects=3" in r.getMessage() for r in caplog.records)
         assert all(r not in r_.getMessage() for r_ in caplog.records for r in REJECTS)
         env.config_path.write_text(f'owner_openid: "{OWNER}"\ngroups: ["{GROUP}"]\napprove_keywords: ["order_"]\n',
                                    encoding="utf-8")
         cfg = env.adapter._ga_config()
         assert cfg.active and cfg.reject_keywords == ()
+        # issue #64: an old config keeps working; approve_keywords is ignored with a warning, the
+        # order rule falls back to the defaults
+        assert (cfg.order_prefix, cfg.order_max_age_days) == ("sub2_", 30)
+        assert any("approve_keywords is no longer used" in r.getMessage() for r in caplog.records)
+
+
+def test_config_order_rule_bad_values_fall_back_or_clamp(caplog):
+    caplog.set_level(logging.WARNING)
+    base = {"owner_openid": OWNER, "groups": [GROUP]}
+    cfg = ga.parse_config({**base, "order_prefix": "bad prefix!", "order_max_age_days": 9999})
+    assert (cfg.order_prefix, cfg.order_max_age_days) == ("sub2_", 365)
+    assert any("order_prefix must be" in r.getMessage() for r in caplog.records)
+    assert ga.parse_config({**base, "order_prefix": "ord-1", "order_max_age_days": 0}).order_max_age_days == 1
+    assert ga.parse_config({**base, "order_max_age_days": "x"}).order_max_age_days == 30
 
 
 # ── Open-review groups (#37): no keyword needed, reject list and risk tips still apply ──
@@ -445,12 +504,12 @@ NO_KEYWORD = {"verify_message": "你好，想了解一下"}
 
 def test_decide_open_group_approves_without_keyword_but_keeps_reject_risk_and_auto():
     d = join_request(verify_info=NO_KEYWORD)
-    assert ga.decide_join_request(d, ["order_"], REJECTS, open_group=True) == ga.APPROVE
-    assert ga.decide_join_request(join_request(verify_info=None), [], open_group=True) == ga.APPROVE
-    assert ga.decide_join_request(_msg(f"你好 {REJ_MAIL}"), ["order_"], REJECTS, open_group=True) == ga.REJECT
-    assert ga.decide_join_request({**d, "risk_tips": "top_tips"}, ["order_"], open_group=True) == ga.FORWARD
-    assert ga.decide_join_request({**d, "auto_approved": {}}, ["order_"], open_group=True) == ga.ALREADY_APPROVED
-    assert ga.decide_join_request(d, ["order_"], REJECTS) == ga.FORWARD  # not open: unchanged
+    assert ga.decide_join_request(d, PREFIX, 30, REJECTS, open_group=True) == ga.APPROVE
+    assert ga.decide_join_request(join_request(verify_info=None), "", 30, open_group=True) == ga.APPROVE
+    assert ga.decide_join_request(_msg(f"你好 {REJ_MAIL}"), PREFIX, 30, REJECTS, open_group=True) == ga.REJECT
+    assert ga.decide_join_request({**d, "risk_tips": "top_tips"}, PREFIX, 30, open_group=True) == ga.FORWARD
+    assert ga.decide_join_request({**d, "auto_approved": {}}, PREFIX, 30, open_group=True) == ga.ALREADY_APPROVED
+    assert ga.decide_join_request(d, PREFIX, 30, REJECTS) == ga.FORWARD  # not open: unchanged
 
 
 def test_flow_open_group_approves_no_keyword_while_other_group_still_forwards(caplog):
@@ -521,7 +580,7 @@ def test_parse_owner_command_rejects_everything_else():
 # ── Owner command interception ──
 
 def _env_with_pending(t, **kwargs):
-    env = Env(Path(t), keywords=(), **kwargs)
+    env = Env(Path(t), prefix="nomatch_", **kwargs)
     env.event("GROUP_JOIN_REQUEST", join_request())
     env.c2c.clear()
     return env
@@ -988,7 +1047,7 @@ def test_notice_shows_cleaned_name_and_openid_prefix():
 
 def _lookup_env(t, answer):
     """Env whose member-info API returns *answer* (a dict) or raises it (an Exception); counts calls."""
-    env = Env(Path(t), keywords=())
+    env = Env(Path(t), prefix="nomatch_")
     calls = []
 
     async def api_request(method, path, body=None, timeout=None):
@@ -1471,7 +1530,7 @@ def test_chat_memory_masks_keys():
 
 def test_review_notice_and_welcome_never_get_followups():
     with tmpdir() as t:
-        env = _buttons_env(t, extra=FOLLOWUPS_YAML, keywords=())
+        env = _buttons_env(t, extra=FOLLOWUPS_YAML, prefix="nomatch_")
         env.event("GROUP_JOIN_REQUEST", join_request(verify_info={"verify_message": "开通"}))
         env.event("GROUP_MEMBER_ADD", {"group_openid": GROUP, "member_openid": MEMBER})
         all_keyboards = env.group_keyboards + [k.to_dict() for k in env.keyboards if k is not None]
@@ -1502,7 +1561,7 @@ def test_button_data_round_trip_and_rejects_other_data():
 
 def test_owner_notice_carries_approve_and_decline_buttons():
     with tmpdir() as t:
-        env = Env(Path(t), keywords=())
+        env = Env(Path(t), prefix="nomatch_")
         env.event("GROUP_JOIN_REQUEST", join_request())
         [kb] = env.keyboards
         [row] = kb.to_dict()["content"]["rows"]
@@ -1517,7 +1576,7 @@ def test_owner_notice_carries_approve_and_decline_buttons():
 
 def test_owner_notice_falls_back_to_plain_text_when_buttons_fail(caplog):
     with tmpdir() as t:
-        env = Env(Path(t), keywords=())
+        env = Env(Path(t), prefix="nomatch_")
         env.keyboard_error = RuntimeError("QQ Bot API error [400] no permission for keyboard")
         with caplog.at_level(logging.WARNING):
             env.event("GROUP_JOIN_REQUEST", join_request())
@@ -1655,7 +1714,7 @@ def test_sync_runs_decision_chain_for_each_listed_request():
 
 def test_sync_skips_request_already_pending_even_after_restart():
     with tmpdir() as t:
-        env = Env(Path(t), keywords=())
+        env = Env(Path(t), prefix="nomatch_")
         env.event("GROUP_JOIN_REQUEST", join_request())
         assert len(env.c2c) == 1
         restarted = Env(Path(t), write=False)  # new process, same files, fresh in-memory dedup
@@ -1669,7 +1728,7 @@ def test_sync_skips_request_already_pending_even_after_restart():
 
 def test_sync_reapplication_with_new_request_id_updates_pending():
     with tmpdir() as t:
-        env = Env(Path(t), keywords=())
+        env = Env(Path(t), prefix="nomatch_")
         env.event("GROUP_JOIN_REQUEST", join_request(join_request_id="OLD"))
         env.join_lists[GROUP] = [{"list": [_listed(join_request_id="NEW", apply_at="2026-12-01T18:00:00+08:00")],
                                   "next_cursor": ""}]
@@ -1680,7 +1739,7 @@ def test_sync_reapplication_with_new_request_id_updates_pending():
 
 def test_same_application_twice_is_handled_once_and_one_without_apply_at_is_not_deduped():
     with tmpdir() as t:
-        env = Env(Path(t), keywords=())
+        env = Env(Path(t), prefix="nomatch_")
         env.event("GROUP_JOIN_REQUEST", join_request(join_request_id="A"))
         env.event("GROUP_JOIN_REQUEST", join_request(join_request_id="B"))  # same apply_at: same application
         assert len(env.c2c) == 1

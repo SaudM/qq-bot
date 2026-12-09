@@ -509,7 +509,12 @@ class GroupAdminQQAdapter(QQAdapter):
     def _build_text_body(self, content: str, reply_to: Optional[str] = None) -> dict[str, Any]:
         """Passive replies quote the message they answer (``ignore_get_message_error``: still sent
         when that message was recalled). The bundled body adds message_reference only without
-        markdown; if QQ ever refuses it with markdown, ``_send_text_to`` drops it."""
+        markdown; if QQ ever refuses it with markdown, ``_send_text_to`` drops it.
+
+        ``message_id`` is the event's message id (``ROBOT1.0_…``), not the ``REFIDX_…`` msg_idx the
+        API docs describe: checked by hand (issue #43), the quote shows above the answer in group and
+        private chats on Mac QQ (2026-12-08) and iOS QQ (2026-12-09). If it stops showing, switch to
+        the msg_idx from the event's ``message_scene.ext`` (plan in #43)."""
         body = super()._build_text_body(content, reply_to)
         if reply_to and self._ga_quote_ok and "message_reference" not in body:
             body["message_reference"] = {"message_id": reply_to, "ignore_get_message_error": True}
@@ -557,7 +562,8 @@ class GroupAdminQQAdapter(QQAdapter):
                 await self._ga_auto_reject_banned(cfg, d, ban_number)
             return
         open_group = cfg.is_open(group_openid)
-        decision = ga.decide_join_request(d, cfg.approve_keywords, cfg.reject_keywords, open_group)
+        decision = ga.decide_join_request(d, cfg.order_prefix, cfg.order_max_age_days, cfg.reject_keywords,
+                                          open_group)
         reject_index = ga.find_reject(d, cfg.reject_keywords)
         if decision == ga.ALREADY_APPROVED:
             strategy = (d.get("auto_approved") or {}).get("strategy_id", "") if isinstance(
@@ -578,10 +584,10 @@ class GroupAdminQQAdapter(QQAdapter):
                                self._log_tag, member_openid, exc)
             else:
                 logger.info("[%s] Join request approved by %s: group_openid=%s member_openid=%s",
-                            self._log_tag, "open group" if open_group else "keyword", group_openid, member_openid)
+                            self._log_tag, "open group" if open_group else "recent order", group_openid, member_openid)
                 self._ga_pending.discard_member(group_openid, member_openid)
                 return
-        reason = "risk_tips" if str(d.get("risk_tips") or "").strip() else "no keyword match"
+        reason = "risk_tips" if str(d.get("risk_tips") or "").strip() else "no recent order number"
         await self._ga_forward_to_owner(cfg, d, reason)
 
     _GA_SYNC_PAGE_SIZE = 100  # API maximum

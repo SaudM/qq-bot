@@ -10,7 +10,7 @@
   1. QQ 已经自动通过的，只记日志；但如果申请内容命中拒绝名单，私聊提醒群主，通知下面有「🚫 踢出」「⛔ 踢出并拉黑」「忽略」三个按钮（也可以回复「踢出 N」「踢出拉黑 N」「忽略 N」）。机器人不会自己踢人，只在群主点了之后才踢；不会踢群主本人。踢人要两处都打开「移除群成员」：q.qq.com 上这个机器人的开关，和群主在 QQ 群设置 → 机器人里的开关；没开时机器人会提示群主去哪里打开。拉黑用的是 QQ 的群黑名单接口，QQ 目前只对受邀的机器人开放，没开通时只踢出，并提示群主手动拉黑。待处理的记录存在数据目录的 `qq_group_admin_kick.json`，重启后按钮照样能用。
   2. 验证消息或问答答案命中拒绝名单（`QQBOT_REJECT_KEYWORDS`）的，自动拒绝（理由「未通过审核」，不拉黑），即使同时填了正确的订单号；拒绝后私聊告诉群主。拒绝接口调用失败时，不会通过，而是转给群主审批。
   3. QQ 标了风险提示的，一律转给群主。
-  4. 包含任一关键词（子串匹配，英文不区分大小写）的，自动通过。开放审批的群（`QQBOT_OPEN_GROUP_OPENIDS`，例如售前群）不看关键词，走到这一步就自动通过。
+  4. 售后群看订单号（#64）：验证消息或问答答案里有一个「前缀 + 下单日期 YYYYMMDD + 8 位字母数字」的订单号（格式如 `sub2_20250409aB3kX9mQ`），日期在北京时间今天往前 30 天之内（含今天）的，自动通过；没有订单号、日期太旧、未来日期或不存在的日期，都转群主。先做全角转半角，不区分大小写。前缀和天数由 `QQBOT_ORDER_PREFIX`（默认 `sub2_`）、`QQBOT_ORDER_MAX_AGE_DAYS`（默认 30）设置。这只看格式和日期，编一个近期的号也能过。开放审批的群（`QQBOT_OPEN_GROUP_OPENIDS`，例如售前群）不看订单号，走到这一步就自动通过。
   5. 其余的私聊通知群主。通知下面有「✅ 通过」「❌ 拒绝」两个按钮，点一下就审批；也可以回复「通过 N」或「拒绝 N」。没有按钮权限时只发文字通知。
 
   机器人上线（启动、重连）后，会去拉一遍各群还没处理的入群申请，按上面的规则补审，离线期间的申请不会漏掉。已经通知过群主的申请不会重复通知。
@@ -39,16 +39,16 @@ nousresearch/hermes-agent:v0.22.4（digest 钉死）
  ├─ 内置 plugins/platforms/qqbot        官方 QQ 适配器
  └─ 本仓库加的 /opt/lingmou-qqbot/
      ├─ plugin/                         用户插件：同名覆盖内置 qqbot，继承它的 QQAdapter，加上入群审批和新人欢迎
-     ├─ templates/                      受管配置模板：config.yaml、qq_group_admin.yaml（不含群号、群主、关键词）、knowledge.md
+     ├─ templates/                      受管配置模板：config.yaml、qq_group_admin.yaml（不含群号、群主、拒绝名单）、knowledge.md
      ├─ render_managed_config.py        按 .env 里的 QQBOT_* 变量，从模板生成最终配置
      └─ stage2-hook                     启动钩子
 ```
 
 - **官方镜像**：Hermes 的全部数据放在挂载的 `/opt/data`，进程由 s6-overlay 托管，启动命令是 `gateway run`。
 - **用户插件**：Hermes 会优先加载 `/opt/data/plugins/` 里和内置插件同名的插件。本插件复用内置 qqbot 的注册逻辑，只把适配器换成 `GroupAdminQQAdapter`。这个子类在连接 QQ 时多订阅群成员事件（`GROUP_MEMBER_EVENT`），用来处理入群申请和新人入群；还会拦下群主私聊里的「通过 N / 拒绝 N」、黑名单指令（「最近退群」「拉黑 N」「黑名单」「移出黑名单 N」）和公告指令（「公告 …」「确认发送 …」「取消」）。其他行为都沿用内置适配器。
-- **受管配置**：`config/config.yaml`（模型、工具、群 ACL、人设、斜杠命令权限）和 `config/qq_group_admin.yaml`（欢迎语、关键词规则）。仓库里只放模板，部署相关的值（群 openid、群主 openid、关键词）由部署方填在 `.env` 里。
+- **受管配置**：`config/config.yaml`（模型、工具、群 ACL、人设、斜杠命令权限）和 `config/qq_group_admin.yaml`（欢迎语、订单号规则、追问规则）。仓库里只放模板，部署相关的值（群 openid、群主 openid、拒绝名单）由部署方填在 `.env` 里。
 - **启动钩子**：通过 s6-overlay 的 `S6_STAGE2_HOOK` 接入。每次容器启动，在官方初始化脚本和所有服务之前，以 root 执行：
-  1. 读 `QQBOT_GROUP_OPENIDS`、`QQBOT_OWNER_OPENID`、`QQBOT_APPROVE_KEYWORDS`，按 YAML 结构把它们填进模板：所有群进群白名单，每个群配同一份人设（人设里的 `{{KNOWLEDGE}}` 行换成 `knowledge.md` 全文），群主进斜杠命令白名单和审批配置。
+  1. 读 `QQBOT_GROUP_OPENIDS`、`QQBOT_OWNER_OPENID` 和选填的 `QQBOT_*` 变量，按 YAML 结构把它们填进模板：所有群进群白名单，每个群配同一份人设（人设里的 `{{KNOWLEDGE}}` 行换成 `knowledge.md` 全文），群主进斜杠命令白名单和审批配置。
   2. 用生成的配置和镜像里的插件覆盖 `/opt/data` 里的 `config.yaml`、`qq_group_admin.yaml`、`plugins/platforms/qqbot/`。`.env`、会话、日志、待审批记录等其他数据不碰。
   3. 任何一个变量缺失或格式不对，或者 `knowledge.md` 缺失、为空、人设里找不到接入行，就用中文写明原因，以退出码 78 停止容器，Hermes 一点都不会启动。
 
@@ -61,7 +61,7 @@ AGENTS.md / CLAUDE.md               给 AI agent 的说明：打包部署时逐�
 .claude/skills/qqbot-release/      发布上线的标准流程（Claude Code skill）和配套脚本：盘点、改 .env、验收、回滚
 Dockerfile                          基础镜像（digest 钉死）+ 本仓库的文件；test 阶段跑全部单元测试
 config/config.yaml                  受管 Hermes 配置模板：模型、工具集、群 ACL 结构、人设、斜杠命令权限
-config/qq_group_admin.yaml          受管群管理配置模板：欢迎语、关键词规则
+config/qq_group_admin.yaml          受管群管理配置模板：欢迎语、订单号规则、追问规则
 config/knowledge.md                 官方文档知识（精选问答 + 链接目录），启动时接进每个群的人设
 config/qq_menus.yaml                群快捷指令面板和私聊底部菜单（不进镜像，用 scripts/sync_qq_menus.py 同步）
 plugin/                             QQ 群管理插件（覆盖内置 platforms/qqbot）
@@ -104,9 +104,11 @@ docker compose up -d
 | `QQBOT_HOME_CHANNEL` | | 主频道 openid，定时任务和系统通知默认发到这里 |
 | `QQBOT_GROUP_OPENIDS` | 是 | 机器人生效的群 openid，逗号分隔，可以有多个群 |
 | `QQBOT_OWNER_OPENID` | 是 | 群主 openid，只能一个：收审批通知、唯一能用全部斜杠命令的人 |
-| `QQBOT_APPROVE_KEYWORDS` | 是 | 入群自动通过的关键词，逗号分隔 |
+| `QQBOT_ORDER_PREFIX` | | 售后群入群订单号的前缀，默认 `sub2_`（1～32 个字母、数字、`_`、`-`） |
+| `QQBOT_ORDER_MAX_AGE_DAYS` | | 订单日期在今天往前多少天内（含今天）自动通过，1～365，默认 30 |
+| `QQBOT_APPROVE_KEYWORDS` | | 已废弃（#64）：填了也不生效，启动时提醒删掉 |
 | `QQBOT_REJECT_KEYWORDS` | | 入群拒绝名单，逗号分隔（QQ 号、手机号、邮箱等），不填就是空名单 |
-| `QQBOT_OPEN_GROUP_OPENIDS` | | 开放审批的群 openid，逗号分隔，每个也要在 `QQBOT_GROUP_OPENIDS` 里：入群不看关键词，没命中拒绝名单、没有风险提示就通过。不填就是所有群都按关键词审批 |
+| `QQBOT_OPEN_GROUP_OPENIDS` | | 开放审批的群 openid，逗号分隔，每个也要在 `QQBOT_GROUP_OPENIDS` 里：入群不看订单号，没命中拒绝名单、没有风险提示就通过。不填就是所有群都按订单号审批 |
 | `LLM_BASE_URL` | 是 | 大模型接口地址（Base URL，例如 `https://api.lmuai.com`） |
 | `LLM_MODEL` | 是 | 大模型名称（例如 `deepseek-v4-flash`） |
 | `LLM_API_KEY` | 是 | 大模型 API Key |
@@ -120,9 +122,9 @@ docker compose up -d
 | `LMU_KB_IDS` | | 知识库 ID（24 位十六进制），逗号分隔 |
 | `LMU_KB_MODE` 等 | | `LMU_KB_MODE`（`search_test` / `hybrid`）、`LMU_KB_TOP_K`、`LMU_KB_MIN_SCORE`、`LMU_KB_TIMEOUT_MS`、`LMU_KB_MAX_CHARS`，默认值和范围见 `deploy/.env.example` |
 
-`QQBOT_GROUP_OPENIDS`、`QQBOT_OWNER_OPENID`、`QQBOT_APPROVE_KEYWORDS`、`LLM_BASE_URL`、`LLM_MODEL`、`LLM_API_KEY` 六项缺任何一项，容器拒绝启动；`QQBOT_REJECT_KEYWORDS`、`QQBOT_OPEN_GROUP_OPENIDS`、`LLM_FALLBACK_*` 与 `LMU_KB_*` 选填，不填不影响启动；`QQBOT_OPEN_GROUP_OPENIDS` 里有不在 `QQBOT_GROUP_OPENIDS` 的群时，或者 `LMU_KB_API_URL`、`LMU_KB_API_KEY`、`LMU_KB_IDS` 只填了一两项、格式或范围不对时，容器拒绝启动。`.env` 放在 `docker-compose.yml` 旁边，通过 compose 的 `env_file` 进容器；不要把这些变量写进数据目录里的 `data/.env`，那里的同名变量优先级更高，会让部署目录 `.env` 里的修改不生效。
+`QQBOT_GROUP_OPENIDS`、`QQBOT_OWNER_OPENID`、`LLM_BASE_URL`、`LLM_MODEL`、`LLM_API_KEY` 五项缺任何一项，容器拒绝启动；`QQBOT_ORDER_PREFIX`、`QQBOT_ORDER_MAX_AGE_DAYS` 填了但格式不对时也拒绝启动；`QQBOT_REJECT_KEYWORDS`、`QQBOT_OPEN_GROUP_OPENIDS`、`LLM_FALLBACK_*` 与 `LMU_KB_*` 选填，不填不影响启动；`QQBOT_OPEN_GROUP_OPENIDS` 里有不在 `QQBOT_GROUP_OPENIDS` 的群时，或者 `LMU_KB_API_URL`、`LMU_KB_API_KEY`、`LMU_KB_IDS` 只填了一两项、格式或范围不对时，容器拒绝启动。`.env` 放在 `docker-compose.yml` 旁边，通过 compose 的 `env_file` 进容器；不要把这些变量写进数据目录里的 `data/.env`，那里的同名变量优先级更高，会让部署目录 `.env` 里的修改不生效。
 
-## 怎么改人设、欢迎语、关键词
+## 怎么改人设、欢迎语、入群规则
 
 - **人设**：`config/config.yaml` 里 `platforms.qqbot.channel_overrides."__ALL_GROUPS__".system_prompt`。`__ALL_GROUPS__` 是占位键，启动时会复制给每个群，不要改成真实的群号。
 - **官方文档知识**：`config/knowledge.md`，从官方文档 docs.lmuai.ai 整理的「精选问答 + 链接目录」。启动时渲染脚本把人设里「# 官方文档知识」下面单独一行的 `{{KNOWLEDGE}}` 换成这个文件的全文，机器人只按它回答文档相关问题。
@@ -131,7 +133,7 @@ docker compose up -d
   - `knowledge.md` 缺失、为空，或人设里的 `{{KNOWLEDGE}}` 行被删掉、重复，渲染都会失败，容器拒绝启动（和缺 `.env` 变量一样）。不要在 `knowledge.md` 里写 `{{KNOWLEDGE}}`。
 - **欢迎语**：`config/qq_group_admin.yaml` 里的 `welcome_text`，开头会自动 @ 新人；下面的按钮是 `welcome_buttons`（最多 5 行、每行 5 个，每个是 `url` 跳转或 `command` 提问）。
 - **「猜你想问」**：`config/qq_group_admin.yaml` 里的 `followups`，每条规则是关键词加追问。按钮配置或追问规则写错时只是不带按钮，日志里有 WARNING，审批和欢迎照常。
-- **关键词、拒绝名单、群、群主**：不在仓库里，改服务器上的 `.env`（`QQBOT_APPROVE_KEYWORDS`、`QQBOT_REJECT_KEYWORDS`、`QQBOT_GROUP_OPENIDS`、`QQBOT_OPEN_GROUP_OPENIDS`、`QQBOT_OWNER_OPENID`），然后 `docker compose up -d`，不用重新出包。
+- **订单号规则、拒绝名单、群、群主**：不在仓库里，改服务器上的 `.env`（`QQBOT_ORDER_PREFIX`、`QQBOT_ORDER_MAX_AGE_DAYS`、`QQBOT_REJECT_KEYWORDS`、`QQBOT_GROUP_OPENIDS`、`QQBOT_OPEN_GROUP_OPENIDS`、`QQBOT_OWNER_OPENID`），然后 `docker compose up -d`，不用重新出包。
 - 模板里的 `model.default`、`model.base_url`、`owner_openid` 必须保持为空字符串，`custom_providers`、`allow_admin_from`、`group_allow_admin_from`、`group_allow_from`、`group_allowed_chats`、`groups`、`open_groups`、`approve_keywords`、`reject_keywords` 必须保持为空列表，`model.api_key` 必须保持为 `${LLM_API_KEY}`。渲染脚本发现它们不符合模板要求会拒绝启动，以免有人把真实值提交进公开仓库。
 
 改完人设、知识或欢迎语后，先跑单元测试（`docker/tests` 会检查占位行和知识文件），提交，再用 `scripts/release.sh` 出新包，按部署说明的「升级」一节部署。直接改服务器上 `data/` 里的文件没用，每次启动都会被重新生成的版本覆盖。
@@ -218,7 +220,7 @@ python -m pytest -q plugin/tests docker/tests
 
 ## 安全说明
 
-- 不要提交 `.env`。`.gitignore` 已经忽略了 `.env` 和 `dist/`。群 openid、群主 openid、关键词、拒绝名单、AppID 和所有密钥都只放在部署方的 `.env` 里。
+- 不要提交 `.env`。`.gitignore` 已经忽略了 `.env` 和 `dist/`。群 openid、群主 openid、拒绝名单、AppID 和所有密钥都只放在部署方的 `.env` 里。
 - QQ 平台上的工具全部关闭：机器人不能执行命令、读写文件、上网，只能按人设聊天。
 - 斜杠命令只有群主（`QQBOT_OWNER_OPENID`）能用全部，其他人只有 `/help`、`/whoami`。
 - 机器人只往外连 QQ 的 WebSocket 和中转站，不对外开放任何端口。

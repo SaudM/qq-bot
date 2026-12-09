@@ -34,7 +34,6 @@ FB_KEY = "sk-fake-fallback-secret-key"
 ENV = {
     rmc.ENV_GROUPS: f"{G1},{G2}",
     rmc.ENV_OWNER: OWNER,
-    rmc.ENV_KEYWORDS: "order_,vip-",
     rmc.ENV_LLM_BASE_URL: LLM_URL,
     rmc.ENV_LLM_MODEL: LLM_MODEL,
     rmc.ENV_LLM_API_KEY: LLM_KEY,
@@ -69,7 +68,7 @@ def test_templates_have_empty_deploy_fields():
         assert q[key] == [], key
     assert list(q["channel_overrides"]) == [rmc.PLACEHOLDER_GROUP]
     ga = template("qq_group_admin.yaml")
-    assert ga["owner_openid"] == "" and ga["groups"] == [] and ga["approve_keywords"] == []
+    assert ga["owner_openid"] == "" and ga["groups"] == [] and "approve_keywords" not in ga
     assert ga["reject_keywords"] == [] and ga["open_groups"] == []
 
 
@@ -282,7 +281,8 @@ def test_group_admin_filled(rendered):
     tpl, out = template("qq_group_admin.yaml"), load(rendered["qq_group_admin.yaml"])
     assert out["owner_openid"] == OWNER
     assert out["groups"] == [G1, G2]
-    assert out["approve_keywords"] == ["order_", "vip-"]
+    assert "approve_keywords" not in out  # issue #64
+    assert (out["order_prefix"], out["order_max_age_days"]) == (tpl["order_prefix"], tpl["order_max_age_days"])
     assert out["reject_keywords"] == []  # QQBOT_REJECT_KEYWORDS not set: empty list, not an error
     assert out["welcome_text"] == tpl["welcome_text"]
     assert out["welcome_buttons"] == tpl["welcome_buttons"]  # kept as written (issue #4)
@@ -400,7 +400,7 @@ def test_plugin_parses_rendered_group_admin(rendered, tmp_path):
     (tmp_path / "qq_group_admin.yaml").write_text(rendered["qq_group_admin.yaml"], encoding="utf-8")
     cfg = ga.ConfigFile(tmp_path / "qq_group_admin.yaml").get()
     assert cfg.owner_openid == OWNER and set(cfg.groups) == {G1, G2}
-    assert list(cfg.approve_keywords) == ["order_", "vip-"]
+    assert (cfg.order_prefix, cfg.order_max_age_days) == ("sub2_", 30)  # the shipped defaults (issue #64)
     assert cfg.active
     rows = cfg.welcome_buttons  # the shipped buttons pass the plugin's validation
     assert [len(r) for r in rows] == [2, 2, 1, 1]
@@ -420,9 +420,8 @@ def test_plugin_parses_rendered_group_admin(rendered, tmp_path):
 # ── input parsing ──
 
 def test_whitespace_duplicates_and_empty_items():
-    groups, owner, keywords = rmc.read_inputs({
-        rmc.ENV_GROUPS: f" {G1} ,{G2},{G1},, ", rmc.ENV_OWNER: f"  {OWNER}\n", rmc.ENV_KEYWORDS: " order_ ,,order_"})
-    assert groups == [G1, G2] and owner == OWNER and keywords == ["order_"]
+    groups, owner = rmc.read_inputs({rmc.ENV_GROUPS: f" {G1} ,{G2},{G1},, ", rmc.ENV_OWNER: f"  {OWNER}\n"})
+    assert groups == [G1, G2] and owner == OWNER
 
 
 def test_numeric_looking_openid_stays_a_string():
@@ -432,7 +431,7 @@ def test_numeric_looking_openid_stays_a_string():
     assert list(q["channel_overrides"]) == ["12345E10", "0012", rmc.DM_PERSONA_KEY]
 
 
-@pytest.mark.parametrize("name", [rmc.ENV_GROUPS, rmc.ENV_OWNER, rmc.ENV_KEYWORDS])
+@pytest.mark.parametrize("name", [rmc.ENV_GROUPS, rmc.ENV_OWNER])
 @pytest.mark.parametrize("value", [None, "", "   ", " , ,"])
 def test_missing_or_blank_variable_is_refused(name, value):
     env = dict(ENV)
@@ -448,7 +447,47 @@ def test_all_missing_variables_reported_together():
     with pytest.raises(rmc.RenderError) as exc:
         rmc.read_inputs({})
     msg = str(exc.value)
-    assert all(f"缺少必填环境变量 {n}" in msg for n in (rmc.ENV_GROUPS, rmc.ENV_OWNER, rmc.ENV_KEYWORDS))
+    assert all(f"缺少必填环境变量 {n}" in msg for n in (rmc.ENV_GROUPS, rmc.ENV_OWNER))
+
+
+# ── order rule (issue #64) ──
+
+def test_order_rule_env_overrides_template():
+    out = load(rmc.render_all(TEMPLATES, {**ENV, rmc.ENV_ORDER_PREFIX: " ord-x_ ", rmc.ENV_ORDER_DAYS: "7"})[
+        "qq_group_admin.yaml"])
+    assert (out["order_prefix"], out["order_max_age_days"]) == ("ord-x_", 7)
+    out = load(rmc.render_all(TEMPLATES, {**ENV, rmc.ENV_ORDER_PREFIX: " ", rmc.ENV_ORDER_DAYS: ""})[
+        "qq_group_admin.yaml"])
+    assert (out["order_prefix"], out["order_max_age_days"]) == ("sub2_", 30)  # blank = template value
+
+
+@pytest.mark.parametrize("env_patch, needle", [
+    ({rmc.ENV_ORDER_PREFIX: "bad prefix"}, rmc.ENV_ORDER_PREFIX),
+    ({rmc.ENV_ORDER_PREFIX: "x" * 33}, rmc.ENV_ORDER_PREFIX),
+    ({rmc.ENV_ORDER_DAYS: "0"}, rmc.ENV_ORDER_DAYS),
+    ({rmc.ENV_ORDER_DAYS: "366"}, rmc.ENV_ORDER_DAYS),
+    ({rmc.ENV_ORDER_DAYS: "30天"}, rmc.ENV_ORDER_DAYS),
+    ({rmc.ENV_ORDER_DAYS: "-1"}, rmc.ENV_ORDER_DAYS),
+])
+def test_bad_order_rule_is_refused(env_patch, needle):
+    with pytest.raises(rmc.RenderError, match=needle):
+        rmc.render_all(TEMPLATES, {**ENV, **env_patch})
+
+
+def test_template_with_approve_keywords_or_bad_order_fields_is_refused():
+    text = (TEMPLATES / "qq_group_admin.yaml").read_text(encoding="utf-8")
+    for broken in (text + "\napprove_keywords: []\n", text.replace('order_prefix: "sub2_"', 'order_prefix: ""'),
+                   text.replace("order_max_age_days: 30", "order_max_age_days: 0")):
+        with pytest.raises(rmc.RenderError):
+            rmc.render_group_admin(broken, [G1], OWNER)
+
+
+def test_old_approve_keywords_only_warns(tmp_path, capsys):
+    env = {**ENV, rmc.ENV_OLD_KEYWORDS: "order_,vip-"}
+    assert rmc.main(["--templates", str(TEMPLATES), "--out", str(tmp_path / "out")], env=env) == 0
+    err = capsys.readouterr().err
+    assert rmc.ENV_OLD_KEYWORDS in err and "不生效" in err and "order_" not in err
+    assert "approve_keywords" not in load((tmp_path / "out" / "qq_group_admin.yaml").read_text(encoding="utf-8"))
 
 
 @pytest.mark.parametrize("env_patch, needle", [
@@ -485,7 +524,7 @@ def test_main_success_logs_counts_not_values(tmp_path, capsys):
     }
     assert rmc.main(["--templates", str(TEMPLATES), "--out", str(out)], env=env) == 0
     printed = capsys.readouterr()
-    assert "2 个群（其中 0 个开放审批）" in printed.out and "2 个关键词" in printed.out and "2 项拒绝名单" in printed.out
+    assert "2 个群（其中 0 个开放审批）" in printed.out and "售后群订单号 30 天内自动通过" in printed.out and "2 项拒绝名单" in printed.out
     assert LLM_MODEL in printed.out and "备用 1 个" in printed.out
     for secret_ish in (G1, G2, OWNER, "order_", "10000000001", "fake.reject@example.invalid", LLM_KEY, FB_KEY):
         assert secret_ish not in printed.out + printed.err

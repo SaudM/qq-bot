@@ -8,7 +8,7 @@
 # the CMD. So nothing of Hermes has started yet when it runs.
 #
 # 1. Render config.yaml + qq_group_admin.yaml from the templates in the image and the
-#    QQBOT_GROUP_OPENIDS / QQBOT_OWNER_OPENID / QQBOT_APPROVE_KEYWORDS env vars. The persona's
+#    QQBOT_GROUP_OPENIDS / QQBOT_OWNER_OPENID env vars (plus the optional ones). The persona's
 #    {{KNOWLEDGE}} line is replaced by templates/knowledge.md (official-docs Q&A + link list);
 #    knowledge.md itself is not copied to $HERMES_HOME, it only lives inside config.yaml.
 # 2. Overwrite the managed files in $HERMES_HOME (/opt/data) with the rendered files and
