@@ -537,7 +537,8 @@ class GroupAdminQQAdapter(QQAdapter):
             logger.debug("[%s] Join request from member_openid=%s already handled", self._log_tag, member_openid)
             return
         open_group = cfg.is_open(group_openid)
-        decision = ga.decide_join_request(d, cfg.approve_keywords, cfg.reject_keywords, open_group)
+        decision = ga.decide_join_request(d, cfg.order_prefix, cfg.order_max_age_days, cfg.reject_keywords,
+                                          open_group)
         reject_index = ga.find_reject(d, cfg.reject_keywords)
         if decision == ga.ALREADY_APPROVED:
             strategy = (d.get("auto_approved") or {}).get("strategy_id", "") if isinstance(
@@ -558,10 +559,10 @@ class GroupAdminQQAdapter(QQAdapter):
                                self._log_tag, member_openid, exc)
             else:
                 logger.info("[%s] Join request approved by %s: group_openid=%s member_openid=%s",
-                            self._log_tag, "open group" if open_group else "keyword", group_openid, member_openid)
+                            self._log_tag, "open group" if open_group else "recent order", group_openid, member_openid)
                 self._ga_pending.discard_member(group_openid, member_openid)
                 return
-        reason = "risk_tips" if str(d.get("risk_tips") or "").strip() else "no keyword match"
+        reason = "risk_tips" if str(d.get("risk_tips") or "").strip() else "no recent order number"
         await self._ga_forward_to_owner(cfg, d, reason)
 
     _GA_SYNC_PAGE_SIZE = 100  # API maximum

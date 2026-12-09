@@ -48,7 +48,7 @@ rmc = importlib.util.module_from_spec(_spec)
 sys.modules["render_managed_config"] = rmc
 _spec.loader.exec_module(rmc)
 
-GROUPS, OWNER, KEYWORDS, LLM = rmc.read_all_inputs(os.environ)
+GROUPS, OWNER, ORDER, LLM = rmc.read_all_inputs(os.environ)
 REJECTS = rmc.read_rejects(os.environ)
 OPEN_GROUPS = rmc.read_open_groups(os.environ, GROUPS)
 expected = rmc.render_all(APP / "templates", os.environ)
@@ -56,7 +56,7 @@ expected = rmc.render_all(APP / "templates", os.environ)
 rendered_cfg = yaml.safe_load(expected["config.yaml"])
 PERSONA = next(iter(rendered_cfg["platforms"]["qqbot"]["channel_overrides"].values()))["system_prompt"]
 KNOWLEDGE = rmc.read_knowledge(APP / "templates")
-print(f"(fake env: model={LLM.primary.model}, {len(GROUPS)} groups, {len(OPEN_GROUPS)} open groups, {len(KEYWORDS)} keywords, {len(REJECTS)} rejects)")
+print(f"(fake env: model={LLM.primary.model}, {len(GROUPS)} groups, {len(OPEN_GROUPS)} open groups, order prefix/days {ORDER.prefix}/{ORDER.max_age_days}, {len(REJECTS)} rejects)")
 
 # ── 1. managed files rendered + synced into /opt/data ──
 for name in ("config.yaml", "qq_group_admin.yaml"):
@@ -143,9 +143,10 @@ from importlib import import_module  # noqa: E402
 
 ga = import_module(factory.__module__.rsplit(".", 1)[0] + ".group_admin")
 gcfg = ga.ConfigFile(ga.default_paths()[0]).get()
-check("plugin: group-admin owner/groups/keywords == env",
-      gcfg.owner_openid == OWNER and set(gcfg.groups) == set(GROUPS) and list(gcfg.approve_keywords) == KEYWORDS,
-      f"owner={gcfg.owner_openid} groups={sorted(gcfg.groups)} keywords={list(gcfg.approve_keywords)}")
+check("plugin: group-admin owner/groups/order rule == env",
+      gcfg.owner_openid == OWNER and set(gcfg.groups) == set(GROUPS)
+      and gcfg.order_prefix == ORDER.prefix and gcfg.order_max_age_days == ORDER.max_age_days,
+      f"owner={gcfg.owner_openid} groups={sorted(gcfg.groups)} order={gcfg.order_prefix}/{gcfg.order_max_age_days}")
 check("plugin: group-admin reject list == env (optional, may be empty)", list(gcfg.reject_keywords) == REJECTS,
       f"{len(gcfg.reject_keywords)} items")
 check("plugin: open-review groups == env (optional, may be empty)", set(gcfg.open_groups) == set(OPEN_GROUPS),

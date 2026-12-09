@@ -549,7 +549,7 @@ if [ "$DEPLOY_MODE" = "first_install" ]; then
   cd ${DEPLOY_DIR}
   cp .env.example .env && chmod 600 .env && vi .env
   # 将 IMAGE_TAG 设为：${TAG}
-  # 填好 QQ_APP_ID、QQ_CLIENT_SECRET、QQBOT_GROUP_OPENIDS、QQBOT_OWNER_OPENID、QQBOT_APPROVE_KEYWORDS 和 API Key
+  # 填好 QQ_APP_ID、QQ_CLIENT_SECRET、QQBOT_GROUP_OPENIDS、QQBOT_OWNER_OPENID 和 API Key
   docker compose up -d
 
 以后每次升级只需在本地运行：scripts/deploy.sh --pull
