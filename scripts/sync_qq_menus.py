@@ -26,7 +26,7 @@ from pathlib import Path
 from typing import Any, Callable, Optional
 
 DEFAULT_CONFIG = Path(__file__).resolve().parents[1] / "config" / "qq_menus.yaml"
-API_BASE = os.environ.get("QQ_API_BASE", "https://api.sgroup.qq.com")  # same host as the bot adapter
+API_BASE = os.environ.get("QQ_API_BASE", "https://api.bot.qq.com")  # QQ's unified API host (#51)
 TOKEN_URL = "https://bots.qq.com/app/getAppAccessToken"
 REMARK_PREFIX = "lingmou-qqbot:"
 SCOPES = ("group", "c2c")

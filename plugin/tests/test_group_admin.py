@@ -301,7 +301,7 @@ def test_flow_c_keyword_hit_calls_approve_api_and_does_not_notify():
         env = Env(Path(t))
         env.event("GROUP_JOIN_REQUEST", join_request())
         [call] = env.http.calls
-        assert call["url"] == f"https://api.sgroup.qq.com/v2/groups/{GROUP}/approval_join_request/{MEMBER}"
+        assert call["url"] == f"https://api.bot.qq.com/v2/groups/{GROUP}/approval_join_request/{MEMBER}"
         assert call["json"] == {"op": "approve", "join_request_id": "JRID-1"}
         assert env.c2c == []
 
@@ -2156,7 +2156,7 @@ def test_recall_group_message(status, expected, caplog):
         assert asyncio.run(env.adapter._ga_recall_group_message(GROUP, "MSG/1")) is expected
         [call] = env.http.calls
         assert call["method"] == "DELETE"
-        assert call["url"] == f"https://api.sgroup.qq.com/v2/groups/{GROUP}/messages/MSG%2F1"
+        assert call["url"] == f"https://api.bot.qq.com/v2/groups/{GROUP}/messages/MSG%2F1"
         if not expected:
             assert any(f"HTTP {status}" in r.getMessage() for r in caplog.records)
 
