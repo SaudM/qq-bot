@@ -2638,7 +2638,7 @@ def test_new_member_messages_count_as_newbie():
         _full_msg(env, "你好")
         _full_msg(env, "你好", member=OTHER_USER)
         [(_, counts)] = env.adapter._ga_spam_stats.recent(GROUP, time.time())
-        assert counts == {"total": 2, "newbie": 1}
+        assert counts == {"total": 2, "newbie": 1, "joined": 1}
 
 
 def test_spam_watch_off_counts_nothing():
@@ -2657,11 +2657,85 @@ def test_spam_stats_command_only_for_owner():
         env.c2c_message("群统计")
         reply = env.c2c[-1][1]
         assert reply.startswith("群统计（最近 7 天") and "【测试群】" in reply
-        assert "消息 1，外部链接 0，联系方式 1，图片 0，新人发言 0" in reply and env.ingested == []
+        assert "消息 1，外部链接 0，联系方式 1，图片 0，新人发言 0，入群 0，退群 0" in reply and env.ingested == []
         assert (Path(t) / ga.SPAM_STATS_FILENAME).exists()  # flushed before the report
         sent = len(env.c2c)
         env.c2c_message("群统计", user=OTHER_USER)
         assert len(env.c2c) == sent and env.ingested[-1][1] == "群统计"
+
+
+
+# ── Member leaves (issue #50): count joins and leaves, drop pending removals ──
+
+def test_spam_stats_count_joins_and_leaves_by_beijing_day():
+    with tmpdir() as t:
+        stats = ga.SpamStats(Path(t) / ga.SPAM_STATS_FILENAME)
+        base = 1_800_000_000
+        late = base - (base + 8 * 3600) % 86400 + 86400 - 60  # 23:59 Beijing
+        stats.record_member(GROUP, "joined", late)
+        stats.record_member(GROUP, "left", late + 120)  # 00:01 Beijing, next day
+        stats.record_member(GROUP, "left", late + 180)
+        stats.flush(late + 180)
+        [(d2, c2), (d1, c1)] = ga.SpamStats(Path(t) / ga.SPAM_STATS_FILENAME).recent(GROUP, late + 180)
+        assert d1 == ga.beijing_date(late) != d2
+        assert c1 == {"joined": 1} and c2 == {"left": 2}  # not messages: no "total"
+        report = ga.format_spam_stats([("测试群", [(d2, c2), (d1, c1)])])
+        assert f"{d2[5:]}：消息 0，" in report and "入群 0，退群 2" in report and "入群 1，退群 0" in report
+
+
+def test_member_events_are_counted_only_for_configured_groups():
+    with tmpdir() as t:
+        env = _spam_env(t)
+        env.event("GROUP_MEMBER_ADD", {"group_openid": GROUP, "member_openid": MEMBER})
+        env.event("GROUP_MEMBER_ADD", {"group_openid": OTHER_GROUP, "member_openid": MEMBER})
+        _left(env)
+        _left(env, member=OTHER_USER)
+        _left(env, group=OTHER_GROUP)
+        now = time.time()
+        [(_, counts)] = env.adapter._ga_spam_stats.recent(GROUP, now)
+        assert counts == {"joined": 1, "left": 2}
+        assert env.adapter._ga_spam_stats.recent(OTHER_GROUP, now) == []
+
+
+def test_member_events_not_counted_when_spam_watch_off():
+    with tmpdir() as t:
+        env = Env(Path(t))
+        assert env.adapter._ga_config().spam_watch is None
+        env.event("GROUP_MEMBER_ADD", {"group_openid": GROUP, "member_openid": MEMBER})
+        _left(env)
+        assert env.adapter._ga_spam_stats.recent(GROUP, time.time()) == []
+        assert env.adapter._ga_leaves.numbers() == [1]  # 最近退群 still works
+
+
+def test_leave_clears_the_pending_removal_of_that_member_only(caplog):
+    with tmpdir() as t:
+        env = Env(Path(t))
+        kicks = env.adapter._ga_kicks
+        mine = kicks.add(GROUP, MEMBER, "小明", 0)
+        other_group = kicks.add(OTHER_GROUP, MEMBER, "小明", 0)
+        other_member = kicks.add(GROUP, OTHER_USER, "小红", 0)
+        env.c2c.clear()
+        caplog.set_level(logging.INFO)
+        env.event("GROUP_MEMBER_REMOVE", {"group_openid": GROUP, "member_openid": MEMBER,
+                                          "timestamp": int(time.time()), "user_openid": ""})
+        assert kicks.numbers() == [other_group, other_member]
+        assert env.make_adapter()._ga_kicks.numbers() == [other_group, other_member]  # saved
+        logs = "\n".join(r.getMessage() for r in caplog.records)
+        assert f"Pending removal #{mine} cleared: member left" in logs
+        assert f"group={GROUP[:8]} member={MEMBER[:8]} (leave #1)" in logs
+        assert MEMBER not in logs and GROUP not in logs  # 8-character prefixes only
+        env.c2c_message(f"踢出 {mine}")  # the owner clicks the old button: no API call
+        assert env.http.calls == [] and "没有编号" in env.c2c[-1][1]
+        assert ga.KickStore(Path(t) / "none.json").discard_member(GROUP, MEMBER) is None
+
+
+def test_member_remove_without_user_openid_or_timestamp():
+    with tmpdir() as t:
+        env = Env(Path(t))
+        env.event("GROUP_MEMBER_REMOVE", {"group_openid": GROUP, "member_openid": MEMBER})
+        assert env.adapter._ga_leaves.numbers() == [1]
+        env.event("GROUP_MEMBER_REMOVE", {"group_openid": GROUP, "member_openid": ""})
+        assert env.adapter._ga_leaves.numbers() == [1]  # no member: ignored, no error
 
 
 # ── Private-chat follow-up via recall messages (issue #48) ──
