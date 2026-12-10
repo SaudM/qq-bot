@@ -809,6 +809,7 @@ class GroupAdminQQAdapter(QQAdapter):
             logger.info("[%s] GROUP_MEMBER_ADD ignored (group not configured): group_openid=%s",
                         self._log_tag, group_openid)
             return
+        self._ga_count_member_change(group_openid, "joined")
         if member_openid:  # for 群统计's "新人发言" (issue #46)
             self._ga_joined.pop((group_openid, member_openid), None)
             self._ga_joined[(group_openid, member_openid)] = time.time()
@@ -845,21 +846,36 @@ class GroupAdminQQAdapter(QQAdapter):
             logger.warning("[%s] Welcome to group_openid=%s failed: %s", self._log_tag, group_openid, exc)
 
     async def _ga_on_member_remove(self, d: dict) -> None:
-        """Someone left or was removed (issue #66): remember them for 最近退群. Nothing is sent."""
+        """Someone left or was removed (issues #66, #50): remember them for 最近退群, count the leave for
+        群统计 and drop their pending removal, if any (there is nobody left to kick). Nothing is sent.
+        user_openid may be empty in this event and is not used."""
         group_openid = str(d.get("group_openid") or "")
         member_openid = str(d.get("member_openid") or "")
         if not self._ga_config().covers(group_openid) or not member_openid:
-            logger.info("[%s] GROUP_MEMBER_REMOVE ignored (group not configured or no member): group_openid=%s",
-                        self._log_tag, group_openid)
+            logger.info("[%s] GROUP_MEMBER_REMOVE ignored (group not configured or no member): group=%s",
+                        self._log_tag, group_openid[:8])
             return
+        self._ga_count_member_change(group_openid, "left")
         try:
             left_at = float(d.get("timestamp"))
         except (TypeError, ValueError):
             left_at = time.time()
         number = self._ga_leaves.add(group_openid, member_openid, self._ga_known_name(group_openid, member_openid),
                                      left_at)
-        logger.info("[%s] Member left: group_openid=%s member_openid=%s (leave #%d)",
-                    self._log_tag, group_openid, member_openid, number)
+        logger.info("[%s] Member left: group=%s member=%s (leave #%d)",
+                    self._log_tag, group_openid[:8], member_openid[:8], number)
+        cleared = self._ga_kicks.discard_member(group_openid, member_openid)
+        if cleared is not None:
+            logger.info("[%s] Pending removal #%d cleared: member left", self._log_tag, cleared)
+
+    def _ga_count_member_change(self, group_openid: str, change: str) -> None:
+        """A join or leave for 群统计 (issue #50), only while spam_watch is on, like the messages."""
+        if self._ga_config().spam_watch is None:
+            return
+        try:
+            self._ga_spam_stats.record_member(group_openid, change, time.time())
+        except Exception as exc:  # counting must never get in the way of the event itself
+            logger.warning("[%s] Member count failed: %s", self._log_tag, exc)
 
     def _ga_remember_name(self, group_openid: str, member_openid: str, name: str) -> None:
         """Keep a nickname seen in an event, so 最近退群 can show it after the member left."""
