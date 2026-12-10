@@ -28,7 +28,7 @@ from typing import Any, Optional
 from urllib.parse import quote
 
 from plugins.platforms.qqbot.adapter import QQAdapter
-from plugins.platforms.qqbot.constants import API_BASE, DEFAULT_API_TIMEOUT
+from plugins.platforms.qqbot.constants import DEFAULT_API_TIMEOUT
 from plugins.platforms.qqbot.keyboards import parse_interaction_event
 
 from . import group_admin as ga
@@ -37,6 +37,10 @@ from . import kb_retriever as kb
 logger = logging.getLogger(__name__)
 
 GROUP_MEMBER_EVENT_INTENT = 1 << 24
+# REST calls this plugin makes itself (approve/decline, kick, blacklist, recall, private and group sends with
+# QQ's error code). QQ unified the API host on api.bot.qq.com (changelog 20260810, issue #51); the bundled
+# adapter's own calls (_api_request, message sending) still use its constants.API_BASE until Hermes moves.
+API_BASE = "https://api.bot.qq.com"
 # channel_overrides key holding the persona for private chats (C2C has no fixed chat id to key on);
 # every C2C message carries it as parent_chat_id, which Hermes checks after the chat id.
 DM_PERSONA_KEY = "__QQ_DM__"
