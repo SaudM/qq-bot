@@ -53,7 +53,7 @@ panels:
     scope: group
     groups: review
     items:
-      - {name: "Claude Code", desc: "Claude Code 怎么接", type: command}
+      - {name: "Claude怎么接", desc: "Claude Code 怎么接", type: command}
       - {name: "Codex怎么接", desc: "Codex CLI / Codex App 怎么接", type: command}
       - {name: "常见报错", desc: "401、429、503 等报错是什么意思", type: command}
       - {name: "怎么查余额", desc: "余额和用量在哪看", type: command}

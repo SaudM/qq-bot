@@ -14,7 +14,7 @@ import urllib.error
 import urllib.request
 from urllib.parse import quote
 
-API = os.environ.get("QQ_API_BASE", "https://api.sgroup.qq.com")  # 和内置适配器一致（见 #51）
+API = os.environ.get("QQ_API_BASE", "https://api.bot.qq.com")  # QQ 统一后的接口域名（#51）
 TOKEN_URL = "https://bots.qq.com/app/getAppAccessToken"
 
 

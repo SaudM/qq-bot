@@ -125,6 +125,8 @@ def test_qq_length_counts_chinese_as_two():
      "最多 14 个"),
     ({"panels": [{"key": "g", "scope": "group", "items": [{"name": "a", "type": "command", "desc": "说" * 16}]}]},
      "最多 30 个"),
+    ({"panels": [{"key": "g", "scope": "group", "items": [{"name": "Claude Code", "type": "command"}]}]},
+     "不能有空格"),  # QQ sends only "/Claude" (issue #73)
     ({"panels": [{"key": "g", "scope": "guild", "items": [{"name": "a", "type": "command"}]}]}, "scope 只能是"),
     ({"panels": [{"key": "g", "scope": "group", "items": [{"name": "a", "type": "link"}]}]}, "缺少 link"),
     ({"panels": [{"key": "g", "scope": "group", "items": [{"name": "a", "type": "command"}]}] * 2}, "重复"),
@@ -209,8 +211,8 @@ def test_every_shipped_panel_command_has_an_alias():
     aliases = {"".join(str(k).lstrip("/").split()).lower()
                for k in (sqm.load_yaml(group_admin).get("command_aliases") or {})}
     _, panels = sqm.parse_config(sqm.load_yaml(SHIPPED))
-    commands = {"".join(item["name"].split()).lower()
-                for p in panels for item in p["panel"]["items"] if item["type"] == "command"}
+    # No space-folding on the panel side: QQ cuts a command at its first space (issue #73).
+    commands = {item["name"].lower() for p in panels for item in p["panel"]["items"] if item["type"] == "command"}
     assert commands and commands <= aliases, commands - aliases
 
 
