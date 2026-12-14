@@ -996,6 +996,14 @@ class KickStore:
     def numbers(self) -> list:
         return sorted(int(k) for k in self._load()["pending"])
 
+    def discard_member(self, group_openid: str, member_openid: str) -> Optional[int]:
+        """Drop the removal for this member in this group (they left on their own, issue #50)."""
+        for key, entry in self._load()["pending"].items():
+            if entry.get("group_openid") == group_openid and entry.get("member_openid") == member_openid:
+                self.pop(int(key))
+                return int(key)
+        return None
+
 
 # ── Blacklist (issue #66): recent leaves the owner can blacklist, and the blacklist itself ──
 # QQ's GROUP_MEMBER_REMOVE does not say who removed the member or why (checked 2026-12-09), so the
@@ -1363,6 +1371,7 @@ SPAM_KIND_LABELS = {"link": "外部链接", "contact": "联系方式", "image": 
 SPAM_STATS_KEEP_DAYS = 30
 SPAM_STATS_REPORT_DAYS = 7
 SPAM_STATS_FLUSH_SECONDS = 60
+MEMBER_CHANGES = ("joined", "left")  # issue #50: GROUP_MEMBER_ADD / GROUP_MEMBER_REMOVE per day
 NEW_MEMBER_MAX = 5000  # remembered join times (memory only)
 SPAM_CLASSIFY_MAX_CHARS = 2000
 
@@ -1470,6 +1479,14 @@ class SpamStats:
         if now - self._flushed_at >= SPAM_STATS_FLUSH_SECONDS:
             self.flush(now)
 
+    def record_member(self, group_openid: str, change: str, now: float) -> None:
+        """Count one join or leave (*change* is one of MEMBER_CHANGES, issue #50); not a message."""
+        day = self._load().setdefault(group_openid, {}).setdefault(beijing_date(now), {})
+        day[change] = day.get(change, 0) + 1
+        self._dirty = True
+        if now - self._flushed_at >= SPAM_STATS_FLUSH_SECONDS:
+            self.flush(now)
+
     def flush(self, now: float) -> None:
         if not self._dirty:
             return
@@ -1498,9 +1515,11 @@ def format_spam_stats(rows) -> str:
             continue
         for day, counts in days:
             parts = "，".join(f"{SPAM_KIND_LABELS[k]} {counts.get(k, 0)}" for k in SPAM_KINDS)
-            lines.append(f"- {day[5:]}：消息 {counts.get('total', 0)}，{parts}")
+            lines.append(f"- {day[5:]}：消息 {counts.get('total', 0)}，{parts}，"
+                         f"入群 {counts.get('joined', 0)}，退群 {counts.get('left', 0)}")
     lines.append("\n「消息」是机器人收到的全部群消息；群的消息范围是「仅@机器人的消息」时只有 @ 机器人的。"
-                 "同一条消息可能同时算进几类。")
+                 "同一条消息可能同时算进几类。入群、退群按 QQ 推送的事件计数：被人拉进群的算入群，"
+                 "被踢出的算退群。")
     return "\n".join(lines)
 
 
