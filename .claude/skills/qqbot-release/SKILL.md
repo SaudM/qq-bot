@@ -71,7 +71,7 @@ description: 灵眸 QQ 群机器人（本仓库 qqbot-agent）打包发布上线
 
 `S/group_state.sh`（只读）。有「不是群管理员」「没开主动发言」「入群申请接口不可用」时，交给人在群里改，改完再跑一次。「消息范围不是全部消息」只是提示（没有连续对话）。
 
-机器人自己每次连上 QQ 也会自检（#42）：日志里有 `Self-check: N groups OK` 或 `Self-check: K of N groups need attention: <群>=<问题>`，问题有变化时私聊群主。`not_admin`、`no_proactive`、`lookup_failed` 要人去群里改；`recv:...` 只是提示。群主私聊机器人发「自检」可以随时再查一遍。
+机器人自己每次连上 QQ 也会自检（#42）：日志里有 `Self-check: N groups OK` 或 `Self-check: K of N groups need attention: <群>=<问题>`，问题有变化时私聊群主（配了负责人群 `QQBOT_ADMIN_GROUP_OPENID` 时发到负责人群，发不进去再私聊群主；`group_state.sh` 也会单独列出负责人群，只查主动发言）。`not_admin`、`no_proactive`、`lookup_failed` 要人去群里改；`recv:...` 只是提示。群主私聊机器人发「自检」可以随时再查一遍。
 
 ### 5. 出包发布
 

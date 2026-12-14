@@ -52,6 +52,11 @@ groups=",$(sed -n "s/^QQBOT_GROUP_OPENIDS=//p" .env | tail -1 | tr -d " "),"
 for g in $(sed -n "s/^QQBOT_OPEN_GROUP_OPENIDS=//p" .env | tail -1 | tr -d " " | tr "," " "); do
     case "$groups" in *",$g,"*) ;; *) echo "警告：QQBOT_OPEN_GROUP_OPENIDS 里的 ${g:0:8}… 不在 QQBOT_GROUP_OPENIDS 里，容器会拒绝启动" >&2 ;; esac
 done
+# 负责人群（#62）不能同时是客户群，否则容器拒绝启动（退出码 78）
+admin="$(sed -n "s/^QQBOT_ADMIN_GROUP_OPENID=//p" .env | tail -1 | tr -d " ")"
+if [ -n "$admin" ]; then
+    case "$groups" in *",$admin,"*) echo "警告：QQBOT_ADMIN_GROUP_OPENID（${admin:0:8}…）也在 QQBOT_GROUP_OPENIDS 里，容器会拒绝启动" >&2 ;; esac
+fi
 '
 printf '%s\n' "$value" | ssh "${SSH_OPTS[@]}" "$DEPLOY_HOST" \
     "DEPLOY_DIR=$(printf '%q' "$DEPLOY_DIR") bash -c $(printf '%q' "$script") _ $(printf '%q' "$mode") $(printf '%q' "$key")"

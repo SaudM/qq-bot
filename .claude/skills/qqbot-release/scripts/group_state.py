@@ -4,7 +4,8 @@
 
 读 .env 里的 QQ_APP_ID、QQ_CLIENT_SECRET、QQBOT_GROUP_OPENIDS、QQBOT_OPEN_GROUP_OPENIDS，对每个群调
 GET /v2/groups/{id}/info、/bot_state、/join_request_list（只读），打印群名、机器人身份、主动发言、消息范围、
-入群申请接口是否可用。不打印密钥、token、完整 openid 和申请内容。有问题时退出码为 1。
+入群申请接口是否可用。配了 QQBOT_ADMIN_GROUP_OPENID（负责人群，#62）时再查它的 /info、/bot_state：那里只要求
+机器人在群里、开了主动发言。不打印密钥、token、完整 openid 和申请内容。有问题时退出码为 1。
 """
 import json
 import os
@@ -85,6 +86,28 @@ def main():
         for msg in issues:
             print(f"    - {msg}")
         problems += sum(1 for m in issues if "只是提示" not in m)
+    admin = env.get("QQBOT_ADMIN_GROUP_OPENID", "").strip()
+    if admin:
+        if groups:
+            time.sleep(2.5)
+        q = quote(admin, safe="")
+        _, info = call("GET", f"{API}/v2/groups/{q}/info", h)
+        s, bs = call("GET", f"{API}/v2/groups/{q}/bot_state", h)
+        name = (info.get("group_name") or "?") + f"({admin[:8]}…)"
+        role = bs.get("member_role", "?") if s == 200 else f"HTTP{s}"
+        proactive = bs.get("allow_proactive_msg") if s == 200 else None
+        recv = (bs.get("recv_msg_setting") or "（空）") if s == 200 else "?"
+        print(f"{name:<14} {'负责人群':<4} {role:<6} {str(proactive):<6} {recv:<14} （不用）")
+        issues = []
+        if s != 200:
+            issues.append(f"查不到机器人在负责人群的状态（HTTP {s} {bs.get('message', '')}），机器人在不在这个群里？")
+        elif proactive is not True:
+            issues.append("没开「机器人主动在群聊内发言」：审批通知、工单发不进负责人群，会改发群主私聊")
+        if admin in groups:
+            issues.append("QQBOT_ADMIN_GROUP_OPENID 也在 QQBOT_GROUP_OPENIDS 里，容器会拒绝启动")
+        for msg in issues:
+            print(f"    - {msg}")
+        problems += len(issues)
     bad_open = open_groups - set(groups)
     if bad_open:
         print(f"QQBOT_OPEN_GROUP_OPENIDS 里有 {len(bad_open)} 个群不在 QQBOT_GROUP_OPENIDS 里，容器会拒绝启动")

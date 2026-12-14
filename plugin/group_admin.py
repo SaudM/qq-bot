@@ -717,8 +717,8 @@ def format_ticket(record: dict, group_label: str, when: str) -> str:
         f"群：{group_label}",
         f"提问人：{who(record)}",
         f"时间：{when}",
-        f"问题：{record.get('question') or '（无）'}",
-        f"机器人的回答：{record.get('answer') or '（无）'}",
+        f"问题：{escape_markup(record.get('question')) or '（无）'}",
+        f"机器人的回答：{escape_markup(record.get('answer')) or '（无）'}",
         "请到群里跟进。",
     ])
 
@@ -770,6 +770,16 @@ def display_name(obj: Any) -> str:
     return ""
 
 
+_MARKUP_ESCAPES = str.maketrans({"<": "＜", ">": "＞", "[": "［", "]": "］"})
+
+
+def escape_markup(text: Any) -> str:
+    """Text someone outside the team wrote (a verify message, an answer, a ticket's question), safe in
+    a Markdown notice (issue #62 review): ``< > [ ]`` become full-width, so ``<qqbot-at-everyone />``
+    cannot @ everyone in the admin group and ``[text](url)`` cannot form a link. Still readable."""
+    return str(text or "").translate(_MARKUP_ESCAPES)
+
+
 def who(entry: dict) -> str:
     """The applicant / asker as the owner sees them: the cleaned nickname only. Without a nickname,
     ``（无昵称）（openid 前 8 位）`` so the owner still has something to tell people apart."""
@@ -807,16 +817,17 @@ def format_owner_notice(number: int, entry: dict, group_label: str, note: str = 
     if qa:
         lines.append("问答：")
         for item in qa:
-            lines.append(f"问：{item.get('question') or ''}")
-            lines.append(f"答：{item.get('answer') or ''}")
+            lines.append(f"问：{escape_markup(item.get('question'))}")
+            lines.append(f"答：{escape_markup(item.get('answer'))}")
     else:
-        lines.append(f"验证消息：{entry.get('verify_message') or '（无）'}")
+        lines.append(f"验证消息：{escape_markup(entry.get('verify_message')) or '（无）'}")
     if entry.get("apply_source") == "invited":
-        lines.append(f"来源：被邀请（邀请人 openid：{entry.get('invited_by') or '未知'}）")
+        inviter = str(entry.get("invited_by") or "")[:8]  # a prefix is enough to tell people apart
+        lines.append(f"来源：被邀请（邀请人 openid 前 8 位：{escape_markup(inviter) or '未知'}）")
     else:
         lines.append("来源：自己申请")
     if entry.get("risk_tips"):
-        lines.append(f"风险提示：{entry['risk_tips']}")
+        lines.append(f"风险提示：{escape_markup(entry['risk_tips'])}")
     lines.append(f"群：{group_label}")
     if note:
         lines.append(note)
@@ -1635,7 +1646,8 @@ class SelfCheckStore:
 # ── Admin group (issue #62) ──
 #
 # A team group (not a customer group) that gets the notices the owner's DM used to get. Anyone in it
-# may click the buttons and @ the bot with the owner's commands. The bot does not answer questions there.
+# may click the buttons and @ the bot with the owner's commands, except 公告 / 公告全体 / 移出黑名单:
+# those need the admin group's owner or an admin (issue #62 review). The bot does not answer questions there.
 
 ADMIN_GROUP_LABEL = "负责人群"
 ADMIN_GROUP_AT_HINT = "（在负责人群里发命令要先 @我）"
@@ -1643,8 +1655,8 @@ ADMIN_GROUP_HELP = "\n".join([
     "这是负责人群，我在这里只处理命令，不回答问题。@我 发：",
     "- 通过 N / 拒绝 N：入群申请",
     "- 踢出 N / 踢出拉黑 N / 忽略 N：命中拒绝名单、已经进群的人",
-    f"- {LEAVES_COMMAND} / {BLACKLIST_COMMAND} / 拉黑 N / 移出黑名单 N：机器人黑名单",
-    "- 公告 正文 / 公告全体 正文 / 确认发送 确认码 / 取消：给所有客户群发公告（只有起草人能确认）",
+    f"- {LEAVES_COMMAND} / {BLACKLIST_COMMAND} / 拉黑 N / 移出黑名单 N：机器人黑名单（移出黑名单只有本群群主和管理员能用）",
+    "- 公告 正文 / 公告全体 正文 / 确认发送 确认码 / 取消：给所有客户群发公告（本群群主和管理员能起草，只有起草人能确认）",
     f"- {SPAM_STATS_COMMAND} / {SELF_CHECK_COMMAND}",
 ])
 
@@ -1659,6 +1671,29 @@ def for_admin_group(text: str) -> str:
 def handled_by(actor: str, reply: str) -> str:
     """The admin group's reply to a click or command: who did it, then what happened."""
     return f"{actor}：{reply}" if actor else reply
+
+
+# Roles (``member_role``) that may run 公告 / 公告全体 / 移出黑名单 in the admin group.
+ADMIN_GROUP_MANAGER_ROLES = ("owner", "admin")
+
+
+def format_manager_only(what: str, role: str) -> str:
+    """Reply when a plain member of the admin group (or one whose role QQ did not tell) tries *what*."""
+    if not role:
+        return f"查不到你在负责人群的身份，{what}没有执行。{what}只有负责人群的群主和管理员能用。"
+    return f"{what}只有负责人群的群主和管理员能用（你现在是{_ROLE_LABELS.get(role, role)}），没有执行。"
+
+
+def format_admin_group_join(name: str, member_openid: str) -> str:
+    """Private notice to the owner: someone joined the admin group and can now act on the groups."""
+    who_text = clean_name(name) or "（无昵称）"
+    return (f"有人加入了负责人群：{who_text}（openid 前 8 位 {str(member_openid or '')[:8]}）。\n"
+            "负责人群里的人都能审批入群、踢人、拉黑、看工单。不认识这个人的话，请把他移出负责人群。")
+
+
+def format_in_progress(number: int, actor: str) -> str:
+    """Somebody is acting on N right now (two clicks at once, issue #62 review)."""
+    return f"编号 {number} 正在由 {actor or '别人'} 处理，这次操作没有执行。稍后可以再看一眼结果。"
 
 
 def format_already_handled(number: int, record: dict, kind: str) -> str:
@@ -1812,7 +1847,7 @@ def format_wakeup_ticket(record: dict, username: str, openid: str) -> str:
         "🙋 私聊回访：还没解决",
         f"用户：{who_text}（openid 前 8 位 {openid[:8]}）",
         f"提问时间：{time.strftime('%m-%d %H:%M', time.gmtime(float(record.get('asked') or 0) + 8 * 3600))}",
-        f"问题：{record.get('question') or '（无）'}",
+        f"问题：{escape_markup(record.get('question')) or '（无）'}",
         "已告诉用户可以在群里 @群主 或 @管理员。",
     ])
 
