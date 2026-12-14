@@ -111,6 +111,10 @@ def _panel_item(item: Any, where: str) -> dict:
     if kind not in ("command", "link"):
         raise ConfigError(f"{where} 的 type 只能是 command / link，现在是 {kind}")
     out = {"name": _text(item, "name", where, PANEL_NAME_MAX), "type": kind}
+    if kind == "command" and any(ch.isspace() for ch in out["name"]):
+        # QQ sends only the part before the first space ("Claude Code" -> "/Claude", issue #73),
+        # so the command_aliases entry would never match.
+        raise ConfigError(f"{where} 的 name 是指令，不能有空格：QQ 只会发空格前面那段（现在是 {out['name']}）")
     desc = _text(item, "desc", where, PANEL_DESC_MAX, required=False)
     if desc:
         out["desc"] = desc
