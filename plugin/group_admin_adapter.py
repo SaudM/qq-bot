@@ -1013,8 +1013,8 @@ class GroupAdminQQAdapter(QQAdapter):
         await self._ga_reply(target, reply, msg_id)
 
     async def _ga_member_role(self, group_openid: str, member_openid: str, author: dict) -> str:
-        """``member_role`` of a member of the admin group: from the message's author when QQ sends it,
-        else from ``GET /v2/groups/{group}/members/{member}``; "" when neither says."""
+        """``member_role`` of a member of the admin group: from the message's author (QQ sends it there,
+        checked 2026-12-14), else from ``GET /v2/groups/{group}/members/{member}``; "" when neither says."""
         role = str(author.get("member_role") or "")
         if role or not member_openid:
             return role
