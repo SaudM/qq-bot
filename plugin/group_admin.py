@@ -745,8 +745,9 @@ FAILURE_REPLY_C2C = "抱歉，我这边暂时出了点问题，没能回答。�
 FAILURE_REPLY_IMAGE_GROUP = "抱歉，这张图我暂时看不了。请把报错文字复制下来发给我，或者直接 @群主 或 @管理员。"
 FAILURE_REPLY_IMAGE_C2C = "抱歉，这张图我暂时看不了。请把报错文字复制下来发给我。"
 FAILURE_NOTICE_SECONDS = 1800  # one notice per kind of failure per 30 minutes
-# Hermes' failure copy keeps the raw provider detail on its last line (agent/turn_failure_copy.py).
-_FAILURE_DETAIL_RE = re.compile(r"\n[ \t]*\n[ \t]*(?:Provider said|Details):[ \t]*([^\n]*)\s*$")
+# Hermes' failure copy puts the raw provider detail in its own paragraph (agent/turn_failure_copy.py);
+# the turn-boundary notice (FAILED_TURN_NOTICE) may follow it, so it need not be the last one.
+_FAILURE_DETAIL_RE = re.compile(r"\n[ \t]*\n[ \t]*(?:Provider said|Details):[ \t]*([^\n]*)")
 # The gateway's own short failure replies (locales gateway.errors.*): a warning sign, then advice only an
 # operator can follow. Both are needed, so an answer that merely starts with ⚠️ is left alone.
 _HERMES_NOTICE_PREFIXES = ("⚠️", "⏱️")

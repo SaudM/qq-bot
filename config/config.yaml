@@ -50,6 +50,12 @@ known_builtin_toolsets:
     - web
     - x_search
     - yuanbao
+display:
+  platforms:
+    qqbot:
+      # issue #80: Hermes' diagnostic statuses ("❌ custom rejected the request …: HTTP 404 …") are for
+      # whoever runs the bot; customers get the plugin's short Chinese reply instead.
+      suppress_warning_notifications: true
 platforms:
   qqbot:
     # 本节是模板：下面 4 个列表在仓库里留空，容器每次启动时由启动钩子（docker/render_managed_config.py）填入，

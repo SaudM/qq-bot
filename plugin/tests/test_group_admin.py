@@ -3720,6 +3720,10 @@ FAIL_BILLING = ("Billing or credits exhausted: HTTP 403: {'balance': -0.12, 'cod
                 "Custom reported that billing, credits, or account entitlement is exhausted for deepseek-flash.\n"
                 "Add credits or update billing with that provider, then retry.\n"
                 "You can switch providers temporarily with /model <model> --provider <provider>.")
+# What the local test bot actually sent on 2026-12-15 (model name made unavailable on purpose).
+FAIL_WITH_TURN_NOTICE = ("Model 'm-not-exist' isn't available on custom. Pick a different model with /model (or "
+                         "`hermes model` in a terminal).\n\nProvider said: HTTP 404: 模型 \"m-not-exist\" 在当前分组不可用"
+                         "\n\nYour request was not processed. Send it again if you still want me to carry it out.")
 FAIL_GATEWAY_ZH = "⚠️ 出了点问题，我无法完成这条回复。使用 /retry 重试，或用 /new 开始新对话。技术细节见网关日志（`hermes logs`）。"
 
 
@@ -3727,6 +3731,7 @@ def test_failure_detail_recognises_hermes_failure_copies():
     assert ga.failure_detail(FAIL_NONRETRYABLE) == "HTTP 400: Upstream rejected the request as invalid."
     assert ga.failure_detail(FAIL_BILLING).startswith("HTTP 403:")
     assert ga.failure_detail(FAIL_GATEWAY_ZH) == ""
+    assert ga.failure_detail(FAIL_WITH_TURN_NOTICE).startswith("HTTP 404: 模型")
     for answer in ("先注册账号。", "⚠️ 注意：Base URL 末尾不要加 /v1", "报错 Details: 看日志", "用 /model 切换模型就行",
                    "步骤如下\n\n1. 打开设置"):
         assert ga.failure_detail(answer) is None, answer
