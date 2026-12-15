@@ -188,6 +188,13 @@ class GroupAdminQQAdapter(QQAdapter):
         content = kb.neutralize_tags(content)  # nobody may fake a <kb_context> block (persona rule 11)
         group_openid = str(d.get("group_openid", ""))
         member = str(author.get("member_openid", ""))
+        mentions = [m for m in (d.get("mentions") if isinstance(d, dict) else None) or [] if isinstance(m, dict)]
+        if ga.mentions_everyone(mentions, content) and not ga.mention_targets(
+                mentions, content, await self._ga_bot_openid(group_openid))[0]:
+            # @全体成员 without @ing the bot: QQ marks it is_you (checked 2026-12-15); not a question for us
+            logger.info("[%s] Group @-message ignored: @全体成员 without @ing the bot: group=%s", self._log_tag,
+                        group_openid[:8])
+            return
         if group_openid and not self._is_group_allowed(group_openid, member):
             logger.info("[%s] Group @-message dropped by group ACL (group_policy=%s): group_openid=%s",
                         self._log_tag, self._group_policy, group_openid)
@@ -219,10 +226,7 @@ class GroupAdminQQAdapter(QQAdapter):
         self._ga_watch_spam(d, group_openid, member, content)
         mentions = [m for m in d.get("mentions") or [] if isinstance(m, dict)]
         bot_id = await self._ga_bot_openid(group_openid)
-        to_bot = [m for m in mentions if m.get("is_you") or (bot_id and m.get("member_openid") == bot_id)
-                  or (m.get("bot") and not bot_id)]
-        addressed = bool(to_bot) or bool(bot_id and f"<@{bot_id}>" in content)
-        to_others = len(mentions) > len(to_bot)
+        addressed, to_others = ga.mention_targets(mentions, content, bot_id)
         if not self._ga_full_mode_logged:
             self._ga_full_mode_logged = True
             logger.info("[%s] Receiving all group messages (GROUP_MESSAGE_CREATE): fields=%s mention_fields=%s",
