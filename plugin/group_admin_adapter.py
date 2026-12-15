@@ -1067,7 +1067,10 @@ class GroupAdminQQAdapter(QQAdapter):
         if request is not None and not await self._ga_manager_ok(
                 group_openid, member, author, "公告全体" if request.at_all else "公告", target, msg_id):
             return
-        if ga.is_self_check_command(text):
+        if ga.is_guide_command(text):
+            logger.info("[%s] Admin group guide command by member=%s", self._log_tag, member[:8])
+            reply = ga.ADMIN_GROUP_GUIDE
+        elif ga.is_self_check_command(text):
             reply = await self._ga_self_check(manual=True)
         elif ga.is_leaves_command(text):
             logger.info("[%s] Admin group leaves command by member=%s", self._log_tag, member[:8])

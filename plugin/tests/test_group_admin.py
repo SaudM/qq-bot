@@ -4110,3 +4110,18 @@ def test_owner_answers_tickets_in_a_private_chat_without_an_admin_group():
         assert sent.endswith(DRAFT) and reply_to == "QMSG1" and "已发到「测试群」" in env.c2c[-1][1]
         env.c2c_message(f"回复 {number} 再说一遍", user=MEMBER)  # not the owner: an ordinary message
         assert len(env.rewrites) == 1
+
+
+def test_guide_only_in_the_admin_group(caplog):
+    with tmpdir() as t:
+        env = _admin_env(t)
+        for word in ga.GUIDE_COMMANDS:
+            msg_id = _admin_say(env, word, member=TEAM_B, role="member")  # every member may read it
+            assert env.group_sends[-1] == (ADMIN, ga.ADMIN_GROUP_GUIDE, msg_id)
+        assert ga.ADMIN_GROUP_AT_HINT not in env.group_sends[-1][1]  # the guide already says to @ me
+        for needed in ("回复 N 要怎么回", "通过 N / 拒绝 N", "踢出 N", ga.LEAVES_COMMAND, "公告全体 正文",
+                       ga.SPAM_STATS_COMMAND, ga.SELF_CHECK_COMMAND, "1 小时"):
+            assert needed in ga.ADMIN_GROUP_GUIDE, needed
+        assert "发「使用说明」" in ga.ADMIN_GROUP_HELP
+        env.c2c_message("使用说明")  # the owner's DM: not a command, the agent answers it
+        assert env.c2c == [] and env.ingested[-1][1] == "使用说明"
