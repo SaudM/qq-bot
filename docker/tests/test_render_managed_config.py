@@ -83,6 +83,12 @@ def test_config_acl_filled_by_structure(rendered):
     assert q["group_policy"] == "allowlist"
 
 
+def test_hermes_diagnostic_statuses_are_not_sent_to_qq(rendered):
+    """Issue #80: "❌ … rejected the request: HTTP …" statuses must not reach customers."""
+    display = load(rendered["config.yaml"])["display"]
+    assert display["platforms"]["qqbot"]["suppress_warning_notifications"] is True
+
+
 def test_every_group_gets_the_same_persona(rendered):
     persona = template("config.yaml")["platforms"]["qqbot"]["channel_overrides"][rmc.PLACEHOLDER_GROUP]
     overrides = load(rendered["config.yaml"])["platforms"]["qqbot"]["channel_overrides"]

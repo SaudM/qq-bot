@@ -734,6 +734,71 @@ def append_feedback(path: Path, row: dict) -> None:
         logger.warning("QQ group admin: could not write feedback to %s: %s", path, exc)
 
 
+# ── Model failure replies (issue #80) ──
+#
+# When a turn fails, Hermes sends its own failure copy as the final reply: written for whoever runs the
+# bot (English or technical, "/retry", "hermes doctor", the provider's raw error on a trailing
+# "Provider said:" / "Details:" line, sometimes the account balance). Customers get one of these instead.
+
+FAILURE_REPLY_GROUP = "抱歉，我这边暂时出了点问题，没能回答。请稍后再问一次，着急的话可以直接 @群主 或 @管理员。"
+FAILURE_REPLY_C2C = "抱歉，我这边暂时出了点问题，没能回答。请稍后再发一次。"
+FAILURE_REPLY_IMAGE_GROUP = "抱歉，这张图我暂时看不了。请把报错文字复制下来发给我，或者直接 @群主 或 @管理员。"
+FAILURE_REPLY_IMAGE_C2C = "抱歉，这张图我暂时看不了。请把报错文字复制下来发给我。"
+FAILURE_NOTICE_SECONDS = 1800  # one notice per kind of failure per 30 minutes
+# Hermes' failure copy puts the raw provider detail in its own paragraph (agent/turn_failure_copy.py);
+# the turn-boundary notice (FAILED_TURN_NOTICE) may follow it, so it need not be the last one.
+_FAILURE_DETAIL_RE = re.compile(r"\n[ \t]*\n[ \t]*(?:Provider said|Details):[ \t]*([^\n]*)")
+# The gateway's own short failure replies (locales gateway.errors.*): a warning sign, then advice only an
+# operator can follow. Both are needed, so an answer that merely starts with ⚠️ is left alone.
+_HERMES_NOTICE_PREFIXES = ("⚠️", "⏱️")
+# No "/new": a normal answer may open with ⚠️ and mention Codex's /new; every Hermes notice that says /new
+# also says /retry, /compress or hermes (checked against locales/en.yaml and zh.yaml gateway.errors).
+_HERMES_NOTICE_MARKERS = ("/retry", "hermes", "/compress", "state.db")
+# Billing walls have no "Provider said:" line: the detail follows this first-line label
+# (agent/conversation_loop.py _billing_terminal_label).
+_BILLING_LABEL_RE = re.compile(
+    r"^(?:Billing or credits exhausted|Provider reported usage/credit exhaustion[^:\n]*):[ \t]*([^\n]*)")
+_BALANCE_WORDS = ("insufficient", "balance", "quota", "billing", "credit", "余额", "欠费")
+
+
+def failure_detail(text: Any) -> Optional[str]:
+    """None when *text* is an ordinary answer; for a Hermes failure reply, the provider's detail
+    ("" when the reply carries none)."""
+    body = str(text or "").strip()
+    match = _FAILURE_DETAIL_RE.search(body) or _BILLING_LABEL_RE.match(body)
+    if match:
+        return match.group(1).strip()
+    if body.startswith(_HERMES_NOTICE_PREFIXES) and any(m in body.lower() for m in _HERMES_NOTICE_MARKERS):
+        return ""
+    return None
+
+
+def failure_reply(*, group: bool, image: bool) -> str:
+    if image:
+        return FAILURE_REPLY_IMAGE_GROUP if group else FAILURE_REPLY_IMAGE_C2C
+    return FAILURE_REPLY_GROUP if group else FAILURE_REPLY_C2C
+
+
+def failure_kind(detail: str, failure_text: str, image: bool) -> str:
+    """A short label for the owner's notice, also the key its 30-minute throttle uses."""
+    text = f"{detail}\n{failure_text}".lower()
+    if any(w in text for w in _BALANCE_WORDS):
+        return "余额或额度不足"
+    if image:
+        return "带图的提问处理失败"
+    return "模型服务报错"
+
+
+def format_failure_notice(kind: str, where: str, detail: str) -> str:
+    """To the owner (or the admin group): a customer got the fallback reply instead of an answer."""
+    lines = [f"⚠️ 模型调用失败（{kind}）：{where} 的一条提问没能回答，已经回了对方「暂时出了点问题」。",
+             f"原因：{escape_markup(excerpt(detail, 160)) or '（Hermes 没给出原因，看 agent.log）'}"]
+    if kind == "余额或额度不足":
+        lines.append("请给模型中转站的账户充值；充值前机器人回答不了任何问题。")
+    lines.append(f"同类提醒 {FAILURE_NOTICE_SECONDS // 60} 分钟内只发一次。")
+    return "\n".join(lines)
+
+
 # ── Who a group message @s ──
 
 AT_ALL_TOKEN = "<@all>"  # how QQ writes @全体成员 in content (checked 2026-12-15)
