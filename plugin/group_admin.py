@@ -34,6 +34,7 @@ DEFAULT_ORDER_PREFIX = "sub2_"
 DEFAULT_ORDER_MAX_AGE_DAYS = 30
 MAX_ORDER_MAX_AGE_DAYS = 365
 ORDER_PREFIX_RE = re.compile(r"^[A-Za-z0-9_-]{1,32}$")
+ADMIN_GROUP_RE = re.compile(r"^[A-Za-z0-9_-]{1,128}$")
 
 # Reason sent with an automatic decline (shown to the applicant by QQ).
 AUTO_REJECT_REASON = "未通过审核"
@@ -79,6 +80,8 @@ class GroupAdminConfig:
     chat_context_messages: int = 10  # recent group messages passed along with a question; 0 = none
     spam_watch: Optional["SpamWatchRules"] = None  # issue #46: count ads and lead-offs; None = off
     wakeup: Optional["WakeupRules"] = None  # private-chat follow-up (issue #48); None = off
+    # issue #62: the team's group for notices and owner commands; "" = everything goes to the owner's DM
+    admin_group: str = ""
 
     @property
     def active(self) -> bool:
@@ -393,6 +396,15 @@ def parse_config(data: Any) -> GroupAdminConfig:
     if _str_list(data.get("approve_keywords"), "approve_keywords"):
         logger.warning("QQ group admin: approve_keywords is no longer used (issue #64): review groups pass on a "
                        "recent order number; remove it (QQBOT_APPROVE_KEYWORDS in .env)")
+    groups = frozenset(_str_list(data.get("groups"), "groups"))
+    admin_group = str(data.get("admin_group") or "").strip()
+    if admin_group and not ADMIN_GROUP_RE.match(admin_group):
+        logger.warning("QQ group admin: admin_group is not a valid group openid; notices go to the owner's DM")
+        admin_group = ""
+    elif admin_group in groups:
+        logger.warning("QQ group admin: admin_group is also in groups (a customer group); admin_group ignored, "
+                       "notices go to the owner's DM (issue #62)")
+        admin_group = ""
     order_prefix = str(data.get("order_prefix") or "").strip()
     if not ORDER_PREFIX_RE.match(order_prefix):
         if data.get("order_prefix") is not None:
@@ -407,7 +419,8 @@ def parse_config(data: Any) -> GroupAdminConfig:
         chat_context_messages=context,
         spam_watch=spam_watch,
         owner_openid=str(data.get("owner_openid") or "").strip(),
-        groups=frozenset(_str_list(data.get("groups"), "groups")),
+        groups=groups,
+        admin_group=admin_group,
         open_groups=frozenset(_str_list(data.get("open_groups"), "open_groups")),
         order_prefix=order_prefix,
         order_max_age_days=_int_setting(data, "order_max_age_days", DEFAULT_ORDER_MAX_AGE_DAYS, 1,
@@ -444,11 +457,12 @@ class ConfigFile:
                 self._config = parse_config(fast_safe_load(fh))
             logger.info(
                 "QQ group admin: config loaded from %s (active=%s, groups=%d, open_groups=%d, order_days=%d, rejects=%d, "
-                "welcome_button_rows=%d, followup_rules=%d, spam_watch=%s, wakeup_followup=%s)",
+                "welcome_button_rows=%d, followup_rules=%d, spam_watch=%s, wakeup_followup=%s, admin_group=%s)",
                 self.path, self._config.active, len(self._config.groups), len(self._config.open_groups),
                 self._config.order_max_age_days,
                 len(self._config.reject_keywords), len(self._config.welcome_buttons), len(self._config.followups),
-                "on" if self._config.spam_watch else "off", "on" if self._config.wakeup else "off")
+                "on" if self._config.spam_watch else "off", "on" if self._config.wakeup else "off",
+                "on" if self._config.admin_group else "off")
         except Exception as exc:
             logger.warning("QQ group admin: invalid config %s (%s); review/welcome inactive", self.path, exc)
             self._config = EMPTY_CONFIG
@@ -703,8 +717,8 @@ def format_ticket(record: dict, group_label: str, when: str) -> str:
         f"群：{group_label}",
         f"提问人：{who(record)}",
         f"时间：{when}",
-        f"问题：{record.get('question') or '（无）'}",
-        f"机器人的回答：{record.get('answer') or '（无）'}",
+        f"问题：{escape_markup(record.get('question')) or '（无）'}",
+        f"机器人的回答：{escape_markup(record.get('answer')) or '（无）'}",
         "请到群里跟进。",
     ])
 
@@ -787,6 +801,21 @@ def display_name(obj: Any) -> str:
     return ""
 
 
+_MARKUP_ESCAPES = str.maketrans({"<": "＜", ">": "＞", "[": "［", "]": "］"})
+# A dot before a letter, as in a host name ("phish.example", "www.x.com"); "1.52.0" keeps its dots.
+_HOST_DOT_RE = re.compile(r"(?<=[A-Za-z0-9])\.(?=[A-Za-z])")
+
+
+def escape_markup(text: Any) -> str:
+    """Text someone outside the team wrote (a verify message, an answer, a ticket's question), safe in
+    a Markdown notice (issue #62 review): ``< > [ ]`` become full-width, so ``<qqbot-at-everyone />``
+    cannot @ everyone in the admin group and ``[text](url)`` cannot form a link; and, as in
+    ``clean_name``, a bare web address loses its scheme and its host dots become "·" because QQ turns
+    bare addresses into clickable links. Still readable."""
+    text = str(text or "").translate(_MARKUP_ESCAPES)
+    return _HOST_DOT_RE.sub("·", _NAME_SCHEME_RE.sub("", text))
+
+
 def who(entry: dict) -> str:
     """The applicant / asker as the owner sees them: the cleaned nickname only. Without a nickname,
     ``（无昵称）（openid 前 8 位）`` so the owner still has something to tell people apart."""
@@ -824,16 +853,17 @@ def format_owner_notice(number: int, entry: dict, group_label: str, note: str = 
     if qa:
         lines.append("问答：")
         for item in qa:
-            lines.append(f"问：{item.get('question') or ''}")
-            lines.append(f"答：{item.get('answer') or ''}")
+            lines.append(f"问：{escape_markup(item.get('question'))}")
+            lines.append(f"答：{escape_markup(item.get('answer'))}")
     else:
-        lines.append(f"验证消息：{entry.get('verify_message') or '（无）'}")
+        lines.append(f"验证消息：{escape_markup(entry.get('verify_message')) or '（无）'}")
     if entry.get("apply_source") == "invited":
-        lines.append(f"来源：被邀请（邀请人 openid：{entry.get('invited_by') or '未知'}）")
+        inviter = str(entry.get("invited_by") or "")[:8]  # a prefix is enough to tell people apart
+        lines.append(f"来源：被邀请（邀请人 openid 前 8 位：{escape_markup(inviter) or '未知'}）")
     else:
         lines.append("来源：自己申请")
     if entry.get("risk_tips"):
-        lines.append(f"风险提示：{entry['risk_tips']}")
+        lines.append(f"风险提示：{escape_markup(entry['risk_tips'])}")
     lines.append(f"群：{group_label}")
     if note:
         lines.append(note)
@@ -1321,6 +1351,10 @@ class BroadcastDraft:
     at_all: bool
     body: str
     created: float
+    # who drafted it (issue #62): ("c2c", owner openid) or ("group", member openid in the admin group).
+    # Only the author may confirm.
+    author: tuple = ("", "")
+    author_name: str = ""
 
     def expired(self, now: float) -> bool:
         return now - self.created > BROADCAST_CONFIRM_SECONDS
@@ -1645,6 +1679,78 @@ class SelfCheckStore:
         atomic_json_write(self.path, {"fingerprint": fingerprint, "problems": problems}, indent=2, mode=0o600)
 
 
+# ── Admin group (issue #62) ──
+#
+# A team group (not a customer group) that gets the notices the owner's DM used to get. Anyone in it
+# may click the buttons and @ the bot with the owner's commands, except 公告 / 公告全体 / 移出黑名单:
+# those need the admin group's owner or an admin (issue #62 review). The bot does not answer questions there.
+
+ADMIN_GROUP_LABEL = "负责人群"
+ADMIN_GROUP_AT_HINT = "（在负责人群里发命令要先 @我）"
+ADMIN_GROUP_HELP = "\n".join([
+    "这是负责人群，我在这里只处理命令，不回答问题。@我 发：",
+    "- 通过 N / 拒绝 N：入群申请",
+    "- 踢出 N / 踢出拉黑 N / 忽略 N：命中拒绝名单、已经进群的人",
+    f"- {LEAVES_COMMAND} / {BLACKLIST_COMMAND} / 拉黑 N / 移出黑名单 N：机器人黑名单（移出黑名单只有本群群主和管理员能用）",
+    "- 公告 正文 / 公告全体 正文 / 确认发送 确认码 / 取消：给所有客户群发公告（本群群主和管理员能起草，只有起草人能确认）",
+    f"- {SPAM_STATS_COMMAND} / {SELF_CHECK_COMMAND}",
+])
+
+
+def for_admin_group(text: str) -> str:
+    """A notice as the admin group gets it: same text; when it asks for a reply, say that the reply
+    needs an @ (in "仅@机器人的消息" mode the bot never sees the rest)."""
+    text = str(text or "")
+    return f"{text}\n{ADMIN_GROUP_AT_HINT}" if "回复" in text else text
+
+
+def handled_by(actor: str, reply: str) -> str:
+    """The admin group's reply to a click or command: who did it, then what happened."""
+    return f"{actor}：{reply}" if actor else reply
+
+
+# Roles (``member_role``) that may run 公告 / 公告全体 / 移出黑名单 in the admin group.
+ADMIN_GROUP_MANAGER_ROLES = ("owner", "admin")
+
+
+def format_manager_only(what: str, role: str) -> str:
+    """Reply when a plain member of the admin group (or one whose role QQ did not tell) tries *what*."""
+    if not role:
+        return f"查不到你在负责人群的身份，{what}没有执行。{what}只有负责人群的群主和管理员能用。"
+    return f"{what}只有负责人群的群主和管理员能用（你现在是{_ROLE_LABELS.get(role, role)}），没有执行。"
+
+
+def format_admin_group_join(name: str, member_openid: str) -> str:
+    """Private notice to the owner: someone joined the admin group and can now act on the groups."""
+    who_text = clean_name(name) or "（无昵称）"
+    return (f"有人加入了负责人群：{who_text}（openid 前 8 位 {str(member_openid or '')[:8]}）。\n"
+            "负责人群里的人都能审批入群、踢人、拉黑、看工单。不认识这个人的话，请把他移出负责人群。")
+
+
+def format_in_progress(number: int, actor: str) -> str:
+    """Somebody is acting on N right now (two clicks at once, issue #62 review)."""
+    return f"编号 {number} 正在由 {actor or '别人'} 处理，这次操作没有执行。稍后可以再看一眼结果。"
+
+
+def format_already_handled(number: int, record: dict, kind: str) -> str:
+    """Somebody else already acted on N (memory only, so this is lost on restart)."""
+    what = "待审批申请" if kind == "review" else "待处理成员"
+    return f"编号 {number} 的{what}已由 {record.get('actor') or '别人'} 处理（{record.get('word') or '已处理'}）。"
+
+
+def check_admin_group_state(state: Optional[dict], error: str = "") -> list:
+    """Problems in the admin group: only "主动在群聊内发言" matters (notices are active messages); the
+    bot needs no admin role and "仅@机器人的消息" is enough there."""
+    if error or not isinstance(state, dict):
+        return [SelfCheckProblem("lookup_failed", f"查不到机器人在负责人群的状态（机器人在不在这个群里？）："
+                                                  f"{excerpt(error or '返回为空', 120)}")]
+    if state.get("allow_proactive_msg") is not True:
+        return [SelfCheckProblem(
+            "no_proactive", "「主动在群聊内发言」没开：审批通知、工单发不到负责人群，会改发群主私聊。"
+                            f"修改：{BOT_SETTINGS_PATH} → 打开「主动在群聊内发言」。")]
+    return []
+
+
 # ── Private-chat follow-up via QQ "互动召回" messages (issue #48) ──
 #
 # QQ lets a bot send a recall message (``is_wakeup: true``, no msg_id) to a user up to 30 days after the
@@ -1777,7 +1883,7 @@ def format_wakeup_ticket(record: dict, username: str, openid: str) -> str:
         "🙋 私聊回访：还没解决",
         f"用户：{who_text}（openid 前 8 位 {openid[:8]}）",
         f"提问时间：{time.strftime('%m-%d %H:%M', time.gmtime(float(record.get('asked') or 0) + 8 * 3600))}",
-        f"问题：{record.get('question') or '（无）'}",
+        f"问题：{escape_markup(record.get('question')) or '（无）'}",
         "已告诉用户可以在群里 @群主 或 @管理员。",
     ])
 

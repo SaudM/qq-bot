@@ -13,6 +13,8 @@ Inputs (environment, normally from the compose ``env_file: .env``):
     QQBOT_REJECT_KEYWORDS   optional: join-request auto-reject list, comma separated (may be empty)
     QQBOT_OPEN_GROUP_OPENIDS optional: groups (each also in QQBOT_GROUP_OPENIDS) whose join requests
                             pass without a keyword unless the reject list or risk tips say otherwise
+    QQBOT_ADMIN_GROUP_OPENID optional: the team's group (one, NOT in QQBOT_GROUP_OPENIDS) that gets the
+                            owner's notices and takes the owner's commands (issue #62)
     LLM_BASE_URL            primary LLM API base URL (http:// or https://)
     LLM_MODEL               primary LLM model name
     LLM_API_KEY             primary LLM API key (validated non-empty; referenced via ${LLM_API_KEY})
@@ -34,7 +36,7 @@ What gets filled in (by structure, via ruamel round-trip so comments and the per
                  ``__ALL_GROUPS__`` is replaced by one copy per group plus one for private
                  chats (``__QQ_DM__``), after the line
                  ``{{KNOWLEDGE}}`` in its system_prompt is replaced by templates/knowledge.md
-    qq_group_admin.yaml  owner_openid, groups, open_groups, reject_keywords; order_prefix and
+    qq_group_admin.yaml  owner_openid, groups, open_groups, reject_keywords, admin_group; order_prefix and
                          order_max_age_days are overwritten only when their variable is set
 
 Any missing / empty / malformed variable, a missing or empty knowledge.md, or a persona without
@@ -99,6 +101,7 @@ _ORDER_PREFIX_RE = re.compile(r"^[A-Za-z0-9_-]{1,32}$")
 MAX_ORDER_DAYS = 365
 ENV_REJECTS = "QQBOT_REJECT_KEYWORDS"  # optional
 ENV_OPEN_GROUPS = "QQBOT_OPEN_GROUP_OPENIDS"  # optional
+ENV_ADMIN_GROUP = "QQBOT_ADMIN_GROUP_OPENID"  # optional (issue #62)
 
 ENV_LLM_BASE_URL = "LLM_BASE_URL"
 ENV_LLM_MODEL = "LLM_MODEL"
@@ -281,10 +284,11 @@ def read_all_inputs(env: Mapping[str, str]) -> tuple[list[str], str, OrderRule, 
         problems.extend(str(exc).splitlines())
         groups, owner = [], ""
     else:
-        try:
-            read_open_groups(env, groups)
-        except RenderError as exc:
-            problems.extend(str(exc).splitlines())
+        for check in (read_open_groups, read_admin_group):
+            try:
+                check(env, groups)
+            except RenderError as exc:
+                problems.extend(str(exc).splitlines())
     order = read_order_rule(env, problems)
     llm = read_llm_config(env, problems)
     problems.extend(kb_rules.config_problems(env))
@@ -306,6 +310,23 @@ def read_open_groups(env: Mapping[str, str], groups: list[str]) -> list[str]:
     if problems:
         raise RenderError("\n".join(problems))
     return open_groups
+
+
+def read_admin_group(env: Mapping[str, str], groups: list[str]) -> str:
+    """The optional admin group (issue #62); unset or blank means none. One openid, not a customer group:
+    the bot would answer questions, review join requests and count spam there."""
+    values = _split_list(env.get(ENV_ADMIN_GROUP, ""))
+    if not values:
+        return ""
+    if len(values) > 1:
+        raise RenderError(f"{ENV_ADMIN_GROUP} 只能填一个群 openid，不能用逗号分隔多个")
+    group = values[0]
+    if not _OPENID_RE.match(group):
+        raise RenderError(f"{ENV_ADMIN_GROUP} 不是合法的 openid（只能包含字母、数字、_ 和 -）")
+    if group in groups:
+        raise RenderError(f"{ENV_ADMIN_GROUP} 不能同时写在 {ENV_GROUPS} 里：负责人群是团队内部群，"
+                          "写进客户群会在里面回答问题、审批入群")
+    return group
 
 
 def read_rejects(env: Mapping[str, str]) -> list[str]:
@@ -449,7 +470,7 @@ def render_config(text: str, groups: list[str], owner: str, knowledge: str, llm:
 
 
 def render_group_admin(text: str, groups: list[str], owner: str, rejects: list[str] = (),
-                       open_groups: list[str] = (), order: OrderRule = OrderRule()) -> str:
+                       open_groups: list[str] = (), order: OrderRule = OrderRule(), admin_group: str = "") -> str:
     y = _yaml()
     ga = y.load(text)
     if not isinstance(ga, dict):
@@ -460,6 +481,9 @@ def render_group_admin(text: str, groups: list[str], owner: str, rejects: list[s
     _fill_seq(ga, "groups", groups, GROUP_ADMIN_NAME)
     _fill_seq(ga, "open_groups", list(open_groups), GROUP_ADMIN_NAME)
     _fill_seq(ga, "reject_keywords", list(rejects), GROUP_ADMIN_NAME)
+    if "admin_group" not in ga or str(ga["admin_group"] or "") != "":
+        raise RenderError(f"模板 {GROUP_ADMIN_NAME} 的 admin_group 应该是空字符串，负责人群只能从环境变量来")
+    ga["admin_group"] = DoubleQuotedScalarString(admin_group)
     if "approve_keywords" in ga:
         raise RenderError(f"模板 {GROUP_ADMIN_NAME} 里还有 approve_keywords：#64 以后按订单号日期审批，这一项要删掉")
     if not _ORDER_PREFIX_RE.match(str(ga.get("order_prefix") or "")):
@@ -485,7 +509,7 @@ def render_all(templates: Path, env: Mapping[str, str]) -> dict[str, str]:
         CONFIG_NAME: render_config((templates / CONFIG_NAME).read_text(encoding="utf-8"), groups, owner, knowledge, llm),
         GROUP_ADMIN_NAME: render_group_admin(
             (templates / GROUP_ADMIN_NAME).read_text(encoding="utf-8"), groups, owner, read_rejects(env),
-            read_open_groups(env, groups), order),
+            read_open_groups(env, groups), order, read_admin_group(env, groups)),
     }
 
 
@@ -512,6 +536,7 @@ def main(argv: list[str] | None = None, env: Mapping[str, str] | None = None) ->
     order_days = _yaml().load(files[GROUP_ADMIN_NAME])["order_max_age_days"]
     rejects = read_rejects(effective_env)
     open_count = len(read_open_groups(effective_env, groups))
+    admin_note = "通知发到负责人群" if read_admin_group(effective_env, groups) else "通知私聊群主"
     fallback_count = 1 if llm.fallback is not None else 0
     kb_cfg = kb_rules.config_from_env(effective_env)
     kb_note = (f"知识库检索已开启（{len(kb_cfg.kb_ids)} 个知识库，{kb_cfg.mode}）" if kb_cfg.enabled
@@ -519,7 +544,7 @@ def main(argv: list[str] | None = None, env: Mapping[str, str] | None = None) ->
     # Never print openids, keywords, reject items, or API keys to logs.
     print(f"[lingmou-render] 已生成 {CONFIG_NAME}、{GROUP_ADMIN_NAME}：模型 {llm.primary.model}（{llm.primary.base_url}，"
           f"备用 {fallback_count} 个），{len(groups)} 个群（其中 {open_count} 个开放审批），1 个群主，售后群订单号 {order_days} 天内自动通过，"
-          f"{len(rejects)} 项拒绝名单，人设已接入 {KNOWLEDGE_NAME}，{kb_note}")
+          f"{len(rejects)} 项拒绝名单，{admin_note}，人设已接入 {KNOWLEDGE_NAME}，{kb_note}")
     if _split_list(effective_env.get(ENV_OLD_KEYWORDS, "")):
         print(f"[lingmou-render] 提醒：{ENV_OLD_KEYWORDS} 已经不用了（#64，售后群改成按订单号日期审批），"
               f"填了也不生效，可以从 .env 里删掉", file=sys.stderr)

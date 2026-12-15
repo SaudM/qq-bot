@@ -14,6 +14,12 @@ adapter unchanged. Hooks used, none of which copy bundled logic:
 - ``_on_interaction``: take clicks on the owner notice's 通过 / 拒绝 buttons (``ga:...`` data) and on a
   private follow-up's 已解决 / 还没解决 (``wk:...``, issue #48); every other click goes to the bundled
   handler unchanged.
+
+With ``admin_group`` set (issue #62), the owner's notices go to that team group instead (``_ga_notify``,
+falling back to the owner's DM), and anyone there may click the buttons or @ the bot with the owner's
+commands (``_ga_admin_group_message``), except 公告 / 公告全体 / 移出黑名单, which need the group's owner
+or an admin; the owner gets a private message when someone joins it. The group is not a customer group,
+so the agent never sees it.
 """
 
 from __future__ import annotations
@@ -111,6 +117,11 @@ class GroupAdminQQAdapter(QQAdapter):
         self._ga_leaves = ga.LeaveLog(Path(ga_pending_path or default_pending).parent / ga.LEAVES_FILENAME)
         self._ga_blacklist = ga.Blacklist(Path(ga_pending_path or default_pending).parent / ga.BLACKLIST_FILENAME)
         self._ga_draft: Optional[ga.BroadcastDraft] = None  # the owner's broadcast waiting for 确认发送
+        # ("review" | "kick", N) -> {"actor", "word"}: who closed N, for "已由 … 处理" (issue #62). Memory only.
+        self._ga_handled: dict = {}
+        # (kind, N) -> actor while a command on N runs: one command per N at a time (issue #62 review)
+        self._ga_inflight: dict = {}
+        self._ga_author_fields_logged = False
         self._ga_group_names: dict[str, str] = {}
         self._ga_tasks: set = set()
         self._ga_sync_running = False
@@ -195,6 +206,11 @@ class GroupAdminQQAdapter(QQAdapter):
             logger.info("[%s] Group @-message ignored: @全体成员 without @ing the bot: group=%s", self._log_tag,
                         group_openid[:8])
             return
+        cfg = self._ga_config()
+        if cfg.active and cfg.admin_group and group_openid == cfg.admin_group:
+            # issue #62: commands only, never handed to the agent (the group is not in the group ACL either)
+            await self._ga_admin_group_message(cfg, group_openid, msg_id, content, author)
+            return
         if group_openid and not self._is_group_allowed(group_openid, member):
             logger.info("[%s] Group @-message dropped by group ACL (group_policy=%s): group_openid=%s",
                         self._log_tag, self._group_policy, group_openid)
@@ -219,14 +235,20 @@ class GroupAdminQQAdapter(QQAdapter):
         group_openid = str(d.get("group_openid") or "")
         author = d.get("author") if isinstance(d.get("author"), dict) else {}
         member = str(author.get("member_openid") or "")
+        cfg = self._ga_config()
+        if group_openid and cfg.active and cfg.admin_group and group_openid == cfg.admin_group:
+            # issue #62: in "获取群内全部消息" mode QQ sends only this event, @-messages included; take the
+            # ones that @ the bot as commands, ignore the team's chat
+            content = kb.neutralize_tags(d.get("content")).strip()
+            if not author.get("bot") and (await self._ga_mentions(d, group_openid, content))[0]:
+                await self._ga_admin_group_message(cfg, group_openid, msg_id, content, author)
+            return
         if not group_openid or not self._is_group_allowed(group_openid, member) or author.get("bot"):
             return
         content = kb.neutralize_tags(d.get("content")).strip()
         self._ga_remember_name(group_openid, member, ga.display_name(author))  # for 最近退群 (#66)
         self._ga_watch_spam(d, group_openid, member, content)
-        mentions = [m for m in d.get("mentions") or [] if isinstance(m, dict)]
-        bot_id = await self._ga_bot_openid(group_openid)
-        addressed, to_others = ga.mention_targets(mentions, content, bot_id)
+        addressed, to_others, mentions = await self._ga_mentions(d, group_openid, content)
         if not self._ga_full_mode_logged:
             self._ga_full_mode_logged = True
             logger.info("[%s] Receiving all group messages (GROUP_MESSAGE_CREATE): fields=%s mention_fields=%s",
@@ -239,6 +261,13 @@ class GroupAdminQQAdapter(QQAdapter):
         if to_others:
             self._ga_chat.close_window(group_openid, member)
         self._ga_chat.record(group_openid, ga.display_name(author), self._ga_strip_mentions(content), now)
+
+    async def _ga_mentions(self, d: dict, group_openid: str, content: str) -> tuple:
+        """``(addressed, to_others, mentions)`` for a GROUP_MESSAGE_CREATE: does it @ the bot, does it
+        @ someone else."""
+        mentions = [m for m in d.get("mentions") or [] if isinstance(m, dict)]
+        addressed, to_others = ga.mention_targets(mentions, content, await self._ga_bot_openid(group_openid))
+        return addressed, to_others, mentions  # @全体成员 counts as someone else, not the bot (#78)
 
     def _ga_watch_spam(self, d: dict, group_openid: str, member: str, content: str) -> None:
         """Count one group message for 群统计 (issue #46): links, contact lead-offs, images, people
@@ -332,6 +361,20 @@ class GroupAdminQQAdapter(QQAdapter):
                                 state.get("recv_msg_setting", "?"))
                 problems = ga.check_bot_state(state, error, want_all_messages=cfg.chat_window_seconds > 0)
                 results.append((group_openid, await self._ga_group_label(group_openid), problems))
+            if cfg.admin_group:  # issue #62: only "主动在群聊内发言" matters there
+                if results:
+                    await asyncio.sleep(self._GA_SELF_CHECK_GAP)
+                state, error = None, ""
+                try:
+                    state = await self._api_request("GET",
+                                                    f"/v2/groups/{quote(cfg.admin_group, safe='')}/bot_state")
+                except Exception as exc:
+                    error = str(exc) or type(exc).__name__
+                if isinstance(state, dict):
+                    self._ga_bot_ids[cfg.admin_group] = str(state.get("member_openid") or "")
+                results.append((cfg.admin_group,
+                                f"{ga.ADMIN_GROUP_LABEL} {await self._ga_group_label(cfg.admin_group)}",
+                                ga.check_admin_group_state(state, error)))
             bad = [(g, problems) for g, _label, problems in results if problems]
             if bad:
                 logger.warning("[%s] Self-check: %d of %d groups need attention: %s", self._log_tag, len(bad),
@@ -342,13 +385,10 @@ class GroupAdminQQAdapter(QQAdapter):
             fingerprint = ga.self_check_fingerprint(results)
             previous = self._ga_self_check_store.load()
             if not manual and previous.get("fingerprint") != fingerprint and (bad or previous.get("problems")):
-                try:
-                    await self._send_c2c_text(cfg.owner_openid,
-                                              ga.format_self_check_report(results, recovered=not bad))
-                except Exception as exc:
+                if not await self._ga_notify(ga.format_self_check_report(results, recovered=not bad),
+                                             what="Self-check report"):
                     # Not saved: the next automatic run (READY, GROUP_MSG_*) tries the reminder again.
-                    logger.warning("[%s] Self-check: could not tell the owner, will retry next time: %s",
-                                   self._log_tag, exc)
+                    logger.warning("[%s] Self-check: could not tell the owner, will retry next time", self._log_tag)
                     return ""
             try:
                 self._ga_self_check_store.save(fingerprint, bool(bad))
@@ -413,7 +453,7 @@ class GroupAdminQQAdapter(QQAdapter):
             return
         if is_owner and ga.is_leaves_command(content):
             logger.info("[%s] Owner leaves command intercepted (not sent to agent)", self._log_tag)
-            await self._ga_send_leaves(user_openid, msg_id)
+            await self._ga_send_leaves(("c2c", user_openid), msg_id)
             return
         if is_owner and ga.is_blacklist_command(content):
             logger.info("[%s] Owner blacklist command intercepted (not sent to agent)", self._log_tag)
@@ -423,7 +463,8 @@ class GroupAdminQQAdapter(QQAdapter):
             logger.info("[%s] Owner spam stats command intercepted (not sent to agent)", self._log_tag)
             await self._ga_reply_owner(user_openid, await self._ga_spam_stats_reply(), msg_id)
             return
-        if is_owner and await self._ga_broadcast_step(cfg, content, user_openid, msg_id):
+        if is_owner and await self._ga_broadcast_step(cfg, content, ("c2c", user_openid), user_openid, "群主",
+                                                      msg_id):
             return
         if await self._ga_wakeup_intake(cfg, user_openid, content, msg_id):
             return
@@ -677,11 +718,7 @@ class GroupAdminQQAdapter(QQAdapter):
                     self._log_tag, index + 1, group_openid, member_openid,
                     f" (pending #{cleared} cleared)" if cleared is not None else "")
         text = ga.format_reject_notice(entry, item, await self._ga_group_label(group_openid))
-        try:
-            await self._send_c2c_text(cfg.owner_openid, text)
-        except Exception as exc:
-            logger.warning("[%s] Could not notify owner about auto-reject of member_openid=%s: %s",
-                           self._log_tag, member_openid, exc)
+        await self._ga_notify(text, what=f"Auto-reject notice for member_openid={member_openid}")
 
     async def _ga_warn_auto_approved_reject(self, cfg: ga.GroupAdminConfig, d: dict, index: int) -> None:
         """QQ let someone on the reject list in. Ask the owner, with [踢出] [踢出并拉黑] [忽略] buttons
@@ -695,18 +732,8 @@ class GroupAdminQQAdapter(QQAdapter):
                        entry["member_openid"], number)
         text = ga.format_auto_approved_reject_notice(entry, cfg.reject_keywords[index],
                                                      await self._ga_group_label(entry["group_openid"]), number)
-        if number:
-            try:
-                await self._send_c2c_text(cfg.owner_openid, text, keyboard=self._ga_kick_keyboard(number))
-                return
-            except Exception as exc:  # e.g. custom buttons not enabled for this bot
-                logger.warning("[%s] Removal #%d notice with buttons failed (%s); sending plain text",
-                               self._log_tag, number, exc)
-        try:
-            await self._send_c2c_text(cfg.owner_openid, text)
-        except Exception as exc:
-            logger.warning("[%s] Could not warn owner about member_openid=%s: %s",
-                           self._log_tag, entry["member_openid"], exc)
+        await self._ga_notify(text, self._ga_kick_keyboard(number) if number else None,
+                              what=f"Removal #{number} notice")
 
     async def _ga_auto_reject_banned(self, cfg: ga.GroupAdminConfig, d: dict, ban_number: int) -> None:
         """A blacklisted member applied (issue #66): decline, tell the owner. On API failure the
@@ -728,11 +755,7 @@ class GroupAdminQQAdapter(QQAdapter):
                     self._log_tag, ban_number, group_openid, member_openid,
                     f" (pending #{cleared} cleared)" if cleared is not None else "")
         text = ga.format_banned_reject_notice(entry, ban_number, await self._ga_group_label(group_openid))
-        try:
-            await self._send_c2c_text(cfg.owner_openid, text)
-        except Exception as exc:
-            logger.warning("[%s] Could not notify owner about auto-reject of member_openid=%s: %s",
-                           self._log_tag, member_openid, exc)
+        await self._ga_notify(text, what=f"Auto-reject notice for member_openid={member_openid}")
 
     async def _ga_warn_auto_approved_banned(self, cfg: ga.GroupAdminConfig, d: dict, ban_number: int) -> None:
         """QQ let a blacklisted member in (issue #66): same [踢出] [踢出并拉黑] [忽略] notice as #7."""
@@ -745,18 +768,8 @@ class GroupAdminQQAdapter(QQAdapter):
                        entry["member_openid"], number)
         text = ga.format_auto_approved_banned_notice(entry, ban_number,
                                                      await self._ga_group_label(entry["group_openid"]), number)
-        if number:
-            try:
-                await self._send_c2c_text(cfg.owner_openid, text, keyboard=self._ga_kick_keyboard(number))
-                return
-            except Exception as exc:
-                logger.warning("[%s] Removal #%d notice with buttons failed (%s); sending without buttons",
-                               self._log_tag, number, exc)
-        try:
-            await self._send_c2c_text(cfg.owner_openid, text)
-        except Exception as exc:
-            logger.warning("[%s] Could not warn owner about member_openid=%s: %s",
-                           self._log_tag, entry["member_openid"], exc)
+        await self._ga_notify(text, self._ga_kick_keyboard(number) if number else None,
+                              what=f"Removal #{number} notice")
 
     async def _ga_forward_to_owner(self, cfg: ga.GroupAdminConfig, d: dict, reason: str, note_for=None) -> None:
         entry = await self._ga_entry(d)
@@ -766,25 +779,17 @@ class GroupAdminQQAdapter(QQAdapter):
         logger.info("[%s] Join request #%d (%s, %s) forwarded to owner: group_openid=%s member_openid=%s",
                     self._log_tag, number, reason, "new" if is_new else "re-applied, same number",
                     entry["group_openid"], entry["member_openid"])
-        try:
-            await self._send_c2c_text(cfg.owner_openid, text, keyboard=self._ga_review_keyboard(number))
-            return
-        except Exception as exc:  # e.g. custom buttons not enabled for this bot
-            logger.warning("[%s] Join request #%d notice with buttons failed (%s); sending plain text",
-                           self._log_tag, number, exc)
-        try:
-            await self._send_c2c_text(cfg.owner_openid, text)
-        except Exception as exc:
-            logger.warning("[%s] Could not notify owner about join request #%d: %s", self._log_tag, number, exc)
+        await self._ga_notify(text, self._ga_review_keyboard(number), what=f"Join request #{number} notice")
 
     @staticmethod
     def _ga_review_keyboard(number: int) -> "_Keyboard":
         """[✅ 通过] [❌ 拒绝]: callback buttons in one group (a click greys the other), one click each.
         ``permission.type = 2`` (anyone): in production C2C, QQ rejects ``type = 0`` +
         ``specify_user_ids`` before any INTERACTION_CREATE is sent, even for the owner (issue #31).
-        Safe because the notice is a 1-on-1 C2C message to the owner, and ``_on_interaction`` still
-        requires ``scene == "c2c"`` and ``operator == owner_openid``. Group feedback buttons keep
-        ``type = 0`` (``feedback_row``), which works in groups."""
+        The notice goes only to the owner's DM or the admin group (issue #62), and ``_on_interaction``
+        checks the click itself: ``scene == "c2c"`` with ``operator == owner_openid``, or
+        ``scene == "group"`` in the admin group; a click from any other group gets code 4. Group
+        feedback buttons keep ``type = 0`` (``feedback_row``), which works in groups."""
         def button(op: str, label: str, visited: str, style: int) -> dict:
             return {"id": op, "group_id": f"ga-{number}",
                     "render_data": {"label": label, "visited_label": visited, "style": style},
@@ -797,8 +802,8 @@ class GroupAdminQQAdapter(QQAdapter):
     @staticmethod
     def _ga_kick_keyboard(number: int) -> "_Keyboard":
         """[🚫 踢出] [⛔ 踢出并拉黑] [忽略] for removal N (issue #7). Same rules as
-        ``_ga_review_keyboard``: one group, one click, ``permission.type = 2`` with the owner checked
-        in ``_on_interaction``."""
+        ``_ga_review_keyboard``: one group, one click, ``permission.type = 2`` with the operator (the
+        owner's DM or the admin group) checked in ``_on_interaction``."""
         def button(op: str, label: str, visited: str, style: int) -> dict:
             return {"id": op, "group_id": f"ga-kick-{number}",
                     "render_data": {"label": label, "visited_label": visited, "style": style},
@@ -813,6 +818,9 @@ class GroupAdminQQAdapter(QQAdapter):
         group_openid = str(d.get("group_openid") or "")
         member_openid = str(d.get("member_openid") or "")
         cfg = self._ga_config()
+        if cfg.active and cfg.admin_group and group_openid == cfg.admin_group:
+            await self._ga_on_admin_group_join(cfg, group_openid, member_openid)
+            return
         if not cfg.covers(group_openid):
             logger.info("[%s] GROUP_MEMBER_ADD ignored (group not configured): group_openid=%s",
                         self._log_tag, group_openid)
@@ -852,6 +860,26 @@ class GroupAdminQQAdapter(QQAdapter):
                         self._log_tag, group_openid, member_openid)
         except Exception as exc:
             logger.warning("[%s] Welcome to group_openid=%s failed: %s", self._log_tag, group_openid, exc)
+
+    async def _ga_on_admin_group_join(self, cfg: ga.GroupAdminConfig, group_openid: str, member_openid: str) -> None:
+        """Someone joined the admin group (issue #62 review): they can approve, kick and blacklist from
+        now on, so the owner hears about it in a private message (not in the group, which the newcomer
+        reads). No welcome, no statistics."""
+        if not member_openid or member_openid == cfg.owner_openid:
+            return
+        name = await self._ga_nickname(group_openid, member_openid)
+        if name:
+            self._ga_remember_name(group_openid, member_openid, name)
+        if not cfg.owner_openid:
+            logger.warning("[%s] Admin group: member=%s joined, no owner_openid to tell", self._log_tag,
+                           member_openid[:8])
+            return
+        try:
+            await self._send_c2c_text(cfg.owner_openid, ga.format_admin_group_join(name, member_openid))
+            logger.info("[%s] Admin group: member=%s joined, owner told", self._log_tag, member_openid[:8])
+        except Exception as exc:
+            logger.warning("[%s] Admin group: member=%s joined, could not tell the owner: %s", self._log_tag,
+                           member_openid[:8], exc)
 
     async def _ga_on_member_remove(self, d: dict) -> None:
         """Someone left or was removed (issues #66, #50): remember them for 最近退群, count the leave for
@@ -929,20 +957,91 @@ class GroupAdminQQAdapter(QQAdapter):
         rows = [{"buttons": [button(n) for n in numbers[i:i + 2]]} for i in range(0, len(numbers), 2)]
         return _Keyboard({"content": {"rows": rows}})
 
-    async def _ga_send_leaves(self, owner: str, msg_id: str) -> None:
+    async def _ga_send_leaves(self, target: tuple, msg_id: str) -> None:
+        """最近退群 with [⛔ 拉黑 N] buttons, to the owner's DM or the admin group (*target*)."""
+        owner = self._ga_config().owner_openid
         rows = self._ga_leaves.recent(time.time())
         banned = {e["member_openid"]: self._ga_blacklist.find(e["member_openid"]) for _, e in rows}
         banned = {k: v for k, v in banned.items() if v is not None}
         text = ga.format_leaves(rows, await self._ga_group_labels([e for _, e in rows]), banned)
         keyboard = self._ga_leaves_keyboard(n for n, e in rows
                                             if e["member_openid"] not in banned and e["member_openid"] != owner)
-        if keyboard is not None:
-            try:
-                await self._send_c2c_text(owner, text, reply_to=msg_id, keyboard=keyboard)
+        await self._ga_reply(target, text, msg_id, keyboard=keyboard)
+
+    # ── Admin group (issue #62) ──
+
+    async def _ga_admin_group_message(self, cfg: ga.GroupAdminConfig, group_openid: str, msg_id: str,
+                                      content: str, author: dict) -> None:
+        """An @-message in the admin group: the owner's commands, run for whoever sent them; anything
+        else gets the command list. Nothing here reaches the agent. 公告 / 公告全体 / 移出黑名单 need
+        the admin group's owner or an admin (issue #62 review); the rest is open to every member."""
+        if author.get("bot"):
+            return
+        if not self._ga_author_fields_logged:  # which fields QQ sends, to check member_role (names only)
+            self._ga_author_fields_logged = True
+            logger.info("[%s] Admin group message author fields=%s", self._log_tag, sorted(author))
+        member = str(author.get("member_openid") or "")
+        text = self._ga_strip_mentions(content)
+        target = ("group", group_openid)
+        actor = await self._ga_actor(group_openid, member, author)
+        by = f"admin group member={member[:8]}"
+        command = ga.parse_owner_command(text)
+        if command is not None:
+            logger.info("[%s] Admin group command (not sent to agent): %s %d by member=%s", self._log_tag,
+                        command.word, command.number, member[:8])
+            if command.op == "unblacklist" and not await self._ga_manager_ok(group_openid, member, author,
+                                                                             "移出黑名单", target, msg_id):
                 return
-            except Exception as exc:  # e.g. custom buttons not enabled for this bot
-                logger.warning("[%s] Leaves list with buttons failed (%s); sending without buttons", self._log_tag, exc)
-        await self._ga_reply_owner(owner, text, msg_id)
+            reply = await self._ga_execute_owner_command(command, actor=actor, by=by)
+            await self._ga_reply(target, ga.handled_by(actor, reply), msg_id)
+            return
+        request = ga.parse_broadcast_command(text)
+        if request is not None and not await self._ga_manager_ok(
+                group_openid, member, author, "公告全体" if request.at_all else "公告", target, msg_id):
+            return
+        if ga.is_self_check_command(text):
+            reply = await self._ga_self_check(manual=True)
+        elif ga.is_leaves_command(text):
+            logger.info("[%s] Admin group leaves command by member=%s", self._log_tag, member[:8])
+            await self._ga_send_leaves(target, msg_id)
+            return
+        elif ga.is_blacklist_command(text):
+            reply = await self._ga_blacklist_reply()
+        elif ga.is_spam_stats_command(text):
+            reply = await self._ga_spam_stats_reply()
+        elif await self._ga_broadcast_step(cfg, text, target, member, actor, msg_id):
+            return
+        else:
+            logger.info("[%s] Admin group message is not a command; sent the command list", self._log_tag)
+            reply = ga.ADMIN_GROUP_HELP
+        await self._ga_reply(target, reply, msg_id)
+
+    async def _ga_member_role(self, group_openid: str, member_openid: str, author: dict) -> str:
+        """``member_role`` of a member of the admin group: from the message's author (QQ sends it there,
+        checked 2026-12-14), else from ``GET /v2/groups/{group}/members/{member}``; "" when neither says."""
+        role = str(author.get("member_role") or "")
+        if role or not member_openid:
+            return role
+        try:
+            data = await self._api_request(
+                "GET", f"/v2/groups/{quote(group_openid, safe='')}/members/{quote(member_openid, safe='')}")
+        except Exception as exc:
+            logger.info("[%s] Admin group role lookup failed for member=%s: %s", self._log_tag, member_openid[:8], exc)
+            return ""
+        data = data if isinstance(data, dict) else {}
+        return str(data.get("member_role") or data.get("role") or "")
+
+    async def _ga_manager_ok(self, group_openid: str, member_openid: str, author: dict, what: str,
+                             target: tuple, msg_id: str) -> bool:
+        """True when the sender may run *what* (the admin group's owner or an admin); otherwise says
+        why it did not run. An unknown role counts as "no"."""
+        role = await self._ga_member_role(group_openid, member_openid, author)
+        if role in ga.ADMIN_GROUP_MANAGER_ROLES:
+            return True
+        logger.info("[%s] Admin group %s refused: member=%s role=%s", self._log_tag, what, member_openid[:8],
+                    role or "unknown")
+        await self._ga_reply(target, ga.format_manager_only(what, role), msg_id)
+        return False
 
     async def _ga_blacklist_reply(self) -> str:
         rows = self._ga_blacklist.entries()
@@ -959,14 +1058,14 @@ class GroupAdminQQAdapter(QQAdapter):
                     "added" if is_new else "already there", member_openid, source)
         return number, is_new
 
-    async def _ga_execute_blacklist_command(self, command: ga.OwnerCommand) -> str:
+    async def _ga_execute_blacklist_command(self, command: ga.OwnerCommand, by: str = "owner") -> str:
         """拉黑 N (N: a recent leave) / 移出黑名单 N (N: a blacklist entry)."""
         number = command.number
         if command.op == "unblacklist":
             entry = self._ga_blacklist.pop(number)
             if entry is None:
                 return f"黑名单里没有编号 {number}（可以发「{ga.BLACKLIST_COMMAND}」查看）。"
-            logger.info("[%s] Blacklist #%d removed by owner: member_openid=%s", self._log_tag, number,
+            logger.info("[%s] Blacklist #%d removed by %s: member_openid=%s", self._log_tag, number, by,
                         entry.get("member_openid"))
             return f"已移出黑名单 {number}：{ga.who(entry)}。以后他申请入群按正常规则审批。"
         entry = self._ga_leaves.get(number)
@@ -993,13 +1092,16 @@ class GroupAdminQQAdapter(QQAdapter):
 
     # ── Owner broadcast (issue #13) ──
 
-    async def _ga_broadcast_step(self, cfg: ga.GroupAdminConfig, content: str, owner: str, msg_id: str) -> bool:
-        """One owner DM in the broadcast flow; True when it was ours (never handed to the agent).
-        公告 / 公告全体 <正文> makes a draft (replacing an older one) and previews it; 确认发送 <码>
-        (or the bare code) sends it to every configured group; 取消 drops it. Without a live draft,
-        确认发送 <码> is still ours (answered "nothing to confirm"); 取消 and a bare code go to the agent,
-        and so does a bare code that is not the draft's."""
+    async def _ga_broadcast_step(self, cfg: ga.GroupAdminConfig, content: str, target: tuple, author_id: str,
+                                 author_name: str, msg_id: str) -> bool:
+        """One message in the broadcast flow, from the owner's DM or the admin group (*target*, issue
+        #62); True when it was ours (never handed to the agent). 公告 / 公告全体 <正文> makes a draft
+        (replacing an older one) and previews it; 确认发送 <码> (or the bare code) sends it to every
+        configured group, but only for whoever drafted it; 取消 drops it (anyone may stop a broadcast).
+        Without a live draft, 确认发送 <码> is still ours (answered "nothing to confirm"); 取消 and a bare
+        code go to the agent, and so does a bare code that is not the draft's."""
         now = time.time()
+        author = (target[0], author_id)
         request = ga.parse_broadcast_command(content)
         if request is not None:
             reply = ga.broadcast_problem(request)
@@ -1009,11 +1111,15 @@ class GroupAdminQQAdapter(QQAdapter):
                     reply = (f"有 {len(used)} 个群今天已经 @全体成员 过（每群每天只能 1 次），这次没有生成公告。"
                              "请改用「公告 正文」发普通公告。")
             if not reply:
-                self._ga_draft = ga.BroadcastDraft(ga.new_confirm_code(), request.at_all, request.body, now)
+                self._ga_draft = ga.BroadcastDraft(ga.new_confirm_code(), request.at_all, request.body, now,
+                                                   author=author, author_name=author_name)
                 reply = ga.format_broadcast_preview(self._ga_draft, len(cfg.groups))
-                logger.info("[%s] Broadcast draft %s created: at_all=%s groups=%d chars=%d", self._log_tag,
-                            self._ga_draft.code, request.at_all, len(cfg.groups), len(request.body))
-            await self._ga_reply_owner(owner, reply, msg_id)
+                if target[0] == "group":
+                    reply += f"\n只有起草人 {author_name} 能确认，别人看到问题可以回复「取消」。"
+                logger.info("[%s] Broadcast draft %s created: at_all=%s groups=%d chars=%d by=%s", self._log_tag,
+                            self._ga_draft.code, request.at_all, len(cfg.groups), len(request.body),
+                            "owner" if target[0] == "c2c" else f"admin group member={author_id[:8]}")
+            await self._ga_reply(target, reply, msg_id)
             return True
         parsed = ga.parse_broadcast_reply(content)
         if parsed is None:
@@ -1026,24 +1132,30 @@ class GroupAdminQQAdapter(QQAdapter):
             kind = "confirm"
         if draft is not None and draft.expired(now):
             self._ga_draft = None
-            await self._ga_reply_owner(owner, "公告已超时作废，没有发送。需要的话请重新发「公告 正文」。", msg_id)
+            await self._ga_reply(target, "公告已超时作废，没有发送。需要的话请重新发「公告 正文」。", msg_id)
             return True
         if kind == "cancel":
             if draft is None:
                 return False
             self._ga_draft = None
-            logger.info("[%s] Broadcast draft %s cancelled by owner", self._log_tag, draft.code)
-            await self._ga_reply_owner(owner, "公告已取消，没有发送。", msg_id)
+            logger.info("[%s] Broadcast draft %s cancelled by %s", self._log_tag, draft.code,
+                        "owner" if target[0] == "c2c" else f"admin group member={author_id[:8]}")
+            await self._ga_reply(target, ga.handled_by(author_name if target[0] == "group" else "",
+                                                        "公告已取消，没有发送。"), msg_id)
             return True
         if draft is None:
-            await self._ga_reply_owner(owner, "没有待确认的公告（可能已发送、取消或超时）。", msg_id)
+            await self._ga_reply(target, "没有待确认的公告（可能已发送、取消或超时）。", msg_id)
             return True
         if code != draft.code:
-            await self._ga_reply_owner(owner, f"确认码不对，公告没有发送。请回复「确认发送 {draft.code}」或「取消」。", msg_id)
+            await self._ga_reply(target, f"确认码不对，公告没有发送。请回复「确认发送 {draft.code}」或「取消」。", msg_id)
+            return True
+        if draft.author != author:
+            logger.info("[%s] Broadcast draft %s: confirm refused, not the author", self._log_tag, draft.code)
+            await self._ga_reply(target, f"只有起草人 {draft.author_name or '群主'} 能确认这条公告，公告没有发送。", msg_id)
             return True
         self._ga_draft = None
         reply = await self._ga_send_broadcast(cfg, draft)
-        await self._ga_reply_owner(owner, reply, msg_id)
+        await self._ga_reply(target, reply, msg_id)
         return True
 
     async def _ga_send_broadcast(self, cfg: ga.GroupAdminConfig, draft: ga.BroadcastDraft) -> str:
@@ -1078,10 +1190,68 @@ class GroupAdminQQAdapter(QQAdapter):
         return ga.format_broadcast_result(draft.at_all, results, quota_unsaved)
 
     async def _ga_reply_owner(self, owner: str, text: str, msg_id: str) -> None:
+        await self._ga_reply(("c2c", owner), text, msg_id)
+
+    async def _ga_reply(self, target: tuple, text: str, msg_id: str, keyboard=None) -> None:
+        """Passive reply to a command: *target* is ``("c2c", owner openid)`` or ``("group", admin group)``
+        (issue #62). Buttons are dropped (same text) when QQ refuses them."""
+        kind, openid = target
+        if kind == "group":
+            text = ga.for_admin_group(text)
+        sender = self._send_group_text if kind == "group" else self._send_c2c_text
+        if keyboard is not None:
+            try:
+                await sender(openid, text, reply_to=msg_id, keyboard=keyboard)
+                return
+            except Exception as exc:  # e.g. custom buttons not enabled for this bot
+                logger.warning("[%s] Reply with buttons failed (%s); sending without buttons", self._log_tag, exc)
         try:
-            await self._send_c2c_text(owner, text, reply_to=msg_id)
+            await sender(openid, text, reply_to=msg_id)
         except Exception as exc:
-            logger.warning("[%s] Could not reply to owner: %s", self._log_tag, exc)
+            logger.warning("[%s] Could not reply to %s: %s", self._log_tag,
+                           "the admin group" if kind == "group" else "owner", exc)
+
+    async def _ga_notify(self, text: str, keyboard=None, *, what: str) -> bool:
+        """An active notice for whoever handles the groups: the admin group when one is configured
+        (issue #62), else, or when that send fails, the owner's DM. Buttons are dropped (same text)
+        when QQ refuses them. True when the notice reached someone; failures are logged as *what*."""
+        cfg = self._ga_config()
+        targets = []
+        if cfg.admin_group:
+            targets.append(("group", cfg.admin_group, ga.for_admin_group(text)))
+        if cfg.owner_openid:
+            targets.append(("c2c", cfg.owner_openid, text))
+        for kind, target, body in targets:
+            sender = self._send_group_text if kind == "group" else self._send_c2c_text
+            if keyboard is not None:
+                try:
+                    await sender(target, body, keyboard=keyboard)
+                    return True
+                except Exception as exc:  # e.g. custom buttons not enabled for this bot
+                    logger.warning("[%s] %s with buttons failed (%s); sending plain text", self._log_tag, what, exc)
+            try:
+                await sender(target, body)
+                return True
+            except Exception as exc:
+                if kind == "group":
+                    logger.warning("[%s] %s to the admin group failed (%s); sending it to the owner instead",
+                                   self._log_tag, what, exc)
+                else:
+                    logger.warning("[%s] Could not send %s to the owner: %s", self._log_tag, what, exc)
+        if not targets:
+            logger.warning("[%s] %s not sent: no admin group or owner configured", self._log_tag, what)
+        return False
+
+    async def _ga_actor(self, group_openid: str, member_openid: str, author: Optional[dict] = None) -> str:
+        """How the admin group sees who clicked or sent a command: the nickname, else the openid prefix."""
+        name = ga.display_name(author) if author else ""
+        if not name and group_openid and member_openid:
+            name = self._ga_known_name(group_openid, member_openid) or await self._ga_nickname(group_openid,
+                                                                                                member_openid)
+        if name:
+            self._ga_remember_name(group_openid, member_openid, name)
+            return name
+        return f"（{member_openid[:8]}）" if member_openid else "（未知）"
 
     async def _on_interaction(self, d: Any) -> None:
         """Clicks on our review buttons are handled here; all others go to the bundled handler."""
@@ -1103,8 +1273,11 @@ class GroupAdminQQAdapter(QQAdapter):
         command = ga.parse_button_data(event.button_data)
         cfg = self._ga_config()
         operator = event.operator_openid
-        allowed = (command is not None and cfg.active and event.scene == "c2c" and bool(operator)
-                   and operator == cfg.owner_openid)
+        group_openid = str(event.group_openid or "")
+        in_admin_group = bool(event.scene == "group" and cfg.admin_group and group_openid == cfg.admin_group)
+        # The owner's DM, or anyone in the admin group (issue #62); never a customer group.
+        allowed = (command is not None and cfg.active and bool(operator)
+                   and ((event.scene == "c2c" and operator == cfg.owner_openid) or in_admin_group))
         # ACK first: the client shows an error if this takes more than ~3 s
         code = INTERACTION_OK if allowed else INTERACTION_NO_PERMISSION
         try:
@@ -1119,6 +1292,15 @@ class GroupAdminQQAdapter(QQAdapter):
         if not allowed:
             logger.warning("[%s] Review button click refused: scene=%s operator=%s data=%r",
                            self._log_tag, event.scene, operator, event.button_data)
+            return
+        if in_admin_group:
+            actor = await self._ga_actor(group_openid, operator)
+            logger.info("[%s] Admin group review button: %s %d by member=%s", self._log_tag, command.word,
+                        command.number, operator[:8])
+            reply = await self._ga_execute_owner_command(command, actor=actor,
+                                                         by=f"admin group member={operator[:8]}")
+            await self._ga_reply_to_click(group_openid, str(d.get("_ga_event_id") or ""),
+                                          ga.handled_by(actor, reply), chat_type="group")
             return
         logger.info("[%s] Owner review button: %s %d", self._log_tag, command.word, command.number)
         reply = await self._ga_execute_owner_command(command)
@@ -1184,20 +1366,50 @@ class GroupAdminQQAdapter(QQAdapter):
         ga.append_feedback(self._ga_feedback_path, {**row, "status": "escalated", "question": record["question"]})
         ticket = ga.format_ticket(record, await self._ga_group_label(record["group_openid"]),
                                   time.strftime("%m-%d %H:%M", time.localtime(now)))
-        try:
-            await self._send_c2c_text(cfg.owner_openid, ticket)
-            logger.info("[%s] Answer %s escalated to the owner", self._log_tag, qa_id)
-        except Exception as exc:
-            logger.warning("[%s] Could not send ticket for answer %s to the owner: %s", self._log_tag, qa_id, exc)
+        if await self._ga_notify(ticket, what=f"Ticket for answer {qa_id}"):
+            logger.info("[%s] Answer %s escalated to the %s", self._log_tag, qa_id,
+                        "admin group" if cfg.admin_group else "owner")
         await self._ga_reply_to_click(group_openid, event_id, ga.ESCALATED_REPLY, chat_type="group")
 
-    async def _ga_execute_owner_command(self, command: ga.OwnerCommand) -> str:
-        """Approve / decline pending request N, or act on removal N; returns the reply for the owner."""
+    @staticmethod
+    def _ga_command_kind(command: ga.OwnerCommand) -> str:
+        """Which numbering N belongs to: a join request, a removal, a recent leave or a blacklist entry."""
         if command.op in ga.KICK_OPS:
-            return await self._ga_execute_kick_command(command)
+            return "kick"
         if command.op in ga.BLACKLIST_OPS:
-            return await self._ga_execute_blacklist_command(command)
+            return command.op  # 拉黑 N: a recent leave; 移出黑名单 N: a blacklist entry
+        return "review"
+
+    async def _ga_execute_owner_command(self, command: ga.OwnerCommand, actor: str = "群主",
+                                        by: str = "owner") -> str:
+        """Approve / decline pending request N, or act on removal N; returns the reply for the owner.
+        With an admin group (issue #62), *actor* is remembered with N, so a second click on the same
+        notice says who did it. One command per N at a time (issue #62 review): a click on N while
+        another one for N still waits for QQ is answered "正在处理" and not run, so two people cannot
+        kick and ignore, or approve and decline, the same N at once. *by* names the actor in logs."""
+        key = (self._ga_command_kind(command), command.number)
+        busy = self._ga_inflight.get(key)
+        if busy is not None:
+            logger.info("[%s] %s %d refused (%s): %s #%d is still being handled", self._log_tag, command.word,
+                        command.number, by, key[0], command.number)
+            return ga.format_in_progress(command.number, busy)
+        self._ga_inflight[key] = actor
+        try:
+            return await self._ga_run_one_command(command, actor, by)
+        finally:
+            self._ga_inflight.pop(key, None)
+
+    async def _ga_run_one_command(self, command: ga.OwnerCommand, actor: str, by: str) -> str:
+        if command.op in ga.KICK_OPS:
+            reply = await self._ga_execute_kick_command(command, by)
+            if self._ga_kicks.get(command.number) is None:
+                self._ga_note_handled("kick", command, actor, reply)
+            return reply
+        if command.op in ga.BLACKLIST_OPS:
+            return await self._ga_execute_blacklist_command(command, by)
         entry = self._ga_pending.get(command.number)
+        if entry is None and ("review", command.number) in self._ga_handled:
+            return ga.format_already_handled(command.number, self._ga_handled[("review", command.number)], "review")
         ban_number = (self._ga_blacklist.find(str(entry.get("member_openid") or ""))
                       if entry is not None and command.op == "approve" else None)
         if entry is None:
@@ -1219,21 +1431,42 @@ class GroupAdminQQAdapter(QQAdapter):
                 reply = f"{command.word} {command.number} 失败：{exc}"
             else:
                 self._ga_pending.pop(command.number)
-                logger.info("[%s] Join request #%d %s by owner", self._log_tag, command.number, command.op)
+                logger.info("[%s] Join request #%d %s by %s", self._log_tag, command.number, command.op, by)
                 reply = f"已{command.word} {command.number}：{who}"
+                self._ga_remember_handled(("review", command.number), actor, f"已{command.word}")
         return reply
 
-    async def _ga_execute_kick_command(self, command: ga.OwnerCommand) -> str:
+    _GA_HANDLED_MAX = 500
+
+    def _ga_note_handled(self, kind: str, command: ga.OwnerCommand, actor: str, reply: str) -> None:
+        """Remember who closed removal N, unless it was not there in the first place or was the owner."""
+        key = (kind, command.number)
+        if key in self._ga_handled or reply.startswith(("没有编号", "编号")):
+            return
+        self._ga_remember_handled(key, actor, {"kick": "已踢出", "ban": "已踢出并拉黑",
+                                               "ignore": "已忽略"}.get(command.op, "已处理"))
+
+    def _ga_remember_handled(self, key: tuple, actor: str, word: str) -> None:
+        if not self._ga_config().admin_group:
+            return  # only the owner acts: keep the old "（可能已处理）" reply
+        self._ga_handled.pop(key, None)
+        self._ga_handled[key] = {"actor": actor, "word": word}
+        while len(self._ga_handled) > self._GA_HANDLED_MAX:
+            self._ga_handled.pop(next(iter(self._ga_handled)))
+
+    async def _ga_execute_kick_command(self, command: ga.OwnerCommand, by: str = "owner") -> str:
         """踢出 / 踢出拉黑 / 忽略 removal N (issue #7). A failed kick keeps N so the owner can retry; a
         kick that worked closes N even when blacklisting then fails. Never removes the owner."""
         number = command.number
         entry = self._ga_kicks.get(number)
+        if entry is None and ("kick", number) in self._ga_handled:
+            return ga.format_already_handled(number, self._ga_handled[("kick", number)], "kick")
         if entry is None:
             return f"没有编号 {number} 的待处理成员（可能已处理）。"
         who = ga.who(entry)
         if command.op == "ignore":
             self._ga_kicks.pop(number)
-            logger.info("[%s] Removal #%d ignored by owner", self._log_tag, number)
+            logger.info("[%s] Removal #%d ignored by %s", self._log_tag, number, by)
             return f"已忽略 {number}：{who}，不踢出。"
         group_openid = str(entry.get("group_openid") or "")
         member_openid = str(entry.get("member_openid") or "")
@@ -1248,8 +1481,8 @@ class GroupAdminQQAdapter(QQAdapter):
                            self._log_tag, number, command.op, member_openid, exc)
             return f"踢出 {number} 失败：{ga.explain_kick_error(exc)}"
         self._ga_kicks.pop(number)
-        logger.info("[%s] Removal #%d: member_openid=%s removed by owner", self._log_tag, number, member_openid)
-        banned = self._ga_ban(entry, command.op)  # kicked by the owner: on the bot's blacklist (issue #66)
+        logger.info("[%s] Removal #%d: member_openid=%s removed by %s", self._log_tag, number, member_openid, by)
+        banned = self._ga_ban(entry, command.op)  # kicked by the team: on the bot's blacklist (issue #66)
         bot_note = f"已加入机器人黑名单（编号 {banned[0]}），再申请入群会被自动拒绝。" if banned else ""
         if command.op != "ban":
             return f"已踢出 {number}：{who}。{bot_note}"
@@ -1418,15 +1651,9 @@ class GroupAdminQQAdapter(QQAdapter):
             ga.append_feedback(self._ga_feedback_path, {**row, "status": "wakeup_escalated",
                                                         "question": record.get("question")})
             ticket = ga.format_wakeup_ticket(record, await self._ga_user_name(openid), openid)
-            try:
-                if not cfg.owner_openid:
-                    raise RuntimeError("no owner_openid configured")
-                await self._send_c2c_text(cfg.owner_openid, ticket)
-                logger.info("[%s] Wakeup follow-up %s: not resolved, ticket sent to the owner", self._log_tag,
-                            record.get("id"))
-            except Exception as exc:
-                logger.warning("[%s] Could not send wakeup ticket %s to the owner: %s", self._log_tag,
-                               record.get("id"), exc)
+            if await self._ga_notify(ticket, what=f"Wakeup ticket {record.get('id')}"):
+                logger.info("[%s] Wakeup follow-up %s: not resolved, ticket sent to the %s", self._log_tag,
+                            record.get("id"), "admin group" if cfg.admin_group else "owner")
             reply = ga.WAKEUP_HUMAN_REPLY
         if event_id or not msg_id:
             await self._ga_reply_to_click(openid, event_id, reply)
