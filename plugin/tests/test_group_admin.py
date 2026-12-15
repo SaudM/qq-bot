@@ -3708,3 +3708,113 @@ def test_without_admin_group_a_second_click_keeps_the_old_reply():
         _click(env, "ga:approve:1")
         _click(env, "ga:decline:1")
         assert _last_reply(env) == "没有编号 1 的待审批申请（可能已处理）。"
+
+
+# ── Model failure replies (issue #80) ──
+
+# Hermes 0.22.4 failure copies, as they reached customer groups (fake provider detail).
+FAIL_NONRETRYABLE = ("custom rejected this request as malformed, so the model didn't answer. Start a clean session "
+                     "with /new or switch models with /model; if it keeps happening, run `hermes doctor`.\n\n"
+                     "Provider said: HTTP 400: Upstream rejected the request as invalid.")
+FAIL_BILLING = ("Billing or credits exhausted: HTTP 403: {'balance': -0.12, 'code': 'INSUFFICIENT_BALANCE'}\n\n"
+                "Custom reported that billing, credits, or account entitlement is exhausted for deepseek-flash.\n"
+                "Add credits or update billing with that provider, then retry.\n"
+                "You can switch providers temporarily with /model <model> --provider <provider>.")
+FAIL_GATEWAY_ZH = "⚠️ 出了点问题，我无法完成这条回复。使用 /retry 重试，或用 /new 开始新对话。技术细节见网关日志（`hermes logs`）。"
+
+
+def test_failure_detail_recognises_hermes_failure_copies():
+    assert ga.failure_detail(FAIL_NONRETRYABLE) == "HTTP 400: Upstream rejected the request as invalid."
+    assert ga.failure_detail(FAIL_BILLING).startswith("HTTP 403:")
+    assert ga.failure_detail(FAIL_GATEWAY_ZH) == ""
+    for answer in ("先注册账号。", "⚠️ 注意：Base URL 末尾不要加 /v1", "报错 Details: 看日志", "用 /model 切换模型就行",
+                   "步骤如下\n\n1. 打开设置"):
+        assert ga.failure_detail(answer) is None, answer
+
+
+def test_failure_detail_matches_what_this_hermes_writes():
+    """Builds the copies with Hermes' own functions, so a Hermes upgrade that changes them fails here."""
+    copy = pytest.importorskip("agent.turn_failure_copy")
+    loop = pytest.importorskip("agent.conversation_loop")
+    from agent.error_classifier import FailoverReason
+
+    class Classified:
+        reason, is_auth, retryable = FailoverReason.format_error, False, False
+
+    samples = [copy.nonretryable_copy(Classified, provider="custom", model="m", summary="HTTP 400: bad"),
+               copy.exhausted_copy("billing", label="custom", attempts=3, summary="HTTP 403: no credit"),
+               copy.content_policy_copy(label="custom", summary="HTTP 400: blocked")]
+    for unverified in (False, True):
+        samples.append(loop._billing_terminal_label("HTTP 403: no credit", unverified) + "\n\n" +
+                       loop._billing_or_entitlement_message(capability="model access", provider="custom",
+                                                            base_url="https://x.invalid", model="m",
+                                                            unverified=unverified))
+    for text in samples:
+        assert ga.failure_detail(text), text
+
+
+def _final_event(env, question, answer, *, media_types=(), chat=GROUP, chat_type="group"):
+    async def base_final(self, event, session_key, text_content, metadata, *, reply_to, is_ephemeral_response=False):
+        return await self.send(event.source, text_content, reply_to=reply_to, metadata=metadata), self
+
+    original = gaa.QQAdapter.send_final_ledgered
+    gaa.QQAdapter.send_final_ledgered = base_final
+    env.adapter._chat_type_map[chat] = chat_type
+    try:
+        from gateway.platforms.base import MessageEvent
+
+        async def connected():
+            return True
+
+        env.adapter._ensure_connected = connected
+        event = MessageEvent(text=question, source=chat, media_types=list(media_types))
+        asyncio.run(env.adapter.send_final_ledgered(event, "sk", answer, {}, reply_to="m1"))
+    finally:
+        gaa.QQAdapter.send_final_ledgered = original
+
+
+def test_failed_turn_in_a_group_gets_a_chinese_reply_and_the_owner_is_told(caplog):
+    with tmpdir() as t:
+        env = _buttons_env(t, extra=FOLLOWUPS_YAML)
+        with caplog.at_level(logging.WARNING):
+            _final_event(env, "怎么开通", FAIL_BILLING)
+        assert env.group_sends == [(GROUP, ga.FAILURE_REPLY_GROUP, "m1")] and env.group_keyboards == [None]
+        assert "Model failure reply replaced for group" in caplog.text and "HTTP 403" in caplog.text
+        [(owner, notice, _)] = env.c2c
+        assert owner == OWNER and "余额或额度不足" in notice and "测试群" in notice and "充值" in notice
+        assert env.adapter._ga_chat.recent(GROUP, 10, time.time()) == []  # not remembered as the bot's words
+        _final_event(env, "怎么开通", FAIL_BILLING)  # same kind within 30 minutes: no second notice
+        assert len(env.c2c) == 1 and len(env.group_sends) == 2
+        _final_event(env, "怎么开通", FAIL_NONRETRYABLE)  # another kind: told again
+        assert len(env.c2c) == 2 and "模型服务报错" in env.c2c[-1][1]
+
+
+def test_failed_turn_with_an_image_asks_for_the_text():
+    with tmpdir() as t:
+        env = _buttons_env(t)
+        _final_event(env, "看下这个报错", FAIL_NONRETRYABLE, media_types=["image/png"])
+        assert env.group_sends[-1][1] == ga.FAILURE_REPLY_IMAGE_GROUP
+        assert "带图的提问处理失败" in env.c2c[-1][1]
+
+
+def test_failed_turn_in_a_private_chat():
+    with tmpdir() as t:
+        env = _buttons_env(t)
+        _final_event(env, "你好", FAIL_GATEWAY_ZH, chat=MEMBER, chat_type="c2c")
+        assert env.c2c[0] == (MEMBER, ga.FAILURE_REPLY_C2C, "m1")
+        assert "私聊（openid 前 8 位" in env.c2c[1][1] and env.c2c[1][0] == OWNER
+
+
+def test_failure_notice_goes_to_the_admin_group_when_configured():
+    with tmpdir() as t:
+        env = Env(Path(t), admin_group=ADMIN)
+        _final_event(env, "怎么开通", FAIL_NONRETRYABLE)
+        assert [g for g, text, _ in env.group_sends if "模型调用失败" in text] == [ADMIN]
+        assert env.c2c == []
+
+
+def test_ordinary_answers_are_untouched():
+    with tmpdir() as t:
+        env = _buttons_env(t)
+        _final_event(env, "怎么开通", "⚠️ 注意：先注册账号。")
+        assert env.group_sends[-1][1] == "⚠️ 注意：先注册账号。" and env.c2c == []

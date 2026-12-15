@@ -119,6 +119,7 @@ class GroupAdminQQAdapter(QQAdapter):
         self._ga_draft: Optional[ga.BroadcastDraft] = None  # the owner's broadcast waiting for 确认发送
         # ("review" | "kick", N) -> {"actor", "word"}: who closed N, for "已由 … 处理" (issue #62). Memory only.
         self._ga_handled: dict = {}
+        self._ga_failure_noticed: dict = {}  # failure kind -> monotonic time of the last notice (issue #80)
         # (kind, N) -> actor while a command on N runs: one command per N at a time (issue #62 review)
         self._ga_inflight: dict = {}
         self._ga_author_fields_logged = False
@@ -481,7 +482,12 @@ class GroupAdminQQAdapter(QQAdapter):
         """Final agent answers only: pick "猜你想问" prompts (issue #9) and hand them to ``send``
         through *metadata*. Slash-command replies (the question starts with "/"), ephemeral
         replies, and everything sent outside this path (review notices, welcome, system notices)
-        get none. The answer text itself is never changed."""
+        get none. The answer text itself is never changed, except that a Hermes failure reply is
+        swapped for a short Chinese one (issue #80, ``_ga_send_failure_reply``)."""
+        detail = ga.failure_detail(text_content) if text_content else None
+        if detail is not None:
+            return await self._ga_send_failure_reply(event, session_key, text_content, detail, metadata,
+                                                     reply_to, is_ephemeral_response)
         source = getattr(event, "source", None)
         if getattr(source, "chat_type", "") == "group" and text_content:
             self._ga_chat.record(str(source.chat_id), BOT_SPEAKER, kb.neutralize_tags(text_content), time.time())
@@ -500,6 +506,36 @@ class GroupAdminQQAdapter(QQAdapter):
             logger.exception("[%s] Feedback buttons failed; sending the answer without them", self._log_tag)
         return await super().send_final_ledgered(event, session_key, text_content, metadata, reply_to=reply_to,
                                                  is_ephemeral_response=is_ephemeral_response)
+
+    async def _ga_send_failure_reply(self, event, session_key, failure_text: str, detail: str, metadata,
+                                     reply_to, is_ephemeral_response):
+        """A failed turn (issue #80): the customer gets a short Chinese reply, the failure copy goes to
+        the log only (secrets masked), and the owner (or the admin group) hears about it, once per kind
+        per ``FAILURE_NOTICE_SECONDS``. Not remembered as chat context; no buttons."""
+        source = getattr(event, "source", None)
+        chat_id = str(getattr(source, "chat_id", source) or "")
+        group = getattr(source, "chat_type", "") == "group" or self._guess_chat_type(chat_id) == "group"
+        image = any(str(t or "").startswith("image") for t in getattr(event, "media_types", None) or [])
+        logger.warning("[%s] Model failure reply replaced for %s=%s%s: %s", self._log_tag,
+                       "group" if group else "c2c", chat_id[:8], " (question had an image)" if image else "",
+                       ga.excerpt(detail or failure_text, 300))
+        result = await super().send_final_ledgered(event, session_key, ga.failure_reply(group=group, image=image),
+                                                   metadata, reply_to=reply_to,
+                                                   is_ephemeral_response=is_ephemeral_response)
+        try:
+            await self._ga_failure_notice(ga.failure_kind(detail, failure_text, image), chat_id, group, detail)
+        except Exception:
+            logger.exception("[%s] Model failure notice failed", self._log_tag)
+        return result
+
+    async def _ga_failure_notice(self, kind: str, chat_id: str, group: bool, detail: str) -> None:
+        now = time.monotonic()
+        last = self._ga_failure_noticed.get(kind)
+        if last is not None and now - last < ga.FAILURE_NOTICE_SECONDS:
+            return
+        self._ga_failure_noticed[kind] = now
+        where = await self._ga_group_label(chat_id) if group else f"私聊（openid 前 8 位 {chat_id[:8]}）"
+        await self._ga_notify(ga.format_failure_notice(kind, where, detail), what="Model failure notice")
 
     def _ga_feedback_for(self, event, answer: str, ephemeral: bool) -> Optional[tuple]:
         """``(qa_id, allowed openids)`` for a final answer to a group question (issue #5), else None.
