@@ -802,13 +802,18 @@ def display_name(obj: Any) -> str:
 
 
 _MARKUP_ESCAPES = str.maketrans({"<": "＜", ">": "＞", "[": "［", "]": "］"})
+# A dot before a letter, as in a host name ("phish.example", "www.x.com"); "1.52.0" keeps its dots.
+_HOST_DOT_RE = re.compile(r"(?<=[A-Za-z0-9])\.(?=[A-Za-z])")
 
 
 def escape_markup(text: Any) -> str:
     """Text someone outside the team wrote (a verify message, an answer, a ticket's question), safe in
     a Markdown notice (issue #62 review): ``< > [ ]`` become full-width, so ``<qqbot-at-everyone />``
-    cannot @ everyone in the admin group and ``[text](url)`` cannot form a link. Still readable."""
-    return str(text or "").translate(_MARKUP_ESCAPES)
+    cannot @ everyone in the admin group and ``[text](url)`` cannot form a link; and, as in
+    ``clean_name``, a bare web address loses its scheme and its host dots become "·" because QQ turns
+    bare addresses into clickable links. Still readable."""
+    text = str(text or "").translate(_MARKUP_ESCAPES)
+    return _HOST_DOT_RE.sub("·", _NAME_SCHEME_RE.sub("", text))
 
 
 def who(entry: dict) -> str:

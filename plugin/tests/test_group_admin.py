@@ -3527,9 +3527,20 @@ def test_applicant_text_is_escaped_in_the_admin_group_notice():
 def test_ticket_and_wakeup_ticket_escape_what_users_wrote():
     ticket = ga.format_ticket({"username": "小明", "question": HOSTILE, "answer": "[官网](https://x.invalid)"},
                               "测试群", "12-14 10:00")
-    assert _no_markup(ticket) and "机器人的回答：［官网］(https" in ticket  # square brackets only
+    assert _no_markup(ticket) and "机器人的回答：［官网］(x·invalid)" in ticket  # brackets and the address defused
     wakeup = ga.format_wakeup_ticket({"question": HOSTILE, "asked": 0}, "小明", MEMBER)
     assert _no_markup(wakeup)
+
+
+def test_bare_web_addresses_in_applicant_text_are_not_clickable():
+    # QQ turns bare addresses into links (see clean_name): an applicant's "订单详情 https://..." must not
+    # become a working link in the admin group's review notice (issue #62 review).
+    for raw, shown in (("订单详情 https://phish.example/sub2_x", "订单详情 phish·example/sub2_x"),
+                       ("看 www.evil.top 领", "看 www·evil·top 领"), ("HTTP://A.B.cn", "A·B·cn")):
+        assert ga.escape_markup(raw) == shown, raw
+    assert ga.escape_markup("版本 1.52.0，报错 429") == "版本 1.52.0，报错 429"  # numbers keep their dots
+    text = ga.format_owner_notice(1, {"username": "小明", "verify_message": "订单 https://phish.example/a"}, "测试群")
+    assert "://" not in text and "phish.example" not in text and "phish·example/a" in text
 
 
 def test_inviter_openid_shows_only_8_characters():
