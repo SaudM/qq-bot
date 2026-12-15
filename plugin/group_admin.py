@@ -1510,6 +1510,14 @@ def format_ticket_expired(number: int, entry: dict, group_label: str) -> str:
 
 
 TICKET_REWRITE_FAILED = "没改写成功，请稍后再试，或者直接到群里回复。"
+ROLE_MEMORY_SECONDS = 3600  # a role seen in someone's message stands in for a click's missing one
+
+
+def format_click_role_unknown(command: TicketCommand) -> str:
+    """A click from someone whose role the bot has not seen lately: a text command carries the role."""
+    word = "发送" if command.op == "send" else "重说"
+    return (f"按钮里没有你在负责人群的身份，这次没有执行（{TICKET_REPLY_WHAT}只有负责人群的群主和管理员能用）。"
+            f"请 @我 发：{word} {command.number}")
 
 
 class QQApiError(RuntimeError):

@@ -4021,16 +4021,38 @@ def test_plain_members_may_not_answer_tickets():
         assert any("代答只有负责人群的群主和管理员能用" in body["markdown"]["content"] for _, body in env.posts)
 
 
-def test_click_with_unknown_role_is_refused_with_a_text_command_hint():
+def test_click_uses_the_role_from_the_clickers_last_message():
+    """QQ refuses the member API to this bot (40x "应用无接口访问权限", local test 2026-12-15) and a click
+    carries no role: the role from the clicker's last message in the admin group stands in."""
     with tmpdir() as t:
         env = _ticket_env(t, roles={})
+        api = env.adapter._api_request
+        lookups = []
+
+        async def api_request(method, path, body=None, timeout=None):
+            if "/members/" in path:
+                lookups.append(path)
+                raise RuntimeError("QQ Bot API error [400] 应用无接口访问权限")
+            return await api(method, path, body, timeout)
+
+        env.adapter._api_request = api_request
         number, _ = _open_ticket(env)
         _admin_say(env, f"回复 {number} 先充值", role="admin")
         _admin_click(env, ga.ticket_data("send", number), operator=TEAM_A)
-        assert _to_customers(env) == []
-        assert any(f"@我 发：发送 {number}" in body["markdown"]["content"] for _, body in env.posts)
-        _admin_say(env, f"发送 {number}", role="admin")  # the text command carries the role
+        assert len(_to_customers(env)) == 1 and lookups == []
+        other, _ = _open_ticket(env, msg_id="QMSG2")
+        _admin_say(env, f"回复 {other} 先充值", role="admin")
+        _admin_say(env, ga.SELF_CHECK_COMMAND, member=TEAM_B, role="member")
+        _admin_click(env, ga.ticket_data("send", other), operator=TEAM_B)  # a plain member: refused
         assert len(_to_customers(env)) == 1
+        assert any("代答只有负责人群的群主和管理员能用（你现在是普通成员）" in body["markdown"]["content"]
+                   for _, body in env.posts)
+        env.adapter._ga_roles.clear()  # restarted, or not seen for an hour: the lookup fails
+        _admin_click(env, ga.ticket_data("send", other), operator=TEAM_A)
+        assert len(_to_customers(env)) == 1 and len(lookups) == 1
+        assert any(f"请 @我 发：发送 {other}" in body["markdown"]["content"] for _, body in env.posts)
+        _admin_say(env, f"发送 {other}", role="admin")  # the text command carries the role
+        assert len(_to_customers(env)) == 2
 
 
 def test_quoting_the_ticket_answers_it_and_quoting_the_draft_redoes_it():

@@ -107,6 +107,9 @@ class GroupAdminQQAdapter(QQAdapter):
         self._ga_support = ga.SupportStore()
         self._ga_tickets = ga.TicketStore(Path(ga_pending_path or default_pending).parent / ga.TICKETS_FILENAME)
         self._ga_ticket_busy: set = set()  # ticket numbers being drafted or sent: one at a time (issue #83)
+        # (admin group, member) -> (member_role, monotonic time) from their last message: a button click
+        # carries no role, and the member API may be closed to the bot (issue #83). Memory only.
+        self._ga_roles: dict = {}
         self._ga_feedback_path = Path(ga_pending_path or default_pending).parent / ga.FEEDBACK_FILENAME
         self._ga_at_all = ga.AtAllQuota(Path(ga_pending_path or default_pending).parent / ga.BROADCAST_FILENAME)
         self._ga_self_check_store = ga.SelfCheckStore(
@@ -243,6 +246,7 @@ class GroupAdminQQAdapter(QQAdapter):
             # issue #62: in "获取群内全部消息" mode QQ sends only this event, @-messages included; take the
             # ones that @ the bot as commands, ignore the team's chat
             content = kb.neutralize_tags(d.get("content")).strip()
+            self._ga_remember_role(group_openid, member, author)  # for button clicks (issue #83)
             if not author.get("bot") and (await self._ga_mentions(d, group_openid, content))[0]:
                 await self._ga_admin_group_message(cfg, group_openid, msg_id, content, author, ga.quoted_text(d))
             return
@@ -1042,6 +1046,7 @@ class GroupAdminQQAdapter(QQAdapter):
             self._ga_author_fields_logged = True
             logger.info("[%s] Admin group message author fields=%s", self._log_tag, sorted(author))
         member = str(author.get("member_openid") or "")
+        self._ga_remember_role(group_openid, member, author)  # for button clicks (issue #83)
         text = self._ga_strip_mentions(content)
         target = ("group", group_openid)
         actor = await self._ga_actor(group_openid, member, author)
@@ -1092,7 +1097,11 @@ class GroupAdminQQAdapter(QQAdapter):
         checked 2026-12-14), else from ``GET /v2/groups/{group}/members/{member}``; "" when neither says."""
         role = str(author.get("member_role") or "")
         if role or not member_openid:
+            self._ga_remember_role(group_openid, member_openid, author)
             return role
+        seen = self._ga_roles.get((group_openid, member_openid))
+        if seen is not None and time.monotonic() - seen[1] <= ga.ROLE_MEMORY_SECONDS:
+            return seen[0]
         try:
             data = await self._api_request(
                 "GET", f"/v2/groups/{quote(group_openid, safe='')}/members/{quote(member_openid, safe='')}")
@@ -1101,6 +1110,11 @@ class GroupAdminQQAdapter(QQAdapter):
             return ""
         data = data if isinstance(data, dict) else {}
         return str(data.get("member_role") or data.get("role") or "")
+
+    def _ga_remember_role(self, group_openid: str, member_openid: str, author: dict) -> None:
+        role = str((author or {}).get("member_role") or "")
+        if group_openid and member_openid and role:
+            self._ga_roles[(group_openid, member_openid)] = (role, time.monotonic())
 
     async def _ga_manager_ok(self, group_openid: str, member_openid: str, author: dict, what: str,
                              target: tuple, msg_id: str) -> bool:
@@ -1513,9 +1527,8 @@ class GroupAdminQQAdapter(QQAdapter):
             if role not in ga.ADMIN_GROUP_MANAGER_ROLES:
                 logger.info("[%s] Admin group %s refused: member=%s role=%s", self._log_tag, ga.TICKET_REPLY_WHAT,
                             operator[:8], role or "unknown")
-                await respond(ga.format_manager_only(ga.TICKET_REPLY_WHAT, role)
-                              + (f"查不到身份时可以 @我 发：{'发送' if command.op == 'send' else '重说'} {command.number}"
-                                 if not role else ""))
+                await respond(ga.format_manager_only(ga.TICKET_REPLY_WHAT, role) if role else
+                              ga.format_click_role_unknown(command))
                 return
             actor = await self._ga_actor(group_openid, operator)
         logger.info("[%s] Ticket button: %s %d by %s", self._log_tag, command.op, command.number,
