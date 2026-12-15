@@ -3733,7 +3733,7 @@ def test_failure_detail_recognises_hermes_failure_copies():
     assert ga.failure_detail(FAIL_GATEWAY_ZH) == ""
     assert ga.failure_detail(FAIL_WITH_TURN_NOTICE).startswith("HTTP 404: 模型")
     for answer in ("先注册账号。", "⚠️ 注意：Base URL 末尾不要加 /v1", "报错 Details: 看日志", "用 /model 切换模型就行",
-                   "步骤如下\n\n1. 打开设置"):
+                   "步骤如下\n\n1. 打开设置", "⚠️ 注意：Codex 里输入 /new 会开一个新会话，之前的上下文就没了"):
         assert ga.failure_detail(answer) is None, answer
 
 

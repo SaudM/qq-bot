@@ -751,7 +751,9 @@ _FAILURE_DETAIL_RE = re.compile(r"\n[ \t]*\n[ \t]*(?:Provider said|Details):[ \t
 # The gateway's own short failure replies (locales gateway.errors.*): a warning sign, then advice only an
 # operator can follow. Both are needed, so an answer that merely starts with ⚠️ is left alone.
 _HERMES_NOTICE_PREFIXES = ("⚠️", "⏱️")
-_HERMES_NOTICE_MARKERS = ("/retry", "hermes", "/compress", "/new", "state.db")
+# No "/new": a normal answer may open with ⚠️ and mention Codex's /new; every Hermes notice that says /new
+# also says /retry, /compress or hermes (checked against locales/en.yaml and zh.yaml gateway.errors).
+_HERMES_NOTICE_MARKERS = ("/retry", "hermes", "/compress", "state.db")
 # Billing walls have no "Provider said:" line: the detail follows this first-line label
 # (agent/conversation_loop.py _billing_terminal_label).
 _BILLING_LABEL_RE = re.compile(
