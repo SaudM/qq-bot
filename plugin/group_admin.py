@@ -734,6 +734,37 @@ def append_feedback(path: Path, row: dict) -> None:
         logger.warning("QQ group admin: could not write feedback to %s: %s", path, exc)
 
 
+# ── Who a group message @s ──
+
+AT_ALL_TOKEN = "<@all>"  # how QQ writes @全体成员 in content (checked 2026-12-15)
+
+
+def _is_at_all(mention: dict) -> bool:
+    return str(mention.get("scope") or "") == "all"
+
+
+def mentions_everyone(mentions, content: str = "") -> bool:
+    """The message @s 全体成员: a mention with ``scope == "all"`` (QQ also sets ``is_you`` on it, checked
+    2026-12-15) or ``<@all>`` in the text."""
+    return any(_is_at_all(m) for m in mentions or []) or AT_ALL_TOKEN in str(content or "")
+
+
+def mention_targets(mentions, content: str, bot_id: str) -> tuple:
+    """``(addressed, to_others)``: does the message @ the bot, does it @ someone else. @全体成员 counts
+    as someone else, not as the bot, even though QQ marks it ``is_you``: a group announcement is not a
+    question (issue: the bot answered every @全体 notice). Only an explicit @ of the bot addresses it."""
+    to_bot, others = 0, 0
+    for m in mentions or []:
+        if _is_at_all(m):
+            others += 1
+        elif m.get("is_you") or (bot_id and m.get("member_openid") == bot_id) or (m.get("bot") and not bot_id):
+            to_bot += 1
+        else:
+            others += 1
+    addressed = bool(to_bot) or bool(bot_id and f"<@{bot_id}>" in str(content or ""))
+    return addressed, bool(others) or AT_ALL_TOKEN in str(content or "")
+
+
 # ── Display names (issue #11) ──
 
 NAME_MAX = 24

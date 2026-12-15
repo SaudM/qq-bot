@@ -1444,6 +1444,63 @@ def test_full_mode_window_closes_on_mentioning_someone_else_or_timeout():
         assert len(env.ingested) == 2
 
 
+# What QQ sends for @全体成员 in "获取群内全部消息" mode (checked 2026-12-15): is_you is set on it.
+AT_ALL = {"is_you": True, "scope": "all", "username": "全体成员"}
+
+
+def _full_raw(env, member, content, mentions, name="小红"):
+    d = {"id": f"m-{time.monotonic_ns()}", "group_openid": GROUP, "content": content,
+         "author": {"member_openid": member, "username": name}, "timestamp": "", "mentions": mentions}
+    asyncio.run(env.adapter._ga_on_full_group_message(d))
+
+
+def test_full_mode_at_all_announcement_is_not_answered():
+    with tmpdir() as t:
+        env = _chat_env(t)
+        _full_raw(env, ALICE, "<@all> 新模型上线了", [AT_ALL], name="群主")
+        assert env.ingested == []
+        assert not env.adapter._ga_chat.in_window(GROUP, ALICE, time.time())
+        _full(env, BOB, "收到", name="小黑")
+        _full(env, BOB, "<@BOT0PENID0000000000000000000001> 新模型叫什么", mentions=[BOT], name="小黑")
+        assert "群主：新模型上线了" in env.ingested[0][1]  # the announcement stays as context
+
+
+def test_full_mode_at_all_closes_the_senders_window_and_at_all_plus_bot_is_answered():
+    with tmpdir() as t:
+        env = _chat_env(t)
+        _full(env, ALICE, "在吗", mentions=[BOT])
+        _full_raw(env, ALICE, "<@all> 今晚维护", [AT_ALL])  # inside her window: still not a question
+        assert len(env.ingested) == 1
+        _full(env, ALICE, "算了")  # @全体 closed her window like any other @
+        assert len(env.ingested) == 1
+        _full_raw(env, ALICE, "<@all> <@BOT0PENID0000000000000000000001> 你也说一下",
+                  [AT_ALL, {"member_openid": BOT, "bot": True}])
+        assert len(env.ingested) == 2
+
+
+def test_at_message_event_with_at_all_only_is_ignored():
+    with tmpdir() as t:
+        env = _chat_env(t)
+        asyncio.run(env.adapter._handle_group_message(
+            {"id": "a9", "group_openid": GROUP, "mentions": [AT_ALL]}, "a9", "<@all> 新模型上线了",
+            {"member_openid": ALICE}, ""))
+        asyncio.run(env.adapter._handle_group_message(
+            {"id": "a10", "group_openid": GROUP}, "a10", "<@all> 没有 mentions 字段也认", {"member_openid": ALICE}, ""))
+        assert env.ingested == []
+        asyncio.run(env.adapter._handle_group_message(
+            {"id": "a11", "group_openid": GROUP, "mentions": [AT_ALL, {"member_openid": BOT, "bot": True}]}, "a11",
+            "<@all> <@BOT0PENID0000000000000000000001> 你也说一下", {"member_openid": ALICE}, ""))
+        assert len(env.ingested) == 1
+
+
+def test_mention_targets():
+    assert ga.mention_targets([AT_ALL], "<@all> x", BOT) == (False, True)
+    assert ga.mention_targets([{"member_openid": BOT}], "x", BOT) == (True, False)
+    assert ga.mention_targets([{"is_you": True}], "x", "") == (True, False)
+    assert ga.mention_targets([], "<@all> x", BOT) == (False, True)
+    assert ga.mentions_everyone([AT_ALL]) and not ga.mentions_everyone([{"is_you": True}], "x")
+
+
 def test_full_mode_ignores_bots_other_groups_and_duplicates():
     with tmpdir() as t:
         env = _chat_env(t)
