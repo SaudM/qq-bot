@@ -561,6 +561,7 @@ class GroupAdminQQAdapter(QQAdapter):
 
     async def send(self, chat_id: str, content: str, reply_to: Optional[str] = None,
                    metadata: Optional[dict[str, Any]] = None):
+        content = self._ga_mask_outgoing(chat_id, content)  # before chunking: a key on a chunk edge too
         meta = metadata if isinstance(metadata, dict) else {}
         prompts, feedback = meta.get(self._GA_FOLLOWUPS_KEY), meta.get(self._GA_FEEDBACK_KEY)
         rows = (ga.followup_keyboard(prompts).get("content", {}).get("rows", []) if prompts else [])
@@ -587,6 +588,20 @@ class GroupAdminQQAdapter(QQAdapter):
                            self._log_tag, chat_id, exc)
         return await self._send_chunk(chat_id, chunks[-1], reply_to)
 
+    def _ga_mask_outgoing(self, chat_id: str, content: Any) -> Any:
+        """Mask API keys (``sk-...``) in every text the bot sends (issue #52). Inbound text is
+        masked in ``_ingest`` (#23), but Hermes adds the description of a user's screenshot after
+        that, so a key in a screenshot can reach the model and be repeated in its answer. Logs only
+        how many were masked."""
+        if not isinstance(content, str) or "sk-" not in content:
+            return content
+        masked = ga.count_secrets(content)
+        if not masked:
+            return content
+        logger.info("[%s] Masked %d API key(s) in an outgoing message%s", self._log_tag, masked,
+                    f" to {chat_id}" if chat_id else "")
+        return ga.redact_secrets(content)
+
     # ── Event handlers ──
 
     # ── Quote the question in passive replies (issue #11) ──
@@ -600,7 +615,7 @@ class GroupAdminQQAdapter(QQAdapter):
         API docs describe: checked by hand (issue #43), the quote shows above the answer in group and
         private chats on Mac QQ (2026-12-08) and iOS QQ (2026-12-09). If it stops showing, switch to
         the msg_idx from the event's ``message_scene.ext`` (plan in #43)."""
-        body = super()._build_text_body(content, reply_to)
+        body = super()._build_text_body(self._ga_mask_outgoing("", content), reply_to)
         if reply_to and self._ga_quote_ok and "message_reference" not in body:
             body["message_reference"] = {"message_id": reply_to, "ignore_get_message_error": True}
         return body

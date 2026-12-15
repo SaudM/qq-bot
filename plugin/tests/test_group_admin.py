@@ -1360,6 +1360,68 @@ def test_redact_event_counts_and_copies():
     assert d["content"] == f"{KEY} {KEY}" and d["msg_elements"][0]["content"] == KEY
 
 
+# ── API keys masked in what the bot sends, e.g. read off a screenshot (issue #52) ──
+
+def _connected_env(t):
+    env = Env(Path(t))
+
+    async def connected():
+        return True
+
+    env.adapter._ensure_connected = connected
+    env.adapter._chat_type_map[GROUP] = "group"
+    env.adapter._chat_type_map[ALICE] = "c2c"
+    return env
+
+
+def test_outgoing_answer_masks_api_keys(caplog):
+    with tmpdir() as t:
+        env = _connected_env(t)
+        answer = f"截图里的报错是 401，你的 key {KEY} 已失效，请换一个。"
+        with caplog.at_level(logging.INFO):
+            asyncio.run(env.adapter.send(GROUP, answer, reply_to="Q1"))
+            asyncio.run(env.adapter.send(ALICE, answer))
+        sent = [c for _, c, _ in env.group_sends] + [c for _, c, _ in env.c2c]
+        assert len(sent) == 2 and all(KEY not in c and "sk-***" in c and "401" in c for c in sent)
+        assert "Masked 1 API key(s) in an outgoing message" in caplog.text and KEY not in caplog.text
+
+
+def test_outgoing_answer_with_buttons_masks_api_keys():
+    with tmpdir() as t:
+        env = _connected_env(t)
+        meta = {gaa.GroupAdminQQAdapter._GA_FOLLOWUPS_KEY: ["怎么换 key？"]}
+        asyncio.run(env.adapter.send(GROUP, f"你的 key {KEY} 已失效", reply_to="Q1", metadata=meta))
+        assert env.group_sends[-1][1] == "你的 key sk-*** 已失效" and env.group_keyboards[-1]
+
+
+def test_key_on_a_chunk_edge_is_masked_before_splitting():
+    with tmpdir() as t:
+        env = _connected_env(t)
+        env.adapter.MAX_MESSAGE_LENGTH = 40
+        asyncio.run(env.adapter.send(GROUP, "报错" * 15 + KEY + "，请换一个 key。"))
+        assert len(env.group_sends) > 1
+        assert all(KEY[3:11] not in c for _, c, _ in env.group_sends)
+
+
+def test_text_body_masks_api_keys_for_every_sender():
+    with tmpdir() as t:
+        env = Env(Path(t))
+        for markdown in (True, False):
+            env.adapter._markdown_support = markdown
+            body = env.adapter._build_text_body(f"key {KEY}")
+            text = body["markdown"]["content"] if markdown else body["content"]
+            assert text == "key sk-***"
+
+
+def test_outgoing_text_without_keys_is_unchanged(caplog):
+    with tmpdir() as t:
+        env = _connected_env(t)
+        text = "desk-abc 和 sk-short 都不是密钥，原样发出。"
+        with caplog.at_level(logging.INFO):
+            asyncio.run(env.adapter.send(GROUP, text))
+        assert env.group_sends[-1][1] == text and "Masked" not in caplog.text
+
+
 # ── Continuous chat and private-chat persona (issue #29) ──
 
 CHAT_YAML = """command_aliases:
