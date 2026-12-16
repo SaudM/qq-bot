@@ -91,6 +91,46 @@ followups:
   - keywords: ["国内站", "国际站", "国内", "代理", "直连"]
     prompts: ["国内站和国际站有什么区别", "人在国内怎么连，要代理吗"]
 
+# 教程卡片（#6，选填，删掉这一段就不发）：机器人的回答里引用了下面某篇教程的链接时，回答后面再发一张
+# QQ 图文卡片（标题、一句话说明、封面图，点开就是教程）。卡片的链接用回答里的那个（国内站的回答就是国内站链接）。
+# 每次回答最多 1 张；同一个群（或私聊）同一篇教程 cooldown_minutes 分钟内不重复发；斜杠命令不发。
+# 标题 1～50 字，说明 1～200 字，链接和封面必须是 https。每篇的 url 要在 knowledge.md 的链接目录里（单元测试会查）。
+# 卡片发送失败只记日志（Guide card ... failed），不影响回答。
+guide_cards:
+  cover: https://docs.lmuai.ai/opengraph-image
+  cooldown_minutes: 10
+  cards:
+    - url: https://docs.lmuai.ai/cn/docs/tools/claude-code
+      title: Claude Code CLI 接入灵眸
+      description: settings.json 怎么写、地址和密钥填哪、怎么指定模型，以及常见报错。
+    - url: https://docs.lmuai.ai/cn/docs/tools/cc-switch
+      title: CC Switch 一键导入
+      description: 用 CC Switch 桌面工具把灵眸配置一键导入 Claude Code。
+    - url: https://docs.lmuai.ai/cn/docs/tools/claude-code-desktop
+      title: Claude Code 桌面版接入灵眸
+      description: 桌面客户端开启 Developer Mode 后，配置第三方推理端点。
+    - url: https://docs.lmuai.ai/cn/docs/tools/claude-code-vscode
+      title: Claude Code 编辑器插件接入灵眸
+      description: 在 VS Code、Cursor、Trae 等编辑器里装 Claude Code 插件，和 CLI 共用 settings.json。
+    - url: https://docs.lmuai.ai/cn/docs/tools/codex-cli-mac
+      title: Codex CLI 接入灵眸（Mac / Linux）
+      description: 安装 Codex CLI，写好 config.toml 接入灵眸。
+    - url: https://docs.lmuai.ai/cn/docs/tools/codex-cli-windows
+      title: Codex CLI 接入灵眸（Windows）
+      description: Windows 上安装 Codex CLI，写好 config.toml 接入灵眸。
+    - url: https://docs.lmuai.ai/cn/docs/tools/codex-app
+      title: Codex App 桌面版接入灵眸
+      description: Codex 桌面客户端配置 base URL 和密钥，Windows、Mac 都能用。
+    - url: https://docs.lmuai.ai/cn/docs/tools/cursor
+      title: Cursor 接入灵眸
+      description: 用 Override OpenAI Base URL 让 Cursor 的 Chat 面板走灵眸。
+    - url: https://docs.lmuai.ai/cn/docs/tools/cherry
+      title: Cherry Studio 接入灵眸
+      description: 在 Cherry Studio 里配置 Claude、国产模型、OpenAI 等渠道。
+    - url: https://docs.lmuai.ai/cn/docs/tools/chatbox
+      title: Chatbox 接入灵眸
+      description: Chatbox 电脑、手机、网页版接入，两种协议都支持。
+
 # 快捷指令面板的指令（config/qq_menus.yaml 里 type: command 的项）。QQ 点了会发出「/名称」，
 # 这里把它换成一句问题再交给机器人，否则会被当成不认识的斜杠命令。面板里的每个指令都要在这里有一行（单元测试会查）。
 command_aliases:
