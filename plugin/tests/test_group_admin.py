@@ -1506,6 +1506,62 @@ def test_full_mode_window_closes_on_mentioning_someone_else_or_timeout():
         assert len(env.ingested) == 2
 
 
+def test_nothing_to_read_and_closing_words():
+    for text in ["", "  ", "😂😂", "？？", '<faceType=1,faceId="13",ext="eA==">', "暂不能查看该消息内容",
+                 "[暂不能查看该消息内容]"]:
+        assert ga.nothing_to_read(text), text
+    for text in ["1+1等于几", "怎么充值", "524", "ok"]:
+        assert not ga.nothing_to_read(text), text
+    assert not ga.nothing_to_read("", has_attachments=True)  # an image alone is a question
+    for text in ["好的", "好的，谢谢！", "谢谢啦", "已恢复", "OK", "ok了解", "嗯嗯👍", "了解了"]:
+        assert ga.is_closing(text), text
+    for text in ["好的我再试试", "恢复了吗", "好了吗", "谢谢，还有个问题", "", "😂"]:
+        assert not ga.is_closing(text), text
+
+
+def test_nothing_to_read_never_reaches_the_model():
+    with tmpdir() as t:
+        env = _chat_env(t)
+        _full(env, ALICE, "<@BOT0PENID0000000000000000000001> 😂", mentions=[BOT], msg_id="e1")
+        assert env.ingested == []
+        assert env.group_sends == [(GROUP, ga.NOTHING_TO_READ_REPLY, "e1")]  # @'d: ask again
+        _full(env, ALICE, "<@BOT0PENID0000000000000000000001> 怎么开通", mentions=[BOT])
+        _full(env, ALICE, "暂不能查看该消息内容")  # inside the window, no @: silence
+        assert len(env.ingested) == 1 and len(env.group_sends) == 1
+        asyncio.run(env.adapter._handle_group_message(  # "仅@机器人的消息" mode too
+            {"id": "e2", "group_openid": GROUP}, "e2", "<@BOT0PENID0000000000000000000001>",
+            {"member_openid": BOB}, ""))
+        assert len(env.ingested) == 1 and env.group_sends[-1] == (GROUP, ga.NOTHING_TO_READ_REPLY, "e2")
+        asyncio.run(env.adapter._handle_group_message(  # an image without text still goes through
+            {"id": "e3", "group_openid": GROUP, "attachments": [{"content_type": "image/png", "url": "u"}]},
+            "e3", "", {"member_openid": BOB}, ""))
+        assert len(env.ingested) == 2
+
+
+def test_closing_words_in_the_window_close_it_without_an_answer():
+    with tmpdir() as t:
+        env = _chat_env(t)
+        _full(env, ALICE, "<@BOT0PENID0000000000000000000001> 怎么开通", mentions=[BOT], name="小红")
+        _full(env, ALICE, "好的，谢谢！", name="小红")
+        assert len(env.ingested) == 1 and env.group_sends == []
+        assert not env.adapter._ga_chat.in_window(GROUP, ALICE, time.time())
+        _full(env, ALICE, "那 Base URL 呢", name="小红")  # window closed: not answered
+        assert len(env.ingested) == 1
+        _full(env, ALICE, "<@BOT0PENID0000000000000000000001> 谢谢", mentions=[BOT], name="小红")
+        assert len(env.ingested) == 2  # @'d: the persona answers 道谢
+        assert any(m[2] == "好的，谢谢！" for m in env.adapter._ga_chat.recent(GROUP, 10, time.time()))
+
+
+def test_refusals_are_not_kept_as_chat_context():
+    with tmpdir() as t:
+        env = _chat_env(t)
+        _answer(env, "地区不可用怎么办", "这个我回答不了，文档里没写地区不可用。可以点回答下面的「🙋 没解决，转人工」。")
+        _answer(env, "怎么开通", "请到 api.lmuai.ai 注册。")
+        said = [m[2] for m in env.adapter._ga_chat.recent(GROUP, 10, time.time()) if m[1] == gaa.BOT_SPEAKER]
+        assert said == ["请到 api.lmuai.ai 注册。"]
+        assert ga.is_refusal("  这个我回答不了，它不在灵眸客服的范围内。") and not ga.is_refusal("可以，这个我回答不了的部分请转人工")
+
+
 # What QQ sends for @全体成员 in "获取群内全部消息" mode (checked 2026-12-15): is_you is set on it.
 AT_ALL = {"is_you": True, "scope": "all", "username": "全体成员"}
 

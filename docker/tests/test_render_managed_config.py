@@ -116,11 +116,15 @@ def _copy_templates(dst: Path, knowledge: str | None = None, persona_patch=None)
     return dst
 
 
-def test_fallback_phrase_is_the_same_everywhere():
-    """Every 「这个我回答不了…」 in the persona is the full fallback, with both docs sites."""
+def test_every_refusal_starts_with_the_prefix_the_plugin_drops_from_context():
+    """Issue #87: the plugin keeps the bot's own refusals out of the chat context by this prefix, so
+    every refusal case of rule 2 must start with it, and the old catch-all fallback is gone."""
     prompt = template("config.yaml")["platforms"]["qqbot"]["channel_overrides"][rmc.PLACEHOLDER_GROUP]["system_prompt"]
-    full = "这个我回答不了，请 @群主 或 @管理员，或者查看官方文档 docs.lmuai.ai（国内站 docs.lmuai.com）"
-    assert prompt.count("这个我回答不了") == prompt.count(full) >= 2
+    rule2 = prompt[prompt.index("2. 整个问题在知识里都找不到依据"):prompt.index("3. 回答用中文")]
+    cases = [line.split("：", 1)[1] for line in rule2.splitlines()[1:] if line.strip().startswith("- ")]
+    assert len(cases) == 3 and all(case.startswith("这个我回答不了") for case in cases)
+    assert "没解决，转人工" in cases[0] and "请求 ID" in cases[1] and "不在灵眸客服的范围内" in cases[2]
+    assert "这个我回答不了，请 @群主 或 @管理员，或者查看官方文档" not in prompt
 
 
 def test_template_persona_has_exactly_one_knowledge_line():

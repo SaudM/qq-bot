@@ -356,6 +356,57 @@ def question_part(text: str) -> str:
     return text
 
 
+# ── Refusals and noise (issue #87) ──
+
+# Every refusal in the persona (rule 2) starts with this; such replies are not kept as chat context,
+# or the next question sees "回答不了" above it and tends to refuse again.
+REFUSAL_PREFIX = "这个我回答不了"
+UNREADABLE_TEXT = "暂不能查看该消息内容"  # what QQ sends for message kinds bots cannot see
+NOTHING_TO_READ_REPLY = "没看到内容，麻烦用文字再发一次问题～"
+_QQ_FACE_RE = re.compile(r"<faceType=[^>]*>")
+# Short closing words that end a follow-up window instead of being answered.
+CLOSING_WORDS = frozenset({
+    "好", "好的", "好滴", "好吧", "行", "行吧", "嗯", "嗯嗯", "哦", "哦哦", "ok", "okay", "收到", "了解",
+    "明白", "明白了", "懂了", "知道了", "谢谢", "谢谢你", "多谢", "感谢", "谢啦", "谢了", "thx", "thanks",
+    "可以了", "好了", "解决了", "已解决", "恢复了", "已恢复", "没事了", "搞定", "搞定了",
+})
+_CLOSING_TAIL = "了啊呀哈呢吧啦"  # particles after a closing word; punctuation is gone already
+
+
+def is_refusal(text: Any) -> bool:
+    return str(text or "").lstrip().startswith(REFUSAL_PREFIX)
+
+
+def _letters(text: str) -> str:
+    """*text* without QQ face tags, whitespace, punctuation, symbols and emoji (lower case)."""
+    text = _QQ_FACE_RE.sub("", text)
+    return "".join(ch for ch in text if unicodedata.category(ch)[0] in "LN").lower()
+
+
+def nothing_to_read(text: Any, has_attachments: bool = False) -> bool:
+    """True when a group message carries nothing the model could answer: no text, only emoji, QQ
+    faces or punctuation, or QQ's 「暂不能查看该消息内容」. Images and files count as content."""
+    if has_attachments:
+        return False
+    text = str(text or "")
+    return UNREADABLE_TEXT in text or not _letters(text)
+
+
+def is_closing(text: Any) -> bool:
+    """A short 「好的」「谢谢」「已恢复」-style message that ends the conversation."""
+    rest = _letters(str(text or ""))
+    if not rest or len(rest) > 10:
+        return False
+    while rest:  # 「好的谢谢」「ok了解」: closing words one after another
+        word = next((w for w in sorted(CLOSING_WORDS, key=len, reverse=True) if rest.startswith(w)), None)
+        if word is None:
+            return False
+        rest = rest[len(word):]
+        if rest.strip(_CLOSING_TAIL) == "":  # 「谢谢啦」「好了呀」
+            return True
+    return True
+
+
 def parse_config(data: Any) -> GroupAdminConfig:
     """Build a config from the parsed YAML mapping; raises ValueError on a wrong shape. A bad
     ``welcome_buttons`` only drops the buttons (logged), so review and welcome keep working."""
