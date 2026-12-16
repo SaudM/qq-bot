@@ -18,6 +18,7 @@ import sys
 import tempfile
 from datetime import date
 import time
+import types
 from pathlib import Path
 
 _TEST_HOME = tempfile.mkdtemp(prefix="qq_group_admin_test_home_")
@@ -1995,11 +1996,84 @@ def test_register_swaps_adapter_and_keeps_bundled_registration():
         def register_platform(self, **kwargs):
             captured.update(kwargs)
 
-    plugin.register(Ctx())
+    hooks = {}
+
+    class Ctx2(Ctx):
+        def register_hook(self, name, callback):
+            hooks[name] = callback
+
+    plugin.register(Ctx2())
     assert captured["name"] == "qqbot"
     assert captured["adapter_factory"] is gaa.GroupAdminQQAdapter
     assert captured["allowed_users_env"] == "QQ_ALLOWED_USERS"
     assert captured["env_overrides"] and captured["setup_fn"] is not None
+    assert hooks == {"pre_gateway_dispatch": gaa.reset_idle_group_session}  # issue #87
+
+
+class _FakeSessionStore:
+    """The two lookups and the reset the idle hook uses, keyed like the gateway (chat, user)."""
+
+    def __init__(self, idle_minutes):
+        import datetime as dt
+        self.entry = types.SimpleNamespace(updated_at=dt.datetime.fromtimestamp(time.time() - idle_minutes * 60,
+                                                                                tz=dt.timezone.utc))
+        self.resets = []
+
+    def _generate_session_key(self, source):
+        return f"agent:main:qqbot:{source.chat_type}:{source.chat_id}:{source.user_id}"
+
+    def lookup_by_session_key(self, key):
+        return self.entry
+
+    def reset_session(self, key):
+        self.resets.append(key)
+
+
+def _dispatch(env, store, text="怎么开通", chat_type="group", platform="qqbot"):
+    source = types.SimpleNamespace(platform=types.SimpleNamespace(value=platform), chat_type=chat_type,
+                                   chat_id=GROUP, user_id=ALICE)
+    assert gaa._ACTIVE_ADAPTER is env.adapter
+    return gaa.reset_idle_group_session(event=types.SimpleNamespace(source=source, text=text), gateway=None,
+                                        session_store=store)
+
+
+def test_idle_group_session_starts_over_before_the_question(caplog):
+    caplog.set_level("INFO")
+    with tmpdir() as t:
+        env = _buttons_env(t)
+        assert env.adapter._ga_config().session_idle_minutes == 120  # the default
+        store = _FakeSessionStore(idle_minutes=125.5)
+        assert _dispatch(env, store) is None  # never skips or rewrites the message
+        assert store.resets == [f"agent:main:qqbot:group:{GROUP}:{ALICE}"]
+        assert any("Group session idle 125 min; starting a new one" in r.message for r in caplog.records)
+        for kwargs in ({"text": "/help"}, {"chat_type": "dm"}, {"platform": "telegram"}):
+            store = _FakeSessionStore(idle_minutes=500)
+            _dispatch(env, store, **kwargs)
+            assert store.resets == [], kwargs
+        store = _FakeSessionStore(idle_minutes=30)  # still fresh
+        _dispatch(env, store)
+        assert store.resets == []
+        store.entry = None  # first message ever: nothing to reset
+        _dispatch(env, store)
+        assert store.resets == []
+
+
+def test_idle_reset_can_be_turned_off_and_never_breaks_the_turn():
+    with tmpdir() as t:
+        env = _buttons_env(t, extra="session_idle_minutes: 0\n")
+        store = _FakeSessionStore(idle_minutes=10_000)
+        _dispatch(env, store)
+        assert store.resets == []
+    with tmpdir() as t:
+        env = _buttons_env(t)
+        store = _FakeSessionStore(idle_minutes=500)
+
+        def broken(key):
+            raise RuntimeError("store busy")
+
+        store.reset_session = broken
+        assert _dispatch(env, store) is None
+        assert gaa.reset_idle_group_session(event=None, session_store=store) is None
 
 
 # ── Kick buttons on the "auto-approved but on the reject list" notice (issue #7) ──

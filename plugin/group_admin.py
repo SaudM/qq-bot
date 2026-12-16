@@ -64,6 +64,12 @@ class FollowupRule:
     prompts: tuple
 
 
+# Issue #87: Hermes keeps one session per member per group with no time limit (core retired timed
+# resets), so weeks of old answers, refusals included, ride along with every question and the model
+# copies them. A member who has not asked for this long starts a fresh session.
+DEFAULT_SESSION_IDLE_MINUTES = 120
+
+
 @dataclass(frozen=True)
 class GroupAdminConfig:
     owner_openid: str = ""
@@ -78,6 +84,8 @@ class GroupAdminConfig:
     command_aliases: tuple = ()  # (command without "/", question): quick-command panel items
     chat_window_seconds: int = 300  # after an @, the same member may go on without @ this long; 0 = off
     chat_context_messages: int = 10  # recent group messages passed along with a question; 0 = none
+    # issue #87: a group member's Hermes session starts over after this many idle minutes; 0 = never
+    session_idle_minutes: int = DEFAULT_SESSION_IDLE_MINUTES
     spam_watch: Optional["SpamWatchRules"] = None  # issue #46: count ads and lead-offs; None = off
     wakeup: Optional["WakeupRules"] = None  # private-chat follow-up (issue #48); None = off
     # issue #62: the team's group for notices and owner commands; "" = everything goes to the owner's DM
@@ -429,6 +437,7 @@ def parse_config(data: Any) -> GroupAdminConfig:
         aliases = ()
     window = _int_setting(data, "chat_window_seconds", 300, 0, 3600)
     context = _int_setting(data, "chat_context_messages", 10, 0, MAX_CONTEXT_MESSAGES)
+    idle = _int_setting(data, "session_idle_minutes", DEFAULT_SESSION_IDLE_MINUTES, 0, 7 * 24 * 60)
     try:
         spam_watch = parse_spam_watch(data.get("spam_watch"))
     except ValueError as exc:
@@ -468,6 +477,7 @@ def parse_config(data: Any) -> GroupAdminConfig:
         command_aliases=aliases,
         chat_window_seconds=window,
         chat_context_messages=context,
+        session_idle_minutes=idle,
         spam_watch=spam_watch,
         owner_openid=str(data.get("owner_openid") or "").strip(),
         groups=groups,

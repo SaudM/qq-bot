@@ -82,6 +82,39 @@ def _neutralize_kb_tags_in_event(d: dict) -> dict:
     return out
 
 
+_ACTIVE_ADAPTER = None  # the running GroupAdminQQAdapter (one per process: one AppID, one instance)
+
+
+def reset_idle_group_session(event=None, session_store=None, **_kwargs):
+    """``pre_gateway_dispatch`` hook (issue #87): when a group member's Hermes session has been idle
+    longer than ``session_idle_minutes``, start a new one before this message is handled, so old
+    answers (and old refusals) are not carried along forever. Never blocks or rewrites the message."""
+    adapter = _ACTIVE_ADAPTER
+    source = getattr(event, "source", None)
+    platform = getattr(getattr(source, "platform", None), "value", getattr(source, "platform", None))
+    if adapter is None or session_store is None or platform != "qqbot" or getattr(source, "chat_type", "") != "group":
+        return None
+    try:
+        minutes = adapter._ga_config().session_idle_minutes
+        if minutes <= 0 or str(getattr(event, "text", "") or "").lstrip().startswith("/"):
+            return None
+        key = session_store._generate_session_key(source)  # the gateway's own key (as in gateway/session_api.py)
+        entry = session_store.lookup_by_session_key(key)
+        updated = getattr(entry, "updated_at", None)
+        if entry is None or updated is None:
+            return None
+        idle = time.time() - updated.timestamp()
+        if idle < minutes * 60:
+            return None
+        session_store.reset_session(key)
+        logger.info("[%s] Group session idle %d min; starting a new one: group=%s member=%s",
+                    adapter._log_tag, int(idle // 60), str(getattr(source, "chat_id", ""))[:8],
+                    str(getattr(source, "user_id", ""))[:8])
+    except Exception:  # never stand in the way of the answer
+        logger.exception("[QQBot] Idle session reset failed; answering in the old session")
+    return None
+
+
 class GroupAdminQQAdapter(QQAdapter):
     """Bundled QQAdapter + GROUP_MEMBER_EVENT handling (config: ~/.hermes/qq_group_admin.yaml)."""
 
@@ -100,6 +133,8 @@ class GroupAdminQQAdapter(QQAdapter):
     def __init__(self, config, *, ga_config_path: Optional[Path] = None,
                  ga_pending_path: Optional[Path] = None):
         super().__init__(config)
+        global _ACTIVE_ADAPTER
+        _ACTIVE_ADAPTER = self  # for the pre_gateway_dispatch hook (issue #87), which gets no adapter
         default_config, default_pending = ga.default_paths()
         self._ga_config_file = ga.ConfigFile(ga_config_path or default_config)
         self._ga_pending = ga.PendingStore(ga_pending_path or default_pending)
