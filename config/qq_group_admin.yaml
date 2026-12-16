@@ -95,9 +95,9 @@ followups:
 # QQ 图文卡片（标题、一句话说明、封面图，点开就是教程）。卡片的链接用回答里的那个（国内站的回答就是国内站链接）。
 # 每次回答最多 1 张；同一个群（或私聊）同一篇教程 cooldown_minutes 分钟内不重复发；斜杠命令不发。
 # 标题 1～50 字，说明 1～200 字，链接和封面必须是 https。每篇的 url 要在 knowledge.md 的链接目录里（单元测试会查）。
-# 卡片发送失败只记日志（Guide card ... failed），不影响回答。
+# 卡片发送失败只记日志（Guide card ... failed），不影响回答。封面要放在 QQ 服务器拉得到的地方，拉不到时 QQ 报「图片转存失败」。
 guide_cards:
-  cover: https://docs.lmuai.ai/opengraph-image
+  cover: https://fuli-img.oss-cn-beijing.aliyuncs.com/site-assets/site_logo-6bae5d8e48b75825.png  # 官网 api.lmuai.ai 的 logo（阿里云 OSS）；QQ 拉不到文档站 Cloudflare 上的分享图（12-16 实测「图片转存失败」）
   cooldown_minutes: 10
   cards:
     - url: https://docs.lmuai.ai/cn/docs/tools/claude-code
