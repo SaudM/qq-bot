@@ -1248,7 +1248,7 @@ def test_escalation_sends_one_ticket_and_replies_in_group():
             assert expected in ticket, expected
         [(path, body)] = env.posts
         assert path == f"/v2/groups/{GROUP}/messages" and body["event_id"].startswith("INTERACTION_CREATE:")
-        assert ga.ESCALATED_REPLY in body["markdown"]["content"]
+        assert body["markdown"]["content"].startswith(ga.ESCALATED_REPLY)
         _click(env, f"qa:human:{qa_id}", operator=MEMBER, scene_code=1)  # repeat
         _click(env, f"qa:ok:{qa_id}", operator=OWNER, scene_code=1)  # the other button afterwards
         assert len(env.c2c) == 1 and [r["status"] for r in _feedback_rows(env)] == ["escalated"]
@@ -4097,35 +4097,78 @@ def test_discussion_is_not_sent():
         assert env.adapter._ga_tickets.get(number)["status"] == "open"
 
 
-def test_others_reply_becomes_a_draft_a_sender_sends():
+def test_sensitive_words_skip_the_answer_check_and_go_to_a_draft():
+    """12-16 local test: "跟他说已经退款 100 元" on a ticket about something else was judged "not an
+    answer" and dropped. Sensitive words go to a draft a person confirms, so no check is made."""
+    with tmpdir() as t:
+        env = _ticket_env(t, rewrite={"not_answer": "和提问无关"})
+        number, ticket = _open_ticket(env)
+        _quote(env, "跟他说已经退款 100 元", ticket)
+        assert "不用判断是不是答案" in env.rewrites[0][1]["content"]
+        assert _to_customers(env) == [] and "还没发（涉及退款或补偿、金额或价格）" in env.group_sends[-1][1]
+        assert "跟他说已经退款 100 元" in env.group_sends[-1][1]  # the model refused: the words as given
+        _admin_say(env, f"发送 {number}", role="admin")
+        assert len(_to_customers(env)) == 1
+
+
+def test_plain_members_do_not_answer_tickets():
     with tmpdir() as t:
         env = _ticket_env(t)
         number, ticket = _open_ticket(env)
-        _quote(env, "让他用国际站", ticket, member=TEAM_B, role="member", name="小王")
-        assert _to_customers(env) == []
-        draft = env.group_sends[-1][1]
-        assert "还没发（小王不在客服名单里）" in draft and DRAFT in draft
-        assert _datas(env.group_keyboards[-1]) == [ga.ticket_data("send", number), ga.ticket_data("drop", number)]
-        _admin_click(env, ga.ticket_data("send", number), operator=TEAM_B)  # not a sender either
-        assert _to_customers(env) == [] and any("只有群主、管理员和客服能用" in t for t in _admin_texts(env))
-        _admin_say(env, "群统计", role="admin")  # TEAM_A's role is now known for the click
-        _admin_click(env, ga.ticket_data("send", number), operator=TEAM_A)
-        assert len(_to_customers(env)) == 1 and env.adapter._ga_tickets.get(number)["sent_by"] == "小李"
+        _quote_full(env, "这个谁知道？", ticket, member=TEAM_B, role="member", name="小王")  # quoting to talk: chat
+        assert env.rewrites == [] and len(env.group_sends) == 1
+        _quote(env, "让他用国际站", ticket, member=TEAM_B, role="member", name="小王")  # @ing the bot: told why not
+        assert env.rewrites == [] and _to_customers(env) == []
+        assert "回答工单、撤回和删知识只有负责人群的群主和管理员能用（你现在是普通成员）" in env.group_sends[-1][1]
+        _quote(env, "让他用国际站", ticket)
+        _admin_say(env, f"撤回 {number}", member=TEAM_B, role="member")
+        _admin_say(env, "删知识 1", member=TEAM_B, role="member")
+        _admin_say(env, ga.SELF_CHECK_COMMAND, member=TEAM_B, role="member")
+        _admin_click(env, ga.ticket_data("recall", number), operator=TEAM_B)
+        assert env.kb.deleted == [] and env.adapter._ga_tickets.get(number)["status"] == "sent"
+        assert sum("只有负责人群的群主和管理员能用" in t for t in _admin_texts(env)) >= 3
 
 
 def test_drop_a_draft_and_redraft_by_quoting_it():
     with tmpdir() as t:
-        env = _ticket_env(t)
+        env = _ticket_env(t, rewrite={"reply": "已经给你退款了。"})
         number, ticket = _open_ticket(env)
-        _quote(env, "让他用国际站", ticket, member=TEAM_B, role="member", name="小王")
+        _quote(env, "跟他说退款了", ticket)
         draft = env.group_sends[-1][1]
-        _admin_say(env, f"不发 {number}", member=TEAM_B, role="member")
-        assert "只有群主、管理员和客服能用" in env.group_sends[-1][1]
+        assert "还没发（涉及退款或补偿）" in draft
+        assert _datas(env.group_keyboards[-1]) == [ga.ticket_data("send", number), ga.ticket_data("drop", number)]
         _admin_say(env, f"不发 {number}", role="admin")
-        assert env.group_sends[-1][1] == f"小李：工单 {number} 的草稿不发了。" or "草稿不发了" in env.group_sends[-1][1]
-        assert env.adapter._ga_tickets.get(number)["status"] == "open"
-        _quote(env, "说得再清楚点：用国际站", draft)  # quoting the draft: a new answer, sent by a manager
-        assert len(env.rewrites) == 2 and len(_to_customers(env)) == 1
+        assert "草稿不发了" in env.group_sends[-1][1] and env.adapter._ga_tickets.get(number)["status"] == "open"
+        env.adapter._ga_rewrite = _fixed_rewrite(env, DRAFT)
+        _quote(env, "让他用国际站", draft)  # quoting the draft: a new answer
+        assert len(_to_customers(env)) == 1
+
+
+def _fixed_rewrite(env, reply):
+    async def rewrite(messages):
+        env.rewrites.append(messages)
+        return {"reply": reply}
+    return rewrite
+
+
+def test_click_without_a_known_role_asks_for_the_text_command():
+    with tmpdir() as t:
+        env = _ticket_env(t, roles={}, rewrite={"reply": "已经给你退款了。"})
+        api = env.adapter._api_request
+
+        async def api_request(method, path, body=None, timeout=None):
+            if "/members/" in path:
+                raise RuntimeError("QQ Bot API error [400] 应用无接口访问权限")
+            return await api(method, path, body, timeout)
+
+        env.adapter._api_request = api_request
+        number, ticket = _open_ticket(env)
+        _quote(env, "跟他说退款了", ticket)  # a draft
+        env.adapter._ga_roles.clear()
+        _admin_click(env, ga.ticket_data("send", number), operator=TEAM_A)
+        assert _to_customers(env) == [] and any(f"请 @我 发：发送 {number}" in t for t in _admin_texts(env))
+        _admin_say(env, f"发送 {number}", role="admin")
+        assert len(_to_customers(env)) == 1
 
 
 def test_sensitive_replies_are_drafted_even_for_managers():
@@ -4137,31 +4180,6 @@ def test_sensitive_replies_are_drafted_even_for_managers():
         assert "还没发（涉及退款或补偿、承诺或到账时间）" in env.group_sends[-1][1]
         _admin_say(env, f"发送 {number}", role="admin")
         assert len(_to_customers(env)) == 1
-
-
-def test_support_list_lets_members_send():
-    with tmpdir() as t:
-        env = _ticket_env(t)
-        _admin_say(env, ga.SUPPORT_LIST_COMMAND, member=TEAM_B, role="member")
-        assert env.group_sends[-1][1].startswith("客服名单是空的")
-        _admin_say(env, f"设为客服 <@{TEAM_C}>", member=TEAM_B, role="member")  # members may not add
-        assert "设为客服只有负责人群的群主和管理员能用" in env.group_sends[-1][1]
-        _admin_say(env, f"设为客服 <@{TEAM_C}>", role="admin")
-        assert "已加进客服名单" in env.group_sends[-1][1] and TEAM_C in env.adapter._ga_support_members
-        _admin_say(env, f"设为客服 <@{TEAM_C}>", role="admin")
-        assert "已经在名单里了" in env.group_sends[-1][1]
-        _admin_say(env, "设为客服", role="admin")
-        assert "要 @ 上那个人" in env.group_sends[-1][1]
-        assert TEAM_C in env.make_adapter()._ga_support_members  # kept on disk
-        number, ticket = _open_ticket(env)
-        _quote(env, "让他用国际站", ticket, member=TEAM_C, role="member", name="小张")
-        assert len(_to_customers(env)) == 1  # a plain member on the list sends straight away
-        _admin_click(env, ga.ticket_data("recall", number), operator=TEAM_C)  # and may click without a role
-        assert env.adapter._ga_tickets.get(number)["status"] == "recalled"
-        _admin_say(env, ga.SUPPORT_LIST_COMMAND, member=TEAM_B, role="member")
-        assert "TEAMMEMB" in env.group_sends[-1][1] and "1 人" in env.group_sends[-1][1]
-        _admin_say(env, f"取消客服 <@{TEAM_C}>", role="admin")
-        assert TEAM_C not in env.adapter._ga_support_members
 
 
 def test_recall_takes_the_learned_answer_out_too():
@@ -4233,38 +4251,6 @@ def test_forget_button_and_learned_list():
         assert "只能到 LMU 后台删" in env.group_sends[-1][1] and env.group_keyboards[-1] is None
         _admin_say(env, "删知识 1", role="admin")
         assert env.kb.deleted == [] and f"来源是「qq-bot工单 {number}」" in env.group_sends[-1][1]
-
-
-def test_plain_members_may_not_recall_or_delete():
-    with tmpdir() as t:
-        env = _ticket_env(t)
-        number, ticket = _open_ticket(env)
-        _quote(env, "让他用国际站", ticket)
-        _admin_say(env, f"撤回 {number}", member=TEAM_B, role="member")
-        assert "只有群主、管理员和客服能用" in env.group_sends[-1][1]
-        _admin_say(env, "删知识 1", member=TEAM_B, role="member")
-        assert "只有群主、管理员和客服能用" in env.group_sends[-1][1]
-        assert env.kb.deleted == [] and env.adapter._ga_tickets.get(number)["status"] == "sent"
-
-
-def test_click_without_a_known_role_asks_for_the_text_command():
-    with tmpdir() as t:
-        env = _ticket_env(t, roles={})
-        api = env.adapter._api_request
-
-        async def api_request(method, path, body=None, timeout=None):
-            if "/members/" in path:
-                raise RuntimeError("QQ Bot API error [400] 应用无接口访问权限")
-            return await api(method, path, body, timeout)
-
-        env.adapter._api_request = api_request
-        number, ticket = _open_ticket(env)
-        _quote(env, "让他用国际站", ticket, member=TEAM_B, role="member", name="小王")  # a draft
-        env.adapter._ga_roles.clear()
-        _admin_click(env, ga.ticket_data("send", number), operator=TEAM_A)
-        assert _to_customers(env) == [] and any(f"请 @我 发：发送 {number}" in t for t in _admin_texts(env))
-        _admin_say(env, f"发送 {number}", role="admin")
-        assert len(_to_customers(env)) == 1
 
 
 def test_tickets_older_than_an_hour_are_left_to_the_team():
@@ -4345,10 +4331,10 @@ def test_guide_only_in_the_admin_group():
             msg_id = _admin_say(env, word, member=TEAM_B, role="member")  # every member may read it
             assert env.group_sends[-1] == (ADMIN, ga.ADMIN_GROUP_GUIDE, msg_id)
         assert ga.ADMIN_GROUP_AT_HINT not in env.group_sends[-1][1]  # the guide already says to @ me
-        for needed in ("引用这条工单回一句", "撤回 N", "删知识 N", "设为客服 @某人", "通过 N / 拒绝 N", "踢出 N",
+        for needed in ("引用这条工单回一句", "撤回 N", "删知识 N", "通过 N / 拒绝 N", "踢出 N",
                        ga.LEARNED_LIST_COMMAND, "公告全体 正文", ga.SPAM_STATS_COMMAND, ga.SELF_CHECK_COMMAND, "1 小时"):
             assert needed in ga.ADMIN_GROUP_GUIDE, needed
-        assert "发「使用说明」" in ga.ADMIN_GROUP_HELP and "设为客服" in ga.ADMIN_GROUP_HELP
+        assert "发「使用说明」" in ga.ADMIN_GROUP_HELP and "设为客服" not in ga.ADMIN_GROUP_GUIDE
         env.c2c_message("使用说明")  # the owner's DM: not a command, the agent answers it
         assert env.c2c == [] and env.ingested[-1][1] == "使用说明"
 
@@ -4365,3 +4351,21 @@ def test_distilled_answer_parsing_masks_private_details():
     system, user = ga.distill_messages({"question": "401 怎么办", "draft": "先充值"})
     assert "只适用于这个用户" in system["content"] and "前提条件" in system["content"]
     assert "团队给的回答：先充值" in user["content"]
+
+
+def test_escalation_reply_only_claims_success_when_the_ticket_got_through():
+    with tmpdir() as t:
+        env = _admin_env(t)
+        send_group, send_c2c = env.adapter._send_group_text, env.adapter._send_c2c_text
+
+        async def down(*args, **kwargs):
+            raise RuntimeError("QQ Bot API error [500]")
+
+        env.adapter._send_group_text, env.adapter._send_c2c_text = down, down
+        qa = env.adapter._ga_support.add(GROUP, MEMBER, "小红", "怎么开通", "先注册", time.time(), msg_id="Q1")
+        d = {"id": f"itx-{time.monotonic_ns()}", "chat_type": 1, "group_openid": GROUP, "group_member_openid": MEMBER,
+             "data": {"type": 11, "resolved": {"button_data": ga.feedback_data("human", qa), "button_id": "x"}}}
+        d["_ga_event_id"] = f"INTERACTION_CREATE:{d['id']}"
+        asyncio.run(env.adapter._on_interaction(d))
+        [(_, body)] = env.posts
+        assert body["markdown"]["content"].startswith(ga.ESCALATE_FAILED_REPLY)

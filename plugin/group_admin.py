@@ -618,7 +618,10 @@ EXCERPT_CHARS = 200
 _FEEDBACK_DATA_RE = re.compile(r"^qa:(ok|human):([0-9a-f]{8})$")
 # API keys a user may paste by mistake: "sk-" followed by 16+ key characters.
 _SECRET_RE = re.compile(r"sk-[A-Za-z0-9_\-]{16,}")
-ESCALATED_REPLY = "已为你通知群管理员处理，请稍候～如需补充，请附上报错文本和请求 ID，切勿发送完整的 API Key。"
+# After "没解决，转人工": the click worked and an answer will come here (the team's answer quotes the
+# question). Only said when the ticket reached the team (issue #85); otherwise point to the people.
+ESCALATED_REPLY = "收到，已转给人工客服，会在这里回复你。"
+ESCALATE_FAILED_REPLY = "转人工没成功，请直接 @群主 或 @管理员。"
 EXPIRED_REPLY = "该对话已过期，请直接 @管理员。"
 
 
@@ -725,7 +728,7 @@ def format_ticket(record: dict, group_label: str, when: str, number: int = 0) ->
     ]
     if number:
         lines.append(f"要我去群里回答：引用这条工单回一句要告诉提问人的话（消息范围不是全部消息时要同时 @我；"
-                     f"也可以发：回复 {number} 内容）。我润色后直接发给他，群主、管理员和客服以外的人回的先发草稿。"
+                     f"也可以发：回复 {number} 内容）。我润色后直接发给他。只有群主和管理员能回答工单。"
                      f"提问超过 1 小时就只能直接到群里跟进。")
     else:
         lines.append("请到群里跟进。")
@@ -1337,11 +1340,11 @@ def format_auto_approved_banned_notice(entry: dict, ban_number: int, group_label
 # "没解决，转人工" opens ticket N (kept on disk) and posts it to the admin group (the owner's DM without
 # one). Someone quotes the ticket and says what to tell the asker (or sends "回复 N 内容"). The model
 # first checks that it is an answer for the customer (not team discussion) and rewrites it into words
-# for the asker. When the sender may send (the admin group's owner or an admin, someone on the support
-# list, or the owner in a DM) and nothing in it needs a second look (money, promises, contact details,
-# links off the official domains), the bot posts it right away in the customer group, quoting the
-# question and @ing the asker, and offers [↩️ 撤回]. Otherwise it posts a draft with [✅ 发送 / ❌ 不发]
-# for someone who may send. QQ takes a reply to the question only within 60 minutes (passive reply);
+# for the asker. Only the admin group's owner and admins answer (the owner in a DM without an admin
+# group); plain members of the admin group are not part of it. When nothing in the answer needs a
+# second look (money, promises, contact details, links off the official domains), the bot posts it
+# right away in the customer group, quoting the question and @ing the asker, and offers [↩️ 撤回].
+# Otherwise it posts a draft with [✅ 发送 / ❌ 不发]. QQ takes a reply to the question only within 60 minutes (passive reply);
 # after that the team is told to answer by hand.
 
 TICKETS_FILENAME = "qq_support_tickets.json"
@@ -1353,7 +1356,7 @@ TICKET_INSTRUCTION_MAX = 1000
 TICKET_DRAFT_MAX = 800
 TICKET_PREFIX = "tk:"
 TICKET_REPLY_WHAT = "代答"
-TICKET_SEND_WHAT = "发送、撤回和删知识"
+TICKET_SEND_WHAT = "回答工单、撤回和删知识"
 _TICKET_DATA_RE = re.compile(r"^tk:(send|drop|recall|forget):([0-9]+)$")
 _TICKET_REPLY_RE = re.compile(r"^\s*回复\s*([0-9]+)\s*[:：,，]?\s*(.*)$", re.DOTALL)
 _TICKET_WORD_RE = re.compile(r"^\s*(发送|不发|撤回|入库)\s*([0-9]+)\s*$")
@@ -1462,7 +1465,8 @@ REWRITE_SYSTEM_PROMPT = "\n".join([
     "你是「灵眸小助手」，灵眸官方 QQ 用户群的客服机器人。",
     "群里有人提了问题，团队里有人在工作群里回了一句。先判断这句话是不是给提问人的答案：",
     "- 是答案：告诉提问人怎么做、原因是什么、去哪里看、结论是什么（哪怕很短，比如「让他用国际站」「重建一个 key 就好」）。",
-    "- 不是答案：团队内部的讨论、疑问、不确定（「这个我也不清楚」「问下老王」「是不是上游的问题？」「我看看」），或者和这个问题无关。",
+    "- 不是答案：团队内部的讨论、疑问、不确定（「这个我也不清楚」「问下老王」「是不是上游的问题？」「我看看」）、打招呼、没有内容的话。",
+    "- 团队比你更了解情况：只要是在告诉提问人一件事、一个结论或一个做法，哪怕看起来和他问的对不上，也算答案。",
     "是答案的话，把它改写成你直接对提问人说的话：",
     "1. 只用这句话里的内容。不补充没说的事实、链接、价格、时间，不做没说的承诺。",
     "2. 直接对提问人说，用「你」。不要提「负责人说」「团队说」「管理员让我告诉你」。",
@@ -1474,13 +1478,16 @@ REWRITE_SYSTEM_PROMPT = "\n".join([
 ])
 
 
-def rewrite_messages(entry: dict, instruction: str) -> list:
-    """Chat messages for the model: is the team's *instruction* an answer, and in words for the asker."""
+def rewrite_messages(entry: dict, instruction: str, is_answer: bool = False) -> list:
+    """Chat messages for the model: is the team's *instruction* an answer, and in words for the asker.
+    *is_answer*: it is (it goes to a draft someone confirms anyway), just rewrite it."""
     parts = [
         f"提问人的问题：{redact_secrets(entry.get('question')) or '（无）'}",
         f"机器人之前的回答（提问人觉得没解决）：{redact_secrets(entry.get('answer')) or '（无）'}",
         f"团队里的人回的话：{redact_secrets(instruction)}",
     ]
+    if is_answer:
+        parts.append("这句话已经确认是要告诉提问人的，不用判断是不是答案，直接改写，输出 answer 为 true。")
     return [{"role": "system", "content": REWRITE_SYSTEM_PROMPT}, {"role": "user", "content": "\n\n".join(parts)}]
 
 
@@ -1552,7 +1559,7 @@ def format_ticket_draft(number: int, entry: dict, group_label: str, draft: str, 
         "",
         escape_markup(draft),
         "",
-        f"群主、管理员或客服点「✅ 发送」发出去，点「❌ 不发」作废；要改说法，引用这条消息再回一句。"
+        f"点「✅ 发送」发出去，点「❌ 不发」作废；要改说法，引用这条消息再回一句。"
         f"没有按钮时回复：发送 {number} / 不发 {number}。",
     ])
 
@@ -1577,98 +1584,15 @@ def format_ticket_expired(number: int, entry: dict, group_label: str) -> str:
 
 TICKET_REWRITE_FAILED = "没改写成功，请稍后再试，或者直接到群里回复。"
 ROLE_MEMORY_SECONDS = 3600  # a role seen in someone's message stands in for a click's missing one
-NEEDS_SENDER = "不在客服名单里"
-
-
-def format_sender_only(role: str) -> str:
-    """Reply when someone in the admin group who may not send tries 发送 / 不发 / 撤回 / [🗑 删掉]."""
-    now = f"（你现在是{_ROLE_LABELS.get(role, role)}）" if role else ""
-    return f"{TICKET_SEND_WHAT}只有群主、管理员和客服能用{now}，没有执行。群主或管理员可以发「设为客服 @你」。"
 
 
 def format_click_role_unknown(command: TicketCommand) -> str:
-    """A click from someone the bot cannot place: not on the support list and no recent message
-    carrying a role. A text command carries the role."""
+    """A click from someone whose role the bot has not seen lately (a click carries none and the
+    member API is closed to the bot). A text command carries the role."""
     word = {"send": "发送", "drop": "不发", "recall": "撤回", "forget": "删知识"}.get(command.op, "发送")
     target = command.number
-    return (f"按钮里没有你在负责人群的身份，这次没有执行（{TICKET_SEND_WHAT}只有群主、管理员和客服能用）。"
+    return (f"按钮里没有你在负责人群的身份，这次没有执行（{TICKET_SEND_WHAT}只有负责人群的群主和管理员能用）。"
             f"请 @我 发：{word} {target}")
-
-
-# ── Support list (issue #85): who in the admin group may send replies besides its owner and admins ──
-
-SUPPORT_FILENAME = "qq_support_members.json"
-SUPPORT_LIST_COMMAND = "客服名单"
-_SUPPORT_RE = re.compile(r"^\s*(设为客服|取消客服)\s*$")
-SUPPORT_MAX_MEMBERS = 200
-
-
-def parse_support_command(text: str) -> Optional[str]:
-    """"add" / "remove" for 设为客服 / 取消客服 (the people are the @-mentions), "list" for 客服名单."""
-    text = str(text or "").strip()
-    if text == SUPPORT_LIST_COMMAND:
-        return "list"
-    match = _SUPPORT_RE.match(text)
-    if match:
-        return "add" if match.group(1) == "设为客服" else "remove"
-    return None
-
-
-class SupportMembers:
-    """``{"members": {openid: {"name", "by", "at"}}}`` in a JSON file (mode 600)."""
-
-    def __init__(self, path: Path):
-        self.path = Path(path)
-        self._members: Optional[dict] = None
-
-    def _load(self) -> dict:
-        if self._members is None:
-            members: dict = {}
-            try:
-                with open(self.path, encoding="utf-8") as fh:
-                    raw = json.load(fh)
-                if isinstance(raw, dict) and isinstance(raw.get("members"), dict):
-                    members = {str(k): v for k, v in raw["members"].items() if k and isinstance(v, dict)}
-            except FileNotFoundError:
-                pass
-            except Exception as exc:
-                logger.warning("QQ group admin: unreadable support list %s (%s); starting empty", self.path, exc)
-            self._members = members
-        return self._members
-
-    def _save(self) -> None:
-        from utils import atomic_json_write
-        atomic_json_write(self.path, {"members": self._load()}, indent=2, mode=0o600)
-
-    def __contains__(self, openid: str) -> bool:
-        return bool(openid) and openid in self._load()
-
-    def add(self, openid: str, name: str, by: str, now: float) -> bool:
-        members = self._load()
-        if openid in members or len(members) >= SUPPORT_MAX_MEMBERS:
-            return False
-        members[openid] = {"name": name, "by": by, "at": int(now)}
-        self._save()
-        return True
-
-    def remove(self, openid: str) -> bool:
-        if self._load().pop(openid, None) is None:
-            return False
-        self._save()
-        return True
-
-    def entries(self) -> list:
-        return sorted(self._load().items(), key=lambda kv: kv[1].get("at", 0))
-
-
-def format_support_list(rows) -> str:
-    if not rows:
-        return "客服名单是空的。群主或管理员 @我 发「设为客服 @某人」加人。现在只有群主和管理员能直接发回答。"
-    lines = [f"客服名单（{len(rows)} 人，除了群主和管理员，这些人回答工单也直接发给客户）："]
-    for openid, entry in rows:
-        lines.append(f"- {clean_name(entry.get('name')) or '（无昵称）'}（{openid[:8]}）")
-    lines.append("加人：设为客服 @某人；去掉：取消客服 @某人")
-    return "\n".join(lines)
 
 
 # ── Learning from team replies (issues #25, #85) ──
@@ -2282,10 +2206,9 @@ ADMIN_GROUP_HELP = "\n".join([
     f"- {LEAVES_COMMAND} / {BLACKLIST_COMMAND} / 拉黑 N / 移出黑名单 N：机器人黑名单（移出黑名单只有本群群主和管理员能用）",
     "- 公告 正文 / 公告全体 正文 / 确认发送 确认码 / 取消：给所有客户群发公告（本群群主和管理员能起草，只有起草人能确认）",
     f"- {SPAM_STATS_COMMAND} / {SELF_CHECK_COMMAND}",
-    "- 引用转人工工单回一句（或：回复 N 内容）：我润色后发给提问人（群主、管理员和客服直接发，其他人的等他们点发送）",
-    "- 发送 N / 不发 N / 撤回 N：处理工单 N 的草稿、撤回发错的回答；入库 N：重试入库",
-    f"- {LEARNED_LIST_COMMAND} / 删知识 N：看、删写进知识库的内容",
-    f"- 设为客服 @某人 / 取消客服 @某人 / {SUPPORT_LIST_COMMAND}：谁能直接发回答（加减人只有本群群主和管理员能用）",
+    "- 引用转人工工单回一句（或：回复 N 内容）：我润色后发给提问人（只有本群群主和管理员能用）",
+    "- 发送 N / 不发 N / 撤回 N：处理工单 N 的草稿、撤回发错的回答；入库 N：重试入库（只有本群群主和管理员能用）",
+    f"- {LEARNED_LIST_COMMAND} / 删知识 N：看、删写进知识库的内容（删只有本群群主和管理员能用）",
     "发「使用说明」看每个功能怎么用。",
 ])
 
@@ -2299,20 +2222,18 @@ ADMIN_GROUP_GUIDE = "\n".join([
     "我自动处理不了的入群申请（没带近期订单号、QQ 提示有风险等）会发到这里，编号 N。"
     "点「✅ 通过 / ❌ 拒绝」，或者 @我 发：通过 N / 拒绝 N。",
     "",
-    "2. 转人工工单",
+    "2. 转人工工单（群主和管理员）",
     "客户点了「没解决，转人工」，这里会收到「🙋 转人工工单 N」，写着问题和我原来的回答。",
     "要回答：引用这条工单回一句，说清楚要告诉客户什么（例：让他用国际站，再重新建一个 key）。"
     "我会改写成对客户说的话，直接到原群引用他的提问、@他发出去，这里回一条「已发到…」。"
     "消息范围不是「获取群内全部消息」时，引用的同时要 @我；也可以发：回复 N 要告诉客户的话。",
-    "- 谁能直接发：本群群主、管理员和客服名单里的人。其他人回答的，我先发草稿，等他们点「✅ 发送」。",
-    "- 涉及退款、金额、价格、到账时间、承诺、微信号手机号、非官方链接的，也先发草稿等确认。",
+    "- 涉及退款、金额、价格、到账时间、承诺、微信号手机号、非官方链接的，先发草稿，点「✅ 发送」才发。",
     "- 发错了：2 分钟内点「↩️ 撤回」或发：撤回 N（写进知识库的也一起删掉）。",
     "- 只是讨论、不像给客户的答案的话，我不会发。",
     "- 客户提问超过 1 小时就不能回复这条提问了（QQ 的限制），要直接到群里回复。",
     "发出去以后，我会把问题和回答整理成一条通用问答，直接写进知识库，以后别人问类似的问题我会照着答；"
     "只适用于这个人的（比如「已经给你退款了」）不入库。写错了点「🗑 删掉」或发：删知识 N。"
     f"{LEARNED_LIST_COMMAND}：看写进去的内容；每周一上午我会把上周入库的发一份清单。",
-    f"客服名单：设为客服 @某人 / 取消客服 @某人（群主和管理员能用），{SUPPORT_LIST_COMMAND}：看名单。",
     "",
     "3. 踢人和黑名单",
     "- 已经进群、但申请内容命中拒绝名单的人会发到这里：点「🚫 踢出 / ⛔ 踢出并拉黑 / 忽略」，或者 @我 发：踢出 N / 踢出拉黑 N / 忽略 N",

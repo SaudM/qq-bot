@@ -108,8 +108,6 @@ class GroupAdminQQAdapter(QQAdapter):
         self._ga_tickets = ga.TicketStore(Path(ga_pending_path or default_pending).parent / ga.TICKETS_FILENAME)
         self._ga_learned = ga.LearnedStore(Path(ga_pending_path or default_pending).parent / ga.LEARNED_FILENAME)
         self._ga_digest = ga.DigestState(Path(ga_pending_path or default_pending).parent / ga.DIGEST_FILENAME)
-        self._ga_support_members = ga.SupportMembers(
-            Path(ga_pending_path or default_pending).parent / ga.SUPPORT_FILENAME)
         self._ga_ticket_busy: set = set()  # ticket numbers being drafted or sent: one at a time (issue #83)
         # (admin group, member) -> (member_role, monotonic time) from their last message: a button click
         # carries no role, and the member API may be closed to the bot (issue #83). Memory only.
@@ -468,7 +466,7 @@ class GroupAdminQQAdapter(QQAdapter):
             logger.info("[%s] Owner ticket command (not sent to agent): %s %d", self._log_tag, ticket.op,
                         ticket.number)
             target = ("c2c", user_openid)
-            await self._ga_ticket_command(ticket, "群主", True, self._ga_message_responder(target, msg_id))
+            await self._ga_ticket_command(ticket, "群主", self._ga_message_responder(target, msg_id))
             return
         if is_owner and ga.is_self_check_command(content):
             logger.info("[%s] Owner self-check command intercepted (not sent to agent)", self._log_tag)
@@ -1074,13 +1072,16 @@ class GroupAdminQQAdapter(QQAdapter):
         if ticket is not None:
             logger.info("[%s] Admin group ticket command: %s %d by member=%s", self._log_tag, ticket.op,
                         ticket.number, member[:8])
-            may_send, _ = await self._ga_may_send(group_openid, member, author)
-            await self._ga_ticket_command(ticket, actor, may_send, self._ga_message_responder(target, msg_id))
-            return
-        support_op = ga.parse_support_command(text)
-        if support_op is not None:
-            await self._ga_support_command(support_op, group_openid, member, author, content, mentions, target,
-                                           msg_id)
+            may_answer, role = await self._ga_may_answer(group_openid, member, author)
+            if may_answer:
+                await self._ga_ticket_command(ticket, actor, self._ga_message_responder(target, msg_id))
+            elif quote_only:  # a plain member quoting a ticket to talk about it: just chat
+                logger.info("[%s] Admin group ticket quote by a plain member ignored: member=%s", self._log_tag,
+                            member[:8])
+            else:
+                logger.info("[%s] Admin group %s refused: member=%s role=%s", self._log_tag, ga.TICKET_SEND_WHAT,
+                            member[:8], role or "unknown")
+                await self._ga_reply(target, ga.format_manager_only(ga.TICKET_SEND_WHAT, role), msg_id)
             return
         command = ga.parse_owner_command(text)
         if command is not None:
@@ -1110,9 +1111,9 @@ class GroupAdminQQAdapter(QQAdapter):
         elif ga.is_learned_list_command(text):
             reply = ga.format_learned_list(self._ga_learned.recent())
         elif ga.parse_unlearn_command(text) is not None:
-            may_send, role = await self._ga_may_send(group_openid, member, author)
-            reply = (await self._ga_unlearn(ga.parse_unlearn_command(text), actor) if may_send
-                     else ga.format_sender_only(role))
+            if not await self._ga_manager_ok(group_openid, member, author, "删知识", target, msg_id):
+                return
+            reply = await self._ga_unlearn(ga.parse_unlearn_command(text), actor)
         elif ga.is_spam_stats_command(text):
             reply = await self._ga_spam_stats_reply()
         elif await self._ga_broadcast_step(cfg, text, target, member, actor, msg_id):
@@ -1490,10 +1491,12 @@ class GroupAdminQQAdapter(QQAdapter):
             logger.warning("[%s] Could not save the ticket for answer %s: %s", self._log_tag, qa_id, exc)
         ticket = ga.format_ticket(record, await self._ga_group_label(record["group_openid"]),
                                   time.strftime("%m-%d %H:%M", time.localtime(now)), number)
-        if await self._ga_notify(ticket, what=f"Ticket for answer {qa_id}"):
+        reached = await self._ga_notify(ticket, what=f"Ticket for answer {qa_id}")
+        if reached:
             logger.info("[%s] Answer %s escalated to the %s", self._log_tag, qa_id,
                         "admin group" if cfg.admin_group else "owner")
-        await self._ga_reply_to_click(group_openid, event_id, ga.ESCALATED_REPLY, chat_type="group")
+        await self._ga_reply_to_click(group_openid, event_id,
+                                      ga.ESCALATED_REPLY if reached else ga.ESCALATE_FAILED_REPLY, chat_type="group")
 
     # ── Team replies to tickets (issues #83, #85) ──
 
@@ -1536,17 +1539,15 @@ class GroupAdminQQAdapter(QQAdapter):
     def _ga_forget_keyboard(self, number: int, learned: int) -> "_Keyboard":
         return self._ga_ticket_buttons(number, [("forget", "🗑 删掉", "已删掉", 0)], f"请回复：删知识 {learned}")
 
-    async def _ga_may_send(self, group_openid: str, member_openid: str, author: dict) -> tuple:
-        """``(may send, role)`` for someone in the admin group: its owner or an admin, or on the support
-        list. The role comes from the message, else from a recent message (``_ga_member_role``)."""
-        if member_openid and member_openid in self._ga_support_members:
-            return True, "support"
+    async def _ga_may_answer(self, group_openid: str, member_openid: str, author: dict) -> tuple:
+        """``(may answer tickets, role)`` for someone in the admin group: only its owner and admins. The
+        role comes from the message, else from a recent message (``_ga_member_role``)."""
         role = await self._ga_member_role(group_openid, member_openid, author)
         return role in ga.ADMIN_GROUP_MANAGER_ROLES, role
 
     async def _ga_on_ticket_click(self, d: dict, event) -> None:
         """[✅ 发送 / ❌ 不发] under a draft, [↩️ 撤回] under a receipt, [🗑 删掉] under a learned Q&A: in the
-        admin group only its owner, an admin or someone on the support list; in a DM only the owner."""
+        admin group only its owner or an admin; in a DM only the owner."""
         if not event.id or self._dedup.is_duplicate(f"group-admin-click:{event.id}"):
             return
         cfg = self._ga_config()
@@ -1569,28 +1570,25 @@ class GroupAdminQQAdapter(QQAdapter):
         respond = self._ga_click_responder(target, event_id)
         actor = "群主"
         if in_admin_group:
-            may_send, role = await self._ga_may_send(group_openid, operator, {})
-            if not may_send:
+            may_answer, role = await self._ga_may_answer(group_openid, operator, {})
+            if not may_answer:
                 logger.info("[%s] Admin group ticket button refused: member=%s role=%s", self._log_tag, operator[:8],
                             role or "unknown")
-                await respond(ga.format_sender_only(role) if role else ga.format_click_role_unknown(command))
+                await respond(ga.format_manager_only(ga.TICKET_SEND_WHAT, role) if role else
+                              ga.format_click_role_unknown(command))
                 return
             actor = await self._ga_actor(group_openid, operator)
         logger.info("[%s] Ticket button: %s %d by %s", self._log_tag, command.op, command.number,
                     f"admin group member={operator[:8]}" if in_admin_group else "owner")
-        await self._ga_ticket_command(command, actor, True, respond)
+        await self._ga_ticket_command(command, actor, respond)
 
-    async def _ga_ticket_command(self, command: ga.TicketCommand, actor: str, may_send: bool, respond) -> None:
-        """A reply to ticket N, or 发送 / 不发 / 撤回 / 入库 N / [🗑 删掉]. *may_send*: the sender may send
-        to customers (checked by the caller); a reply from anyone else becomes a draft. *respond*
-        answers them."""
+    async def _ga_ticket_command(self, command: ga.TicketCommand, actor: str, respond) -> None:
+        """A reply to ticket N, or 发送 / 不发 / 撤回 / 入库 N / [🗑 删掉], already checked to come from the
+        admin group's owner or an admin (or the owner in a DM). *respond* answers them."""
         number = command.number
         entry = self._ga_tickets.get(number)
         if entry is None:
             await respond(f"没有编号 {number} 的工单（工单只留最近 30 天）。")
-            return
-        if command.op != "reply" and not may_send:
-            await respond(ga.format_sender_only("member"))
             return
         if command.op == "recall":
             await self._ga_ticket_recall(number, entry, actor, respond)
@@ -1630,35 +1628,34 @@ class GroupAdminQQAdapter(QQAdapter):
                     return
                 await self._ga_ticket_send(number, entry, label, actor, respond)
             else:
-                await self._ga_ticket_reply(number, entry, label, command.text, actor, may_send, respond)
+                await self._ga_ticket_reply(number, entry, label, command.text, actor, respond)
         finally:
             self._ga_ticket_busy.discard(number)
 
-    async def _ga_ticket_reply(self, number: int, entry: dict, label: str, text: str, actor: str, may_send: bool,
-                               respond) -> None:
+    async def _ga_ticket_reply(self, number: int, entry: dict, label: str, text: str, actor: str, respond) -> None:
         """Someone's words for ticket N: an answer is rewritten and sent (or drafted), anything else is not."""
         instruction = text[:ga.TICKET_INSTRUCTION_MAX]
+        sensitive = bool(ga.sensitive_reasons(instruction))  # confirmed by a person anyway: no is-it-an-answer check
         try:
-            result = await self._ga_rewrite(ga.rewrite_messages(entry, instruction))
+            result = await self._ga_rewrite(ga.rewrite_messages(entry, instruction, is_answer=sensitive))
         except Exception as exc:
             logger.warning("[%s] Ticket %d rewrite failed: %s", self._log_tag, number, type(exc).__name__)
             await respond(ga.TICKET_REWRITE_FAILED)
             return
-        if "not_answer" in result:
+        if "not_answer" in result and not sensitive:
             logger.info("[%s] Ticket %d: reply is not an answer, not sent", self._log_tag, number)
             await respond(ga.format_not_answer(number, result["not_answer"]))
             return
-        draft = result["reply"]
+        draft = result.get("reply") or ga.clean_draft(instruction)  # the model still said no: the words as given
         entry = self._ga_tickets.update(number, instruction=instruction, draft=draft, drafted_by=actor) or entry
         reasons = ga.sensitive_reasons(instruction, draft)
-        if may_send and not reasons:
+        if not reasons:
             await self._ga_ticket_send(number, entry, label, actor, respond)
             return
-        why = "涉及" + "、".join(reasons) if reasons else f"{actor or '回答的人'}{ga.NEEDS_SENDER}"
         self._ga_tickets.update(number, status="drafted")
-        logger.info("[%s] Ticket %d drafted for confirmation (%s)", self._log_tag, number,
-                    "sensitive: " + ",".join(reasons) if reasons else "not a sender")
-        await respond(ga.format_ticket_draft(number, entry, label, draft, why), keyboard=self._ga_draft_keyboard(number))
+        logger.info("[%s] Ticket %d drafted for confirmation (sensitive: %s)", self._log_tag, number, ",".join(reasons))
+        await respond(ga.format_ticket_draft(number, entry, label, draft, "涉及" + "、".join(reasons)),
+                      keyboard=self._ga_draft_keyboard(number))
 
     async def _ga_llm_text(self, task: str, messages: list, max_tokens: int = 800) -> str:
         """One call to the main model through Hermes' auxiliary client: the reply's content only
@@ -1787,38 +1784,6 @@ class GroupAdminQQAdapter(QQAdapter):
         self._ga_digest.save(week)
         if rows and await self._ga_notify(ga.format_weekly_digest(rows), what="Weekly learned digest"):
             logger.info("[%s] Weekly learned digest sent: %d entries", self._log_tag, len(rows))
-
-    # ── Support list (issue #85) ──
-
-    async def _ga_support_command(self, op: str, group_openid: str, member: str, author: dict, content: str,
-                                  mentions, target: tuple, msg_id: str) -> None:
-        if op == "list":
-            await self._ga_reply(target, ga.format_support_list(self._ga_support_members.entries()), msg_id)
-            return
-        what = "设为客服" if op == "add" else "取消客服"
-        if not await self._ga_manager_ok(group_openid, member, author, what, target, msg_id):
-            return
-        bot_id = await self._ga_bot_openid(group_openid)
-        people = [str(m.get("member_openid") or m.get("id") or "") for m in mentions or ()
-                  if isinstance(m, dict) and not m.get("bot") and not m.get("is_you") and m.get("scope") != "all"]
-        people += [token.strip("<@!>") for token in _MENTION_TOKEN_RE.findall(content or "")]
-        people = [p for p in dict.fromkeys(people) if p and p != bot_id and _OPENID_RE.match(p) and p != "all"]
-        if not people:
-            await self._ga_reply(target, f"{what}要 @ 上那个人，例如：{what} @小李", msg_id)
-            return
-        done, skipped = [], []
-        for person in people:
-            name = await self._ga_actor(group_openid, person)
-            ok = (self._ga_support_members.add(person, name, member, time.time()) if op == "add"
-                  else self._ga_support_members.remove(person))
-            (done if ok else skipped).append(name)
-        logger.info("[%s] Support list %s by member=%s: %d changed", self._log_tag, op, member[:8], len(done))
-        parts = []
-        if done:
-            parts.append(f"已{'加进' if op == 'add' else '移出'}客服名单：{'、'.join(done)}。")
-        if skipped:
-            parts.append(f"{'、'.join(skipped)}{'已经在名单里了' if op == 'add' else '本来就不在名单里'}。")
-        await self._ga_reply(target, "".join(parts), msg_id)
 
     @staticmethod
     def _ga_command_kind(command: ga.OwnerCommand) -> str:
