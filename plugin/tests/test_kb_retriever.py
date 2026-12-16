@@ -322,3 +322,4 @@ def test_delete_row_and_learned_source_is_not_cited(monkeypatch):
         asyncio.run(retriever.delete_row("1"))
     block = kb.format_kb_context([hit("401 怎么办", 0.9, source="qq-bot工单 3"), hit("别的", 0.8)])
     assert "qq-bot工单" not in block and "来源：https://docs.example.invalid/x" in block
+    assert kb.LEARNED_SOURCE_LINE in block  # or the model makes a link up (12-16)

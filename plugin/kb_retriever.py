@@ -35,6 +35,7 @@ SEARCH_TEST_PATH = "/api/openapi/kb/searchTest"
 PUSH_DATA_PATH = "/api/openapi/kb/pushData"  # issue #25: answers the team confirmed
 DEL_DATA_PATH = "/api/openapi/kb/delDataById"
 WRITE_TIMEOUT = 15.0
+LEARNED_SOURCE_LINE = "来源：无（团队客服整理的回答，没有链接，回答末尾不要附来源）"
 LEARNED_SOURCE_PREFIX = "qq-bot工单"  # source of a taught answer: "qq-bot工单 12", to find them in LMU's console
 FIND_ATTEMPTS, FIND_GAP = 5, 2.0  # pushData returns no id; the row is searchable ~3 s later (12-16 probe)
 HYBRID_PATH = "/api/openapi/kb/hybridSearch"
@@ -206,7 +207,10 @@ def _entry(index: int, hit: dict) -> str:
     answer, source = _clean(hit.get("answer")), _clean(hit.get("source"))
     if answer:
         lines.append(f"答：{answer}")
-    if source and not source.startswith(LEARNED_SOURCE_PREFIX):  # a taught answer's label is not a link to cite
+    if source.startswith(LEARNED_SOURCE_PREFIX):
+        # a taught answer has no link; told nothing, the model invents one to follow persona rule 11 (12-16)
+        lines.append(LEARNED_SOURCE_LINE)
+    elif source:
         lines.append(f"来源：{source}")
     return "\n".join(lines)
 
