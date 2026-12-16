@@ -106,6 +106,7 @@ class GroupAdminQQAdapter(QQAdapter):
         self._ga_kicks = ga.KickStore(Path(ga_pending_path or default_pending).parent / ga.KICK_FILENAME)
         self._ga_support = ga.SupportStore()
         self._ga_tickets = ga.TicketStore(Path(ga_pending_path or default_pending).parent / ga.TICKETS_FILENAME)
+        self._ga_learned = ga.LearnedStore(Path(ga_pending_path or default_pending).parent / ga.LEARNED_FILENAME)
         self._ga_ticket_busy: set = set()  # ticket numbers being drafted or sent: one at a time (issue #83)
         # (admin group, member) -> (member_role, monotonic time) from their last message: a button click
         # carries no role, and the member API may be closed to the bot (issue #83). Memory only.
@@ -468,6 +469,13 @@ class GroupAdminQQAdapter(QQAdapter):
         if is_owner and ga.is_leaves_command(content):
             logger.info("[%s] Owner leaves command intercepted (not sent to agent)", self._log_tag)
             await self._ga_send_leaves(("c2c", user_openid), msg_id)
+            return
+        if is_owner and ga.is_learned_list_command(content):
+            await self._ga_reply_owner(user_openid, ga.format_learned_list(self._ga_learned.recent()), msg_id)
+            return
+        if is_owner and ga.parse_unlearn_command(content) is not None:
+            await self._ga_reply_owner(user_openid, await self._ga_unlearn(ga.parse_unlearn_command(content), "owner"),
+                                       msg_id)
             return
         if is_owner and ga.is_blacklist_command(content):
             logger.info("[%s] Owner blacklist command intercepted (not sent to agent)", self._log_tag)
@@ -1055,7 +1063,8 @@ class GroupAdminQQAdapter(QQAdapter):
         if ticket is not None:
             logger.info("[%s] Admin group ticket command: %s %d by member=%s", self._log_tag, ticket.op,
                         ticket.number, member[:8])
-            if await self._ga_manager_ok(group_openid, member, author, ga.TICKET_REPLY_WHAT, target, msg_id):
+            what = ga.LEARN_WHAT if ticket.op in ("learn", "skip") else ga.TICKET_REPLY_WHAT
+            if await self._ga_manager_ok(group_openid, member, author, what, target, msg_id):
                 await self._ga_ticket_command(ticket, target, actor, self._ga_message_responder(target, msg_id))
             return
         command = ga.parse_owner_command(text)
@@ -1083,6 +1092,12 @@ class GroupAdminQQAdapter(QQAdapter):
             return
         elif ga.is_blacklist_command(text):
             reply = await self._ga_blacklist_reply()
+        elif ga.is_learned_list_command(text):
+            reply = ga.format_learned_list(self._ga_learned.recent())
+        elif ga.parse_unlearn_command(text) is not None:
+            if not await self._ga_manager_ok(group_openid, member, author, "删知识", target, msg_id):
+                return
+            reply = await self._ga_unlearn(ga.parse_unlearn_command(text), by)
         elif ga.is_spam_stats_command(text):
             reply = await self._ga_spam_stats_reply()
         elif await self._ga_broadcast_step(cfg, text, target, member, actor, msg_id):
@@ -1527,7 +1542,8 @@ class GroupAdminQQAdapter(QQAdapter):
             if role not in ga.ADMIN_GROUP_MANAGER_ROLES:
                 logger.info("[%s] Admin group %s refused: member=%s role=%s", self._log_tag, ga.TICKET_REPLY_WHAT,
                             operator[:8], role or "unknown")
-                await respond(ga.format_manager_only(ga.TICKET_REPLY_WHAT, role) if role else
+                what = ga.LEARN_WHAT if command.op in ("learn", "skip") else ga.TICKET_REPLY_WHAT
+                await respond(ga.format_manager_only(what, role) if role else
                               ga.format_click_role_unknown(command))
                 return
             actor = await self._ga_actor(group_openid, operator)
@@ -1541,6 +1557,9 @@ class GroupAdminQQAdapter(QQAdapter):
         entry = self._ga_tickets.get(number)
         if entry is None:
             await respond(f"没有编号 {number} 的工单（工单只留最近 30 天）。")
+            return
+        if command.op in ("learn", "skip"):
+            await self._ga_learn_decision(command, entry, actor, respond)
             return
         if entry.get("status") == "sent":
             await respond(f"工单 {number} 已经由 {entry.get('sent_by') or '别人'} 回复过了。")
@@ -1582,14 +1601,18 @@ class GroupAdminQQAdapter(QQAdapter):
         logger.info("[%s] Ticket %d drafted (%d chars)", self._log_tag, number, len(draft))
         await respond(ga.format_ticket_draft(number, entry, label, draft), keyboard=self._ga_ticket_keyboard(number))
 
-    async def _ga_rewrite(self, messages: list) -> str:
-        """The model's rewrite of a team reply (the main model, through Hermes' auxiliary client)."""
+    async def _ga_llm_text(self, task: str, messages: list, max_tokens: int = 800) -> str:
+        """One call to the main model through Hermes' auxiliary client: the reply's content only
+        (never the model's reasoning)."""
         from agent.auxiliary_client import async_call_llm
         response = await asyncio.wait_for(
-            async_call_llm(task="qq_ticket_reply", messages=messages, temperature=0.3, max_tokens=800,
-                           timeout=30.0), timeout=45.0)
-        message = response.choices[0].message  # content only: never send the model's reasoning
-        draft = ga.clean_draft(getattr(message, "content", "") or "")
+            async_call_llm(task=task, messages=messages, temperature=0.3, max_tokens=max_tokens, timeout=30.0),
+            timeout=45.0)
+        return str(getattr(response.choices[0].message, "content", "") or "")
+
+    async def _ga_rewrite(self, messages: list) -> str:
+        """The model's rewrite of a team reply."""
+        draft = ga.clean_draft(await self._ga_llm_text("qq_ticket_reply", messages))
         if not draft:
             raise ValueError("empty rewrite")
         return draft
@@ -1613,6 +1636,96 @@ class GroupAdminQQAdapter(QQAdapter):
         self._ga_chat.record(group_openid, BOT_SPEAKER, kb.neutralize_tags(draft), time.time())
         logger.info("[%s] Ticket %d reply sent to group=%s", self._log_tag, number, group_openid[:8])
         await respond(f"工单 {number} 的回答已发到「{label}」，引用了 {ga.who(entry)} 的提问。")
+        if self._kb.enabled:  # issue #25: offer the answer for the knowledge base
+            await self._ga_offer_learning(number, entry, respond)
+
+    # ── Learning from team replies (issue #25) ──
+
+    async def _ga_offer_learning(self, number: int, entry: dict, respond) -> None:
+        """Have the model turn the sent answer into a general Q&A and ask whether to write it in."""
+        try:
+            qa = await self._ga_distill(entry)
+        except Exception as exc:
+            logger.warning("[%s] Ticket %d distill failed: %s", self._log_tag, number, type(exc).__name__)
+            await respond(f"工单 {number} 没整理成通用问答（{type(exc).__name__}），这次不入库。")
+            return
+        if "skip" in qa:
+            self._ga_tickets.update(number, learn_status="not_general")
+            logger.info("[%s] Ticket %d not offered for the knowledge base: not general", self._log_tag, number)
+            await respond(ga.format_learn_skipped_by_model(number, qa["skip"]))
+            return
+        self._ga_tickets.update(number, learn_status="proposed", learn_q=qa["question"], learn_a=qa["answer"])
+        logger.info("[%s] Ticket %d offered for the knowledge base", self._log_tag, number)
+        await respond(ga.format_learn_card(number, qa), keyboard=self._ga_learn_keyboard(number))
+
+    async def _ga_distill(self, entry: dict) -> dict:
+        text = await self._ga_llm_text("qq_ticket_learn", ga.distill_messages(entry), max_tokens=800)
+        return ga.parse_distilled(text, self._ga_config().order_prefix)
+
+    async def _ga_learn_decision(self, command: ga.TicketCommand, entry: dict, actor: str, respond) -> None:
+        number = command.number
+        status = entry.get("learn_status", "")
+        if status == "learned":
+            await respond(f"工单 {number} 已经写进知识库了（知识 {entry.get('learned_number')}），"
+                          f"要删掉回复：删知识 {entry.get('learned_number')}")
+            return
+        if status == "skipped":
+            await respond(f"工单 {number} 已经由 {entry.get('learn_by') or '别人'} 定为不入库。")
+            return
+        if status != "proposed" or not entry.get("learn_q"):
+            await respond(f"工单 {number} 还没有可以入库的问答（回答发出去以后我才会整理）。")
+            return
+        if command.op == "skip":
+            self._ga_tickets.update(number, learn_status="skipped", learn_by=actor)
+            logger.info("[%s] Ticket %d: not written into the knowledge base", self._log_tag, number)
+            await respond(f"工单 {number} 不入库。")
+            return
+        if number in self._ga_ticket_busy:
+            await respond(f"工单 {number} 正在入库，请稍等。")
+            return
+        self._ga_ticket_busy.add(number)
+        try:
+            row_id = await self._kb.push_qa(entry["learn_q"], entry["learn_a"], f"{kb.LEARNED_SOURCE_PREFIX} {number}")
+        except Exception as exc:
+            logger.warning("[%s] Ticket %d knowledge base write failed: %s", self._log_tag, number, exc)
+            await respond(f"工单 {number} 没写进知识库（{str(exc)[:80]}）。可以稍后再发：入库 {number}")
+            return
+        finally:
+            self._ga_ticket_busy.discard(number)
+        learned = self._ga_learned.add(entry["learn_q"], entry["learn_a"], row_id or "", number, actor, time.time())
+        self._ga_tickets.update(number, learn_status="learned", learned_number=learned, learn_by=actor)
+        logger.info("[%s] Ticket %d written into the knowledge base as learned %d (row %s)", self._log_tag, number,
+                    learned, row_id or "not found")
+        tail = (f"要删掉回复：删知识 {learned}" if row_id else
+                "写进去了，但没查到它在知识库里的编号，要删的话只能到 LMU 后台删。")
+        await respond(f"工单 {number} 已写进知识库（知识 {learned}），别人问类似的问题我会照着答。{tail}")
+
+    async def _ga_unlearn(self, learned: int, by: str) -> str:
+        entry = self._ga_learned.get(learned)
+        if entry is None:
+            return f"没有编号 {learned} 的知识（发「{ga.LEARNED_LIST_COMMAND}」看编号）。"
+        if not entry.get("row_id"):
+            return f"知识 {learned} 写入时没查到它在知识库里的编号，请到 LMU 后台删（来源是「{kb.LEARNED_SOURCE_PREFIX} {entry.get('ticket')}」）。"
+        try:
+            await self._kb.delete_row(entry["row_id"])
+        except Exception as exc:
+            logger.warning("[%s] Learned %d delete failed: %s", self._log_tag, learned, exc)
+            return f"知识 {learned} 没删掉（{str(exc)[:80]}），请稍后再试。"
+        self._ga_learned.pop(learned)
+        logger.info("[%s] Learned %d deleted from the knowledge base by %s", self._log_tag, learned, by)
+        return f"知识 {learned} 已从知识库删掉。"
+
+    @staticmethod
+    def _ga_learn_keyboard(number: int) -> "_Keyboard":
+        """[✅ 入库] [❌ 不入库], checked like the draft buttons in ``_ga_on_ticket_click``."""
+        def button(op: str, label: str, visited: str, style: int) -> dict:
+            return {"id": f"tk-{op}", "group_id": f"tk-learn-{number}",
+                    "render_data": {"label": label, "visited_label": visited, "style": style},
+                    "action": {"type": 1, "data": ga.ticket_data(op, number), "click_limit": 1,
+                               "permission": {"type": 2},
+                               "unsupport_tips": f"请回复：入库 {number} / 不入库 {number}"}}
+        return _Keyboard({"content": {"rows": [{"buttons": [button("learn", "✅ 入库", "已入库", 1),
+                                                            button("skip", "❌ 不入库", "不入库", 0)]}]}})
 
     @staticmethod
     def _ga_command_kind(command: ga.OwnerCommand) -> str:

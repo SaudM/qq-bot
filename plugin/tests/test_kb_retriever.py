@@ -265,3 +265,60 @@ def test_strip_kb_context():
     assert kb.strip_kb_context(f"怎么退款\n\n{block}") == "怎么退款"
     assert kb.strip_kb_context("普通问题 <kb_context> 在中间") == "普通问题 <kb_context> 在中间"
     assert kb.strip_kb_context("") == ""
+
+
+# ── Writing taught answers (issue #25) ──
+
+class WriteClient:
+    """pushData answer, then searchTest answers in turn; DELETE answers for delDataById."""
+
+    def __init__(self, push, searches, delete=None):
+        self.push, self.searches, self.delete = push, list(searches), delete
+        self.calls = []
+
+    async def post(self, url, json=None, headers=None, timeout=None):
+        self.calls.append(("POST", url, json, headers))
+        if url.endswith(kb.PUSH_DATA_PATH):
+            return FakeResponse(self.push)
+        return FakeResponse(self.searches.pop(0) if self.searches else ok())
+
+    async def request(self, method, url, params=None, headers=None, timeout=None):
+        self.calls.append((method, url, params, headers))
+        return FakeResponse(self.delete)
+
+
+def _writer(client, monkeypatch):
+    monkeypatch.setattr(kb, "FIND_GAP", 0)
+    return kb.LmuKbRetriever(kb.config_from_env(ENV), client=client)
+
+
+def test_push_qa_writes_then_finds_the_row_id(monkeypatch):
+    found = {"id": "10269", "question": "401 怎么办", "answer": "先看余额", "score": 1.0}
+    client = WriteClient({"code": 200, "data": {"insertLen": 1}}, [ok(), ok(hit("别的", 0.9), found)])
+    retriever = _writer(client, monkeypatch)
+    assert asyncio.run(retriever.push_qa("401 怎么办", "先看余额", "qq-bot工单 3")) == "10269"
+    method, url, body, headers = client.calls[0]
+    assert url == URL + kb.PUSH_DATA_PATH and headers["apikey"] == KEY
+    assert body == {"kbId": KB1, "mode": "index", "data": [{"q": "401 怎么办", "a": "先看余额", "source": "qq-bot工单 3"}]}
+    assert [c[2]["text"] for c in client.calls[1:]] == ["401 怎么办", "401 怎么办"]
+
+
+def test_push_qa_not_found_in_time_and_refusals(monkeypatch):
+    retriever = _writer(WriteClient({"code": 200, "data": {"insertLen": 1}}, []), monkeypatch)
+    assert asyncio.run(retriever.push_qa("q", "a", "s")) is None  # written, id unknown
+    for push in ({"code": 200, "data": {"insertLen": 0}}, {"code": 500, "statusText": "无权限"}):
+        retriever = _writer(WriteClient(push, []), monkeypatch)
+        with pytest.raises(kb.KbError):
+            asyncio.run(retriever.push_qa("q", "a", "s"))
+
+
+def test_delete_row_and_learned_source_is_not_cited(monkeypatch):
+    client = WriteClient(None, [], delete={"code": 200, "data": None})
+    retriever = _writer(client, monkeypatch)
+    asyncio.run(retriever.delete_row("10269"))
+    assert client.calls == [("DELETE", URL + kb.DEL_DATA_PATH, {"dataId": "10269"}, {"apikey": KEY})]
+    client.delete = {"code": 500, "statusText": "no"}
+    with pytest.raises(kb.KbError):
+        asyncio.run(retriever.delete_row("1"))
+    block = kb.format_kb_context([hit("401 怎么办", 0.9, source="qq-bot工单 3"), hit("别的", 0.8)])
+    assert "qq-bot工单" not in block and "来源：https://docs.example.invalid/x" in block

@@ -38,6 +38,7 @@ if _PKG not in sys.modules:
 plugin = sys.modules[_PKG]
 ga = sys.modules[f"{_PKG}.group_admin"]
 gaa = sys.modules[f"{_PKG}.group_admin_adapter"]
+kb = sys.modules[f"{_PKG}.kb_retriever"]
 
 from gateway.config import PlatformConfig  # noqa: E402
 from gateway.platforms.base import SendResult  # noqa: E402
@@ -4147,3 +4148,175 @@ def test_guide_only_in_the_admin_group(caplog):
         assert "发「使用说明」" in ga.ADMIN_GROUP_HELP
         env.c2c_message("使用说明")  # the owner's DM: not a command, the agent answers it
         assert env.c2c == [] and env.ingested[-1][1] == "使用说明"
+
+
+# ── Learning from team replies (issue #25) ──
+
+LEARNED_QA = {"question": "Claude Code 报 401 怎么办？", "answer": "先看余额是否用完，充值后重新建一个 key。"}
+
+
+class FakeKbWriter:
+    enabled = True
+
+    def __init__(self, row_id="10269", push_error=None, delete_error=None):
+        self.row_id, self.push_error, self.delete_error = row_id, push_error, delete_error
+        self.pushed, self.deleted = [], []
+
+    async def push_qa(self, question, answer, source):
+        if self.push_error is not None:
+            raise self.push_error
+        self.pushed.append((question, answer, source))
+        return self.row_id
+
+    async def delete_row(self, row_id):
+        if self.delete_error is not None:
+            raise self.delete_error
+        self.deleted.append(row_id)
+
+
+def _learn_env(t, *, distilled=LEARNED_QA, **kb_kwargs):
+    env = _ticket_env(t)
+    env.kb = FakeKbWriter(**kb_kwargs)
+    env.adapter._kb = env.kb
+    env.distilled = []
+
+    async def fake_distill(entry):
+        env.distilled.append(dict(entry))
+        if isinstance(distilled, Exception):
+            raise distilled
+        return dict(distilled)
+
+    env.adapter._ga_distill = fake_distill
+    return env
+
+
+def _sent_ticket(env):
+    number, _ = _open_ticket(env)
+    _admin_say(env, f"回复 {number} 跟他说先充值", role="admin")
+    _admin_say(env, f"发送 {number}", role="admin")
+    return number
+
+
+def test_distilled_answer_parsing_masks_private_details():
+    text = '<think>想</think>结果：{"question": "401 怎么办", "answer": "订单 sub2_20261201aB3kX9mQ 先看余额 ' + KEY + '"}'
+    qa = ga.parse_distilled(text, "sub2_")
+    assert qa == {"question": "401 怎么办", "answer": "订单 （订单号） 先看余额 sk-***"}
+    assert ga.parse_distilled('{"skip": "只适用于他"}') == {"skip": "只适用于他"}
+    assert ga.parse_distilled('{"question": "怎么办？", "answer": "先充值，再重建。"}')["question"] == "怎么办？"
+    for bad in ("没有 JSON", '{"question": "", "answer": "a"}', "[1, 2]"):
+        with pytest.raises(ValueError):
+            ga.parse_distilled(bad)
+    system, user = ga.distill_messages({"question": "401 怎么办", "draft": "先充值"})
+    assert "只适用于这个用户" in system["content"] and "团队给的回答：先充值" in user["content"]
+
+
+def test_sent_reply_is_offered_and_learned_by_a_manager(caplog):
+    with tmpdir() as t:
+        env = _learn_env(t)
+        with caplog.at_level(logging.INFO):
+            number = _sent_ticket(env)
+        assert env.distilled[0]["draft"] == DRAFT
+        card = env.group_sends[-1]
+        assert card[0] == ADMIN and "要不要写进知识库" in card[1] and LEARNED_QA["question"] in card[1]
+        datas = [b["action"]["data"] for row in env.group_keyboards[-1]["content"]["rows"] for b in row["buttons"]]
+        assert datas == [ga.ticket_data("learn", number), ga.ticket_data("skip", number)]
+        assert env.kb.pushed == []  # nothing written before someone decides
+        _admin_click(env, ga.ticket_data("learn", number), operator=TEAM_A)
+        assert env.kb.pushed == [(LEARNED_QA["question"], LEARNED_QA["answer"], f"qq-bot工单 {number}")]
+        assert any("已写进知识库（知识 1）" in body["markdown"]["content"] for _, body in env.posts)
+        assert env.adapter._ga_learned.get(1)["row_id"] == "10269"
+        assert "401" not in caplog.text and "余额" not in caplog.text
+        _admin_say(env, f"入库 {number}", role="admin")  # only once
+        assert len(env.kb.pushed) == 1 and "已经写进知识库了（知识 1）" in env.group_sends[-1][1]
+
+
+def test_plain_members_may_not_learn_or_delete():
+    with tmpdir() as t:
+        env = _learn_env(t)
+        number = _sent_ticket(env)
+        _admin_say(env, f"入库 {number}", member=TEAM_B, role="member")
+        assert env.kb.pushed == [] and "入库只有负责人群的群主和管理员能用" in env.group_sends[-1][1]
+        _admin_say(env, ga.SELF_CHECK_COMMAND, member=TEAM_B, role="member")
+        _admin_click(env, ga.ticket_data("learn", number), operator=TEAM_B)
+        assert env.kb.pushed == []
+        _admin_say(env, f"入库 {number}", role="admin")
+        _admin_say(env, "删知识 1", member=TEAM_B, role="member")
+        assert env.kb.deleted == [] and "删知识只有负责人群的群主和管理员能用" in env.group_sends[-1][1]
+        _admin_say(env, ga.LEARNED_LIST_COMMAND, member=TEAM_B, role="member")  # listing is open
+        assert "1. " in env.group_sends[-1][1] and "Claude Code 报 401" in env.group_sends[-1][1]
+
+
+def test_skip_and_not_general_answers_are_not_written():
+    with tmpdir() as t:
+        env = _learn_env(t)
+        number = _sent_ticket(env)
+        _admin_say(env, f"不入库 {number}", role="admin")
+        assert env.group_sends[-1][1] == f"工单 {number} 不入库。"
+        _admin_say(env, f"入库 {number}", role="admin")
+        assert env.kb.pushed == [] and "定为不入库" in env.group_sends[-1][1]
+    with tmpdir() as t:
+        env = _learn_env(t, distilled={"skip": "只适用于这位用户"})
+        number = _sent_ticket(env)
+        assert "没有建议入库" in env.group_sends[-1][1] and env.group_keyboards[-1] is None
+        _admin_say(env, f"入库 {number}", role="admin")
+        assert env.kb.pushed == [] and "还没有可以入库的问答" in env.group_sends[-1][1]
+
+
+def test_learn_failures_and_no_offer_without_a_knowledge_base():
+    with tmpdir() as t:
+        env = _learn_env(t, push_error=kb.KbError("HTTP 200, code=500 无权限"))
+        number = _sent_ticket(env)
+        _admin_say(env, f"入库 {number}", role="admin")
+        assert "没写进知识库（HTTP 200, code=500 无权限）" in env.group_sends[-1][1]
+        assert env.adapter._ga_tickets.get(number)["learn_status"] == "proposed"  # may try again
+    with tmpdir() as t:
+        env = _learn_env(t, distilled=asyncio.TimeoutError())
+        number = _sent_ticket(env)
+        assert f"工单 {number} 没整理成通用问答" in env.group_sends[-1][1]
+    with tmpdir() as t:
+        env = _learn_env(t)
+        env.kb.enabled = False
+        _sent_ticket(env)
+        assert env.distilled == [] and "已发到「测试群」" in env.group_sends[-1][1]
+
+
+def test_learned_list_and_delete():
+    with tmpdir() as t:
+        env = _learn_env(t)
+        _admin_say(env, ga.LEARNED_LIST_COMMAND, role="admin")
+        assert env.group_sends[-1][1] == "还没有通过工单写进知识库的内容。"
+        number = _sent_ticket(env)
+        _admin_say(env, f"入库 {number}", role="admin")
+        _admin_say(env, "删知识 1", role="admin")
+        assert env.kb.deleted == ["10269"] and "知识 1 已从知识库删掉" in env.group_sends[-1][1]
+        assert env.adapter._ga_learned.get(1) is None
+        _admin_say(env, "删知识 1", role="admin")
+        assert env.group_sends[-1][1].startswith("没有编号 1 的知识")
+    with tmpdir() as t:
+        env = _learn_env(t, row_id=None)  # written, but its id was not found
+        number = _sent_ticket(env)
+        _admin_say(env, f"入库 {number}", role="admin")
+        assert "只能到 LMU 后台删" in env.group_sends[-1][1]
+        _admin_say(env, "删知识 1", role="admin")
+        assert env.kb.deleted == [] and f"来源是「qq-bot工单 {number}」" in env.group_sends[-1][1]
+
+
+def test_owner_learns_in_a_private_chat_without_an_admin_group():
+    with tmpdir() as t:
+        env = _ticket_env(t, admin=False)
+        env.kb = FakeKbWriter()
+        env.adapter._kb = env.kb
+
+        async def fake_distill(entry):
+            return dict(LEARNED_QA)
+
+        env.adapter._ga_distill = fake_distill
+        number, _ = _open_ticket(env)
+        env.c2c_message(f"回复 {number} 跟他说先充值")
+        env.c2c_message(f"发送 {number}")
+        assert "要不要写进知识库" in env.c2c[-1][1] and env.keyboards[-1] is not None
+        env.c2c_message(f"入库 {number}")
+        env.c2c_message(ga.LEARNED_LIST_COMMAND)
+        assert len(env.kb.pushed) == 1 and "Claude Code 报 401" in env.c2c[-1][1]
+        env.c2c_message("删知识 1")
+        assert env.kb.deleted == ["10269"] and env.ingested == []
