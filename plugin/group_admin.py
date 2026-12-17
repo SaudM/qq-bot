@@ -64,6 +64,12 @@ class FollowupRule:
     prompts: tuple
 
 
+# Issue #87: Hermes keeps one session per member per group with no time limit (core retired timed
+# resets), so weeks of old answers, refusals included, ride along with every question and the model
+# copies them. A member who has not asked for this long starts a fresh session.
+DEFAULT_SESSION_IDLE_MINUTES = 120
+
+
 @dataclass(frozen=True)
 class GroupAdminConfig:
     owner_openid: str = ""
@@ -78,6 +84,8 @@ class GroupAdminConfig:
     command_aliases: tuple = ()  # (command without "/", question): quick-command panel items
     chat_window_seconds: int = 300  # after an @, the same member may go on without @ this long; 0 = off
     chat_context_messages: int = 10  # recent group messages passed along with a question; 0 = none
+    # issue #87: a group member's Hermes session starts over after this many idle minutes; 0 = never
+    session_idle_minutes: int = DEFAULT_SESSION_IDLE_MINUTES
     spam_watch: Optional["SpamWatchRules"] = None  # issue #46: count ads and lead-offs; None = off
     wakeup: Optional["WakeupRules"] = None  # private-chat follow-up (issue #48); None = off
     # issue #62: the team's group for notices and owner commands; "" = everything goes to the owner's DM
@@ -356,6 +364,58 @@ def question_part(text: str) -> str:
     return text
 
 
+# ── Refusals and noise (issue #87) ──
+
+# Every refusal in the persona (rule 2) starts with this; such replies are not kept as chat context,
+# or the next question sees "回答不了" above it and tends to refuse again.
+REFUSAL_PREFIX = "这个我回答不了"
+UNREADABLE_TEXT = "暂不能查看该消息内容"  # what QQ sends for message kinds bots cannot see
+NOTHING_TO_READ_REPLY = "没看到内容，麻烦用文字再发一次问题～"
+_QQ_FACE_RE = re.compile(r"<faceType=[^>]*>")
+# Short closing words that end a follow-up window instead of being answered.
+CLOSING_WORDS = frozenset({
+    "好", "好的", "好滴", "好吧", "行", "行吧", "嗯", "嗯嗯", "哦", "哦哦", "ok", "okay", "收到", "了解",
+    "明白", "明白了", "懂了", "知道了", "谢谢", "谢谢你", "多谢", "感谢", "谢啦", "谢了", "thx", "thanks",
+    "可以了", "好了", "解决了", "已解决", "恢复了", "已恢复", "没事了", "搞定", "搞定了",
+})
+_CLOSING_TAIL = "了啊呀哈呢吧啦"  # particles after a closing word; punctuation is gone already
+
+
+def is_refusal(text: Any) -> bool:
+    return str(text or "").lstrip().startswith(REFUSAL_PREFIX)
+
+
+def _letters(text: str) -> str:
+    """*text* without QQ face tags, whitespace, punctuation, symbols and emoji (lower case)."""
+    text = _QQ_FACE_RE.sub("", text)
+    return "".join(ch for ch in text if unicodedata.category(ch)[0] in "LN").lower()
+
+
+def nothing_to_read(text: Any, has_attachments: bool = False) -> bool:
+    """True when a group message carries nothing the model could answer: no text, only emoji, QQ
+    faces or punctuation, or QQ's 「暂不能查看该消息内容」. Images and files count as content."""
+    if has_attachments:
+        return False
+    text = str(text or "")
+    letters = _letters(text)
+    return not letters or letters == UNREADABLE_TEXT
+
+
+def is_closing(text: Any) -> bool:
+    """A short 「好的」「谢谢」「已恢复」-style message that ends the conversation."""
+    rest = _letters(str(text or ""))
+    if not rest or len(rest) > 10:
+        return False
+    while rest:  # 「好的谢谢」「ok了解」: closing words one after another
+        word = next((w for w in sorted(CLOSING_WORDS, key=len, reverse=True) if rest.startswith(w)), None)
+        if word is None:
+            return False
+        rest = rest[len(word):]
+        if rest.strip(_CLOSING_TAIL) == "":  # 「谢谢啦」「好了呀」
+            return True
+    return True
+
+
 def parse_config(data: Any) -> GroupAdminConfig:
     """Build a config from the parsed YAML mapping; raises ValueError on a wrong shape. A bad
     ``welcome_buttons`` only drops the buttons (logged), so review and welcome keep working."""
@@ -378,6 +438,7 @@ def parse_config(data: Any) -> GroupAdminConfig:
         aliases = ()
     window = _int_setting(data, "chat_window_seconds", 300, 0, 3600)
     context = _int_setting(data, "chat_context_messages", 10, 0, MAX_CONTEXT_MESSAGES)
+    idle = _int_setting(data, "session_idle_minutes", DEFAULT_SESSION_IDLE_MINUTES, 0, 7 * 24 * 60)
     try:
         spam_watch = parse_spam_watch(data.get("spam_watch"))
     except ValueError as exc:
@@ -417,6 +478,7 @@ def parse_config(data: Any) -> GroupAdminConfig:
         command_aliases=aliases,
         chat_window_seconds=window,
         chat_context_messages=context,
+        session_idle_minutes=idle,
         spam_watch=spam_watch,
         owner_openid=str(data.get("owner_openid") or "").strip(),
         groups=groups,
