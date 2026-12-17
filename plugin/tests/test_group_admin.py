@@ -1665,6 +1665,139 @@ def test_slash_commands_pass_through_without_context():
         assert env.ingested[0][1] == "/help" and not env.adapter._ga_chat.in_window(GROUP, ALICE, time.time())
 
 
+CARDS_YAML = """guide_cards:
+  cover: https://docs.example.invalid/cover.png
+  cooldown_minutes: 10
+  cards:
+    - url: https://docs.lmuai.ai/cn/docs/tools/claude-code
+      title: Claude Code 接入
+      description: 地址和密钥怎么填。
+    - url: https://docs.lmuai.ai/cn/docs/tools/cc-switch/
+      title: CC Switch 一键导入
+      description: 一键导入配置。
+"""
+
+
+def test_doc_key_and_pick_guide_card():
+    assert ga.doc_key("https://docs.lmuai.com/docs/tools/claude-code/") == ga.doc_key(
+        "http://DOCS.lmuai.ai/cn/docs/tools/claude-code?x=1#top") == "docs.lmuai.ai/cn/docs/tools/claude-code"
+    rules = ga.parse_guide_cards({"cover": "https://docs.example.invalid/cover.png", "cooldown_minutes": 10, "cards": [
+        {"url": "https://docs.lmuai.ai/cn/docs/tools/claude-code", "title": "Claude Code 接入", "description": "地址和密钥怎么填。"},
+        {"url": "https://docs.lmuai.ai/cn/docs/tools/cc-switch/", "title": "CC Switch 一键导入", "description": "一键导入配置。"}]})
+    assert rules.cooldown_seconds == 600 and len(rules.cards) == 2
+    answer = ("先看[快速开始](https://docs.lmuai.ai/cn/docs/guide/getting-started)，再照"
+              "[CC Switch](https://docs.lmuai.com/docs/tools/cc-switch)或[CLI](https://docs.lmuai.ai/cn/docs/tools/claude-code)。")
+    card, url = ga.pick_guide_card(answer, rules)
+    assert card.title == "CC Switch 一键导入" and url == "https://docs.lmuai.com/docs/tools/cc-switch"  # first match, its own site
+    assert ga.pick_guide_card("地址 `https://api.lmuai.ai`，见 https://docs.lmuai.ai/cn/docs/guide/faq。", rules) is None
+    assert ga.pick_guide_card("见 http://docs.lmuai.ai/cn/docs/tools/claude-code", rules)[1] == \
+        "https://docs.lmuai.ai/cn/docs/tools/claude-code"  # an http link is replaced by the configured https one
+    body = ga.guide_card_body(card, url, rules.cover)
+    assert body == {"type": "tuwen", "content": {"title": "CC Switch 一键导入", "description": "一键导入配置。",
+                                                 "url": url, "pic_url": rules.cover}}
+    assert ga.parse_guide_cards(None) is None and ga.parse_guide_cards({"cover": rules.cover, "cards": []}) is None
+
+
+def test_bad_guide_cards_are_ignored_without_breaking_the_config():
+    base = {"cover": "https://x.invalid/c.png", "cards": [{"url": "https://x.invalid/a", "title": "t", "description": "d"}]}
+    bad = [{"cover": "http://x.invalid/c.png", "cards": base["cards"]},
+           {**base, "cooldown_minutes": -1},
+           {**base, "cards": [{"url": "https://x.invalid/a", "title": "t" * 51, "description": "d"}]},
+           {**base, "cards": [{"url": "https://x.invalid/a", "title": "t", "description": ""}]},
+           {**base, "cards": [base["cards"][0], {**base["cards"][0], "url": "https://x.invalid/a/"}]},
+           ["not a mapping"]]
+    for raw in bad:
+        with pytest.raises(ValueError):
+            ga.parse_guide_cards(raw)
+    cfg = ga.parse_config({"owner_openid": "O", "groups": ["G"], "guide_cards": bad[0]})
+    assert cfg.guide_cards is None and cfg.active
+
+
+def _cards(env):
+    return [(path, body) for path, body in env.posts if body.get("msg_type") == 8]
+
+
+def test_answer_citing_a_tutorial_gets_one_card_then_a_cooldown():
+    with tmpdir() as t:
+        env = _buttons_env(t, extra=CARDS_YAML)
+        answer = "照教程配置：[Claude Code CLI](https://docs.lmuai.ai/cn/docs/tools/claude-code)"
+        _answer(env, "Claude Code 怎么接", answer)
+        (path, body), = _cards(env)
+        assert path.endswith(f"/groups/{GROUP}/messages") and body["msg_id"] == "Q1"
+        assert body["card"]["content"]["url"] == "https://docs.lmuai.ai/cn/docs/tools/claude-code"
+        assert body["card"]["content"]["pic_url"] == "https://docs.example.invalid/cover.png"
+        _answer(env, "再问一次", answer)  # same page, same group, within 10 minutes: no second card
+        assert len(_cards(env)) == 1
+        env.adapter._ga_cards_sent = {k: v - 601 for k, v in env.adapter._ga_cards_sent.items()}
+        _answer(env, "又问一次", answer)
+        assert len(_cards(env)) == 2
+        _answer(env, "私聊问", answer, user=ALICE, chat_type="c2c")  # private chats get one too
+        assert _cards(env)[-1][0].endswith(f"/users/{ALICE}/messages")
+
+
+def test_no_card_for_other_answers_slash_commands_or_without_config():
+    with tmpdir() as t:
+        env = _buttons_env(t, extra=CARDS_YAML)
+        _answer(env, "怎么开通", "看[快速开始](https://docs.lmuai.ai/cn/docs/guide/getting-started)")
+        _answer(env, "/help", "见 https://docs.lmuai.ai/cn/docs/tools/claude-code")
+        _answer(env, "Claude Code 怎么接", "见 https://docs.lmuai.ai/cn/docs/tools/claude-code", ephemeral=True)
+        assert _cards(env) == []
+    with tmpdir() as t:
+        env = _buttons_env(t)
+        _answer(env, "Claude Code 怎么接", "见 https://docs.lmuai.ai/cn/docs/tools/claude-code")
+        assert _cards(env) == []
+
+
+def test_failed_answer_never_sends_a_card_or_starts_cooldown():
+    with tmpdir() as t:
+        env = _buttons_env(t, extra=CARDS_YAML)
+
+        async def failed(*args, **kwargs):
+            return SendResult(success=False, error="not delivered")
+
+        env.adapter.send = failed
+        _answer(env, "怎么接", "见 https://docs.lmuai.ai/cn/docs/tools/claude-code")
+        assert _cards(env) == [] and not env.adapter._ga_cards_sent
+
+
+def test_concurrent_tutorial_cards_send_once_without_query_or_fragment():
+    from types import SimpleNamespace
+    with tmpdir() as t:
+        env = _buttons_env(t, extra=CARDS_YAML)
+        event = SimpleNamespace(text="教程", source=SimpleNamespace(chat_type="group", chat_id=GROUP))
+        url = "https://docs.lmuai.com/docs/tools/cc-switch"
+        original = env.adapter._post_message
+
+        async def delayed(path, body):
+            await asyncio.sleep(0)
+            return await original(path, body)
+
+        async def simultaneous():
+            await asyncio.gather(*(env.adapter._ga_send_guide_card(event, url + "?test=value#section", mid)
+                                   for mid in ("msg-a", "msg-b")))
+
+        env.adapter._post_message = delayed
+        asyncio.run(simultaneous())
+        [(_, body)] = _cards(env)
+        assert body["card"]["content"]["url"] == url
+
+
+def test_failed_card_is_logged_and_the_answer_stands(caplog):
+    with tmpdir() as t:
+        env = _buttons_env(t, extra=CARDS_YAML)
+
+        async def refuse(path, body):
+            if body.get("msg_type") == 8:
+                raise RuntimeError("card refused")
+
+        env.adapter._post_message = refuse
+        _answer(env, "Claude Code 怎么接", "见 https://docs.lmuai.ai/cn/docs/tools/claude-code")
+        assert any("Guide card for docs.lmuai.ai/cn/docs/tools/claude-code" in r.message and "failed" in r.message
+                   for r in caplog.records)
+        assert env.group_sends  # the answer went out
+        assert env.adapter._ga_cards_sent == {}  # not counted: the next answer may try again
+
+
 def test_followups_use_the_question_not_the_context():
     with tmpdir() as t:
         env = _buttons_env(t, extra=FOLLOWUPS_YAML)

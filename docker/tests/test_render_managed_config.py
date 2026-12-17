@@ -7,6 +7,7 @@ Runs in the image's test stage (``/opt/lingmou-qqbot/tests``) and from a checkou
 from __future__ import annotations
 
 import importlib.util
+import re
 import sys
 from pathlib import Path
 
@@ -297,6 +298,7 @@ def test_group_admin_filled(rendered):
     assert out["welcome_text"] == tpl["welcome_text"]
     assert out["welcome_buttons"] == tpl["welcome_buttons"]  # kept as written (issue #4)
     assert out["followups"] == tpl["followups"]  # kept as written (issue #9)
+    assert out["guide_cards"] == tpl["guide_cards"]  # kept as written (issue #6)
     assert set(out) == set(tpl)
 
 
@@ -468,6 +470,11 @@ def test_plugin_parses_rendered_group_admin(rendered, tmp_path):
         assert all(width(b.label) <= limit for b in row), [b.label for b in row]
     assert len(cfg.followups) == len(template("qq_group_admin.yaml")["followups"])  # every shipped rule is valid
     assert all(1 <= len(rule.prompts) <= 3 for rule in cfg.followups)
+    # issue #6: every shipped tutorial card is valid, and each one is a page of knowledge.md's link list
+    cards = cfg.guide_cards.cards
+    assert len(cards) == len(template("qq_group_admin.yaml")["guide_cards"]["cards"]) >= 1
+    listed = {ga.doc_key(m) for m in re.findall(r" → (https://\S+)", rmc.read_knowledge(TEMPLATES))}
+    assert all(ga.doc_key(c.url) in listed for c in cards), [c.url for c in cards if ga.doc_key(c.url) not in listed]
 
 
 # ── input parsing ──

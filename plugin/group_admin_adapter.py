@@ -162,6 +162,8 @@ class GroupAdminQQAdapter(QQAdapter):
         self._ga_tasks: set = set()
         self._ga_sync_running = False
         self._ga_chat = ga.ChatMemory()
+        self._ga_cards_pending: set = set()
+        self._ga_cards_sent: dict = {}  # (chat id, doc key) -> when its tutorial card went out (#6)
         self._ga_bot_ids: dict[str, str] = {}  # group -> the bot's member_openid there
         self._ga_full_mode_logged = False
         self._ga_quote_ok = True  # False after QQ refused a quoted reply once
@@ -560,8 +562,46 @@ class GroupAdminQQAdapter(QQAdapter):
                 metadata = {**(metadata or {}), self._GA_FEEDBACK_KEY: feedback}
         except Exception:
             logger.exception("[%s] Feedback buttons failed; sending the answer without them", self._log_tag)
-        return await super().send_final_ledgered(event, session_key, text_content, metadata, reply_to=reply_to,
-                                                 is_ephemeral_response=is_ephemeral_response)
+        result = await super().send_final_ledgered(event, session_key, text_content, metadata, reply_to=reply_to,
+                                                   is_ephemeral_response=is_ephemeral_response)
+        if not is_ephemeral_response and result[0].success:
+            await self._ga_send_guide_card(event, text_content, reply_to)
+        return result
+
+    async def _ga_send_guide_card(self, event, answer: str, reply_to: Optional[str]) -> None:
+        """Issue #6: when *answer* cites a configured tutorial, one 图文卡片 after it (passive reply to the
+        same question; no card without a message id, for slash commands, or within the cooldown for
+        the same page in the same chat). A failed card is only logged; the answer is already out."""
+        rules = self._ga_config().guide_cards
+        source = getattr(event, "source", None)
+        chat_type = getattr(source, "chat_type", "")
+        chat_id = str(getattr(source, "chat_id", "") or "")
+        if (rules is None or not reply_to or chat_type not in ("group", "dm", "c2c") or not chat_id
+                or self._ga_question(getattr(event, "text", "")).lstrip().startswith("/")):
+            return
+        picked = ga.pick_guide_card(answer, rules)
+        if picked is None:
+            return
+        card, url = picked
+        key, now = (chat_id, ga.doc_key(card.url)), time.time()
+        if key in self._ga_cards_pending or now - self._ga_cards_sent.get(key, 0.0) < rules.cooldown_seconds:
+            return
+        kind = "group" if chat_type == "group" else "c2c"
+        body = {"msg_type": 8, "msg_id": reply_to, "msg_seq": self._next_msg_seq(reply_to),
+                "card": ga.guide_card_body(card, url, rules.cover)}
+        self._ga_cards_pending.add(key)
+        try:
+            await self._post_message(self._messages_path(kind, chat_id), body)
+        except Exception as exc:
+            logger.warning("[%s] Guide card for %s to %s=%s failed: %s", self._log_tag, ga.doc_key(card.url), kind,
+                           chat_id[:8], exc)
+            return
+        finally:
+            self._ga_cards_pending.discard(key)
+        self._ga_cards_sent[key] = time.time()
+        if len(self._ga_cards_sent) > 2000:  # keep the map small: drop entries past any cooldown
+            self._ga_cards_sent = {k: t for k, t in self._ga_cards_sent.items() if now - t < rules.cooldown_seconds}
+        logger.info("[%s] Guide card sent: %s to %s=%s", self._log_tag, ga.doc_key(card.url), kind, chat_id[:8])
 
     async def _ga_send_failure_reply(self, event, session_key, failure_text: str, detail: str, metadata,
                                      reply_to, is_ephemeral_response):

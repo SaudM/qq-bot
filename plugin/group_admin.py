@@ -90,6 +90,7 @@ class GroupAdminConfig:
     wakeup: Optional["WakeupRules"] = None  # private-chat follow-up (issue #48); None = off
     # issue #62: the team's group for notices and owner commands; "" = everything goes to the owner's DM
     admin_group: str = ""
+    guide_cards: Optional["GuideCards"] = None  # issue #6: a tutorial card after answers citing a tutorial
 
     @property
     def active(self) -> bool:
@@ -208,6 +209,105 @@ def parse_followups(raw: Any) -> tuple:
             raise ValueError(f"followups rule {n} needs at least one keyword and one prompt")
         rules.append(FollowupRule(keywords=keywords, prompts=prompts))
     return tuple(rules)
+
+
+# ── Tutorial cards after answers (issue #6) ──
+#
+# QQ's 图文卡片 (msg_type 8, card.type "tuwen"): title 1-50 characters, description 1-200, url and
+# pic_url https and at most 1024 characters each (QQ bot docs, POST /v2/groups/{group_openid}/messages).
+
+CARD_TITLE_MAX, CARD_DESCRIPTION_MAX, CARD_URL_MAX = 50, 200, 1024
+DEFAULT_CARD_COOLDOWN_MINUTES = 10
+_ANSWER_URL_RE = re.compile(r"https?://[^\s<>()\[\]\"'`，。；、！？）】]+", re.I)
+
+
+@dataclass(frozen=True)
+class GuideCard:
+    url: str
+    title: str
+    description: str
+
+
+@dataclass(frozen=True)
+class GuideCards:
+    cover: str
+    cooldown_seconds: int
+    cards: tuple  # GuideCard, in match order
+
+    def find(self, url: str) -> Optional[GuideCard]:
+        key = doc_key(url)
+        return next((c for c in self.cards if doc_key(c.url) == key), None)
+
+
+def doc_key(url: str) -> str:
+    """The same docs page whatever the site or spelling: scheme, case, query, fragment and a trailing
+    slash dropped; the domestic site's ``docs.lmuai.com/docs/...`` counts as ``docs.lmuai.ai/cn/docs/...``."""
+    text = re.sub(r"^https?://", "", str(url or "").strip(), flags=re.I)
+    host, _, path = text.partition("/")
+    path = re.split(r"[?#]", path, maxsplit=1)[0].rstrip("/")
+    host = host.lower()
+    if host == "docs.lmuai.com" and path.startswith("docs/"):
+        host, path = "docs.lmuai.ai", "cn/" + path
+    return f"{host}/{path}"
+
+
+def _https(value: Any, name: str) -> str:
+    url = str(value or "").strip()
+    if not url.lower().startswith("https://") or len(url) > CARD_URL_MAX or any(c.isspace() for c in url):
+        raise ValueError(f"{name} must be an https URL of at most {CARD_URL_MAX} characters")
+    return url
+
+
+def parse_guide_cards(raw: Any) -> Optional[GuideCards]:
+    """``guide_cards``: ``{cover, cooldown_minutes, cards: [{url, title, description}]}``; None when
+    missing or without cards. Raises ValueError on a wrong shape."""
+    if raw is None:
+        return None
+    if not isinstance(raw, dict):
+        raise ValueError("guide_cards must be a mapping with cover and cards")
+    cover = _https(raw.get("cover"), "guide_cards.cover")
+    minutes = raw.get("cooldown_minutes", DEFAULT_CARD_COOLDOWN_MINUTES)
+    if isinstance(minutes, bool) or not isinstance(minutes, int) or not 0 <= minutes <= 1440:
+        raise ValueError("guide_cards.cooldown_minutes must be a whole number from 0 to 1440")
+    items = raw.get("cards")
+    if not isinstance(items, list):
+        raise ValueError("guide_cards.cards must be a list")
+    cards, seen = [], set()
+    for n, item in enumerate(items, 1):
+        if not isinstance(item, dict):
+            raise ValueError(f"guide_cards card {n} must be a mapping with url, title and description")
+        url = _https(item.get("url"), f"guide_cards card {n} url")
+        title, description = (" ".join(str(item.get(k) or "").split()) for k in ("title", "description"))
+        if not 1 <= len(title) <= CARD_TITLE_MAX:
+            raise ValueError(f"guide_cards card {n} title must be 1-{CARD_TITLE_MAX} characters")
+        if not 1 <= len(description) <= CARD_DESCRIPTION_MAX:
+            raise ValueError(f"guide_cards card {n} description must be 1-{CARD_DESCRIPTION_MAX} characters")
+        if doc_key(url) in seen:
+            raise ValueError(f"guide_cards card {n}: the same page is listed twice")
+        seen.add(doc_key(url))
+        cards.append(GuideCard(url=url, title=title, description=description))
+    return GuideCards(cover=cover, cooldown_seconds=minutes * 60, cards=tuple(cards)) if cards else None
+
+
+def pick_guide_card(answer: str, rules: Optional[GuideCards]) -> Optional[tuple]:
+    """``(card, url)`` for the first link in *answer* that is one of the configured tutorials, else None.
+    *url* is the link as the answer gave it (domestic or international site) when it is https."""
+    if rules is None or not answer:
+        return None
+    for match in _ANSWER_URL_RE.finditer(str(answer)):
+        # 卡片只需要教程地址，不转发模型输出里的查询参数和片段。
+        found = re.split(r"[?#]", match.group(0), maxsplit=1)[0].rstrip(".,;:!?")
+        card = rules.find(found)
+        if card is not None:
+            url = found if found.lower().startswith("https://") and len(found) <= CARD_URL_MAX else card.url
+            return card, url
+    return None
+
+
+def guide_card_body(card: GuideCard, url: str, cover: str) -> dict:
+    """The ``card`` field of a msg_type 8 message."""
+    return {"type": "tuwen", "content": {"title": card.title, "description": card.description,
+                                         "url": url, "pic_url": cover}}
 
 
 def _norm(text: str) -> str:
@@ -450,6 +550,11 @@ def parse_config(data: Any) -> GroupAdminConfig:
         logger.warning("QQ group admin: followups ignored, answers go out without them: %s", exc)
         followups = ()
     try:
+        guide_cards = parse_guide_cards(data.get("guide_cards"))
+    except ValueError as exc:
+        logger.warning("QQ group admin: guide_cards ignored, answers go out without tutorial cards: %s", exc)
+        guide_cards = None
+    try:
         wakeup = parse_wakeup(data.get("wakeup_followup"))
     except ValueError as exc:
         logger.warning("QQ group admin: wakeup_followup ignored, private follow-ups off: %s", exc)
@@ -475,6 +580,7 @@ def parse_config(data: Any) -> GroupAdminConfig:
         wakeup=wakeup,
         welcome_buttons=welcome_buttons,
         followups=followups,
+        guide_cards=guide_cards,
         command_aliases=aliases,
         chat_window_seconds=window,
         chat_context_messages=context,
@@ -519,10 +625,11 @@ class ConfigFile:
                 self._config = parse_config(fast_safe_load(fh))
             logger.info(
                 "QQ group admin: config loaded from %s (active=%s, groups=%d, open_groups=%d, order_days=%d, rejects=%d, "
-                "welcome_button_rows=%d, followup_rules=%d, spam_watch=%s, wakeup_followup=%s, admin_group=%s)",
+                "welcome_button_rows=%d, followup_rules=%d, guide_cards=%d, spam_watch=%s, wakeup_followup=%s, admin_group=%s)",
                 self.path, self._config.active, len(self._config.groups), len(self._config.open_groups),
                 self._config.order_max_age_days,
                 len(self._config.reject_keywords), len(self._config.welcome_buttons), len(self._config.followups),
+                len(self._config.guide_cards.cards) if self._config.guide_cards else 0,
                 "on" if self._config.spam_watch else "off", "on" if self._config.wakeup else "off",
                 "on" if self._config.admin_group else "off")
         except Exception as exc:
