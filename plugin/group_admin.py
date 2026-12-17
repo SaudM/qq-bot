@@ -1764,14 +1764,26 @@ def _tld_after(text: str, i: int) -> bool:
     return j > i and text[i:j].lower() in TLDS
 
 
-def _host_goes_on(text: str, end: int) -> bool:
-    """Text glued on after an official host at *end* (no port or path) makes a host on a real
+def _host_goes_on(text: str, start: int, end: int) -> bool:
+    """Text glued on after the official host text[start:end] (no port or path) makes a host on a real
     top-level domain: "lmuai.ai。中国", "docs.lmuai.com🦊.com", and across lines, which browsers drop
-    ("docs.lmuai.com\\n\\n.outside.example")."""
+    ("docs.lmuai.com\\n\\n.outside.example", "lmuai.ai\\nrforce" = lmuai.airforce)."""
     tail = re.sub(r"[\t\n\r]", "", text[end:])
     stop = _HOST_END.search(tail)
     tail = tail[:stop.start()] if stop else tail
+    if tail[:1].isalnum() and _tld_after(text[start:end].rsplit(".", 1)[-1] + tail, 0):
+        return True
     return any(c in _DOT_LIKE and _tld_after(tail, k + 1) for k, c in enumerate(tail))
+
+
+def _glued_before(c: str) -> bool:
+    """A character in front of a bare host that a chat client would take as part of it: letters other
+    than Chinese, Japanese or Korean ("élmuai.com"), digits, marks, emoji. A Chinese sentence running
+    into the address ("请访问lmuai.ai") is fine."""
+    n = ord(c)
+    if 0x2E80 <= n <= 0x9FFF or 0xAC00 <= n <= 0xD7AF or 0xF900 <= n <= 0xFAFF or 0x20000 <= n <= 0x3FFFF:
+        return False
+    return c.isalnum() or c == "-" or unicodedata.category(c)[0] in "MS"
 
 
 def _bare_host(text: str) -> bool:
@@ -1797,7 +1809,7 @@ _LINK_SIGNS = (
     re.compile(r"(?i)(?<![a-z0-9.-])www\."),
     re.compile(r"(?<![0-9.])(?:[0-9]{1,3}\.){3}[0-9]{1,3}(?![0-9])|\[[0-9a-f:]{3,}\]", re.I),  # IPs (and 2.0.1.3)
     re.compile(r"[\t\r\u00ad\u034f\u061c\u115f\u1160\u17b4\u17b5\u180b-\u180f\u200b-\u200f\u202a-\u202e"
-               r"\u2060-\u206f\u3164\ufe00-\ufe0f\ufeff\uffa0]"),  # invisible characters, tab, carriage return
+               r"\u2060-\u206f\u3164\ufe00-\ufe0f\ufeff\uffa0\U000e0000-\U000e0fff]"),  # invisible characters, tab, carriage return
 )
 
 
@@ -1809,14 +1821,17 @@ def has_offsite_link(text: str) -> bool:
         if match.start() < last:
             continue  # the e-mail address's host, already taken
         is_url = match.re is _OFFICIAL_URL_RE
-        if (not is_url or not (match.group(1) or match.group(2))) and _host_goes_on(text, match.end()):
+        if (not is_url or not (match.group(1) or match.group(2))) and _host_goes_on(text, match.start(), match.end()):
             return True
+        if is_url and match.start() and _glued_before(text[match.start() - 1]) and "//" not in match.group(0):
+            return True  # "élmuai.com" without http(s)://: the host is "élmuai.com", not the official one
         rest.append(text[last:match.start()])
         rest.append(" ")
         last = match.end()
     rest.append(text[last:])
     leftover = "".join(rest)
-    return _bare_host(leftover) or any(sign.search(leftover) for sign in _LINK_SIGNS)
+    # browsers drop line breaks inside an address ("demo.ap\\np/faq" = demo.app)
+    return _bare_host(re.sub(r"[\t\n\r]", "", leftover)) or any(sign.search(leftover) for sign in _LINK_SIGNS)
 
 
 def sensitive_reasons(*texts: Any) -> list:

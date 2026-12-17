@@ -179,3 +179,24 @@ def test_link_parts_without_a_domain_still_need_a_look():
 def test_top_level_domains_come_from_the_iana_list():
     assert {"com", "cn", "app", "de", "中国", "xn--fiqs8s", "example"} <= ga.TLDS
     assert not {"json", "toml", "env", "js", "api", "txt"} & ga.TLDS
+
+
+# Eighth round (12-17): line breaks inside an address (browsers drop them), and text glued on
+# in front of a bare official host. Left on purpose (no chat client makes these a link, and
+# catching them would flag ordinary Chinese sentences): a Chinese word, 。 and a top-level domain
+# with no ASCII before it ("资料。中国"), a Chinese word right before a bare official host
+# ("请访问lmuai.ai"), and IPs written as one number or in hex without http(s)://.
+EIGHTH_OUTSIDE = (
+    P + "\npany/start", P + "\nmunity", "https://lmuai.ai\nrforce/help", "https://lmuai.ai\nrtel", P + "\nm\nbank",
+    "support@mail.lmuai.ai\nrforce/contact", "support@mail.lmuai.ai\ng", "demo.ap\np/faq", "tool\n.dev/faq",
+    "outside.\ncn", "élmuai.com", "\U0001f642lmuai.ai/help", "docs.lmuai.com\npany", "xdocs-lmuai.com",
+    P + ".\U000e0100com/path", P + ".中\U000e0100国",
+)
+
+
+def test_eighth_round_line_breaks_and_glued_prefixes():
+    for text in EIGHTH_OUTSIDE:
+        assert "不是官方网址的链接" in ga.sensitive_reasons(text), repr(text)
+    for text in ("请访问 lmuai.ai 查看", "请访问lmuai.ai", "文档在docs.lmuai.com/guide", "官网：lmuai.com，文档：docs.lmuai.com", "（lmuai.ai）", "请看https://lmuai.ai",
+                 "https://lmuai.ai\n然后重试", "https://lmuai.com\n\n中国用户请先开代理"):
+        assert "不是官方网址的链接" not in ga.sensitive_reasons(text), repr(text)
