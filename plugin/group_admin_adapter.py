@@ -1512,7 +1512,7 @@ class GroupAdminQQAdapter(QQAdapter):
         record["escalated"] = True
         ga.append_feedback(self._ga_feedback_path, {**row, "status": "escalated", "question": record["question"]})
         ticket = ga.format_ticket(record, await self._ga_group_label(record["group_openid"]),
-                                  time.strftime("%m-%d %H:%M", time.localtime(now)))
+                                  ga.beijing_time(now))  # the container runs in UTC
         if await self._ga_notify(ticket, what=f"Ticket for answer {qa_id}"):
             logger.info("[%s] Answer %s escalated to the %s", self._log_tag, qa_id,
                         "admin group" if cfg.admin_group else "owner")
