@@ -147,6 +147,7 @@ class GroupAdminQQAdapter(QQAdapter):
         # lock, so checks and changes never interleave; learning runs after it, once per sent version
         self._ga_ticket_locks: dict = {}  # ticket number -> asyncio.Lock
         self._ga_learning: set = set()  # ticket numbers being written into the knowledge base
+        self._ga_learn_again: set = set()  # sent again while being written: learn the new version after
         # (admin group, member) -> (member_role, monotonic time) from their last message: a button click
         # carries no role, and the member API may be closed to the bot (issue #83). Memory only.
         self._ga_roles: dict = {}
@@ -1873,30 +1874,38 @@ class GroupAdminQQAdapter(QQAdapter):
         #86 review: at most one write per sent version (``learn_rev``), never two at once for the
         same ticket; when the reply was recalled (or redone) while it was being written, the row
         just written is deleted again; a write whose answer never came back counts as written
-        (待核对), so nobody is told to send 入库 N again."""
+        (待核对), so nobody is told to send 入库 N again. A version sent while an older one is still
+        being written is learned right after it (acceptance 12-17)."""
         if not self._kb.enabled:
             await respond("没有配置知识库（LMU_KB_*），不能入库。")
             return
         if number in self._ga_learning:
             if retry:
                 await respond(f"工单 {number} 正在写进知识库，请稍等。")
-            return
-        entry = self._ga_tickets.get(number) or {}
-        if entry.get("status") != "sent" or not entry.get("draft"):
-            if retry:
-                await respond(f"工单 {number} 还没有发出去的回答，发出去以后才能入库。")
-            return
-        rev = int(entry.get("sent_rev") or 0)
-        if entry.get("learned_number") and int(entry.get("learn_rev") or 0) == rev:
-            if retry:
-                await respond(f"工单 {number} 已经入库了（知识 {entry['learned_number']}），"
-                              f"要删掉回复：删知识 {entry['learned_number']}")
+            else:
+                self._ga_learn_again.add(number)
             return
         self._ga_learning.add(number)
         try:
-            await self._ga_learn_locked(number, entry, rev, actor, respond)
+            while True:
+                entry = self._ga_tickets.get(number) or {}
+                rev = int(entry.get("sent_rev") or 0)
+                if entry.get("status") != "sent" or not entry.get("draft"):
+                    if retry:
+                        await respond(f"工单 {number} 还没有发出去的回答，发出去以后才能入库。")
+                elif entry.get("learned_number") and int(entry.get("learn_rev") or 0) == rev:
+                    if retry:
+                        await respond(f"工单 {number} 已经入库了（知识 {entry['learned_number']}），"
+                                      f"要删掉回复：删知识 {entry['learned_number']}")
+                else:
+                    await self._ga_learn_locked(number, entry, rev, actor, respond)
+                if number not in self._ga_learn_again:
+                    break
+                self._ga_learn_again.discard(number)
+                retry = False
         finally:
             self._ga_learning.discard(number)
+            self._ga_learn_again.discard(number)
 
     async def _ga_learn_locked(self, number: int, entry: dict, rev: int, actor: str, respond) -> None:
         try:

@@ -4725,7 +4725,7 @@ def test_drop_while_sending_waits_and_then_says_it_was_sent():
             gate.set()
             await asyncio.gather(send, drop)
 
-        asyncio.run(run())
+        asyncio.run(asyncio.wait_for(run(), 5))  # a broken lock must fail, not hang
         assert len(_to_customers(env)) == 1 and env.adapter._ga_tickets.get(number)["status"] == "sent"
         texts = _admin_texts(env)
         assert not any("草稿不发了" in x for x in texts) and _said(env, ga.format_stale_button(number))
@@ -4754,7 +4754,7 @@ def test_recall_while_learning_takes_the_new_row_out_again():
             gate.set()
             await reply
 
-        asyncio.run(run())
+        asyncio.run(asyncio.wait_for(run(), 5))  # a broken lock must fail, not hang
         assert env.kb.pushed and env.kb.deleted == ["10269"]
         assert env.adapter._ga_learned.recent() == [] and _said(env, "刚写进知识库的那条也删掉了")
         assert env.adapter._ga_tickets.get(number)["learn_status"] == "undone"
@@ -4784,7 +4784,7 @@ def test_manual_learn_while_learning_and_after_writes_once():
             gate.set()
             await reply
 
-        asyncio.run(run())
+        asyncio.run(asyncio.wait_for(run(), 5))  # a broken lock must fail, not hang
         _admin_say(env, f"入库 {number}", role="admin")
         assert len(env.kb.pushed) == 1 and "已经入库了（知识 1）" in env.group_sends[-1][1]
 

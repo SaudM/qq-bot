@@ -1727,7 +1727,10 @@ _URL_HOST_RE = re.compile(
 
 # Anything else that points somewhere (#86 review): any scheme (its host, however written), a numeric
 # address (with or without a port), or www.<something>. A host the bot cannot read counts as off-site.
-_SCHEME_URL_RE = re.compile(r"(?i)\b[a-z][a-z0-9+.-]{1,15}://([^\s/?#<>\"'`）)\]】，。]*)")
+# No \b before the scheme: a Chinese character right before it is a word character too (acceptance 12-17).
+_SCHEME_URL_RE = re.compile(r"(?i)(?<![a-z0-9+.-])[a-z][a-z0-9+.-]{1,15}://([^\s/?#<>\"'`）)\]】，。]*)")
+# Dots browsers also read as dots in a host name (IDNA): 。 ． ｡ followed by a letter or digit.
+_ODD_DOT_RE = re.compile(r"[\u3002\uff0e\uff61](?=[A-Za-z0-9])")
 _IP_RE = re.compile(r"(?<![0-9.])(?:[0-9]{1,3}\.){3}[0-9]{1,3}(?![0-9])|\[[0-9a-f:]{3,}\]", re.I)
 _WWW_RE = re.compile(r"(?i)(?<![a-z0-9.-])www\.[^\s/]+")
 
@@ -1739,6 +1742,7 @@ def _official_host(host: str) -> bool:
 
 def has_offsite_link(text: str) -> bool:
     """A link that does not go to an official domain, or one whose target cannot be read."""
+    text = _ODD_DOT_RE.sub(".", text)
     hosts = [groups[0] or groups[1] for groups in _URL_HOST_RE.findall(text)]
     hosts += _SCHEME_URL_RE.findall(text)
     hosts += _WWW_RE.findall(text)
