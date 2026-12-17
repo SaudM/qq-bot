@@ -179,11 +179,17 @@ docker logs "$SMOKE_NAME" 2>&1 | grep -E '^\[lingmou-(render|qqbot)\]|stage2-hoo
 [ "$SYNC_LINES" -eq 2 ] || die "期望 2 次 [lingmou-qqbot] synced，实际 $SYNC_LINES"
 
 docker cp "$WORK/src/scripts/smoke_check.py" "$SMOKE_NAME:/tmp/smoke_check.py"
+# Some Docker Desktop / bind-mount combinations make host-copied /tmp files unreadable to hermes (EACCES).
+# Move the checker into the hermes-owned data mount, run it there, then remove it before the data assertions.
+docker exec "$SMOKE_NAME" cp /tmp/smoke_check.py /opt/data/.smoke_check.py
+docker exec "$SMOKE_NAME" chown hermes:hermes /opt/data/.smoke_check.py
+docker exec "$SMOKE_NAME" chmod 600 /opt/data/.smoke_check.py
 if ! docker exec -u hermes -w /opt/hermes -e LINGMOU_SMOKE_SENTINELS="$SENTINELS" "$SMOKE_NAME" \
-        /opt/hermes/.venv/bin/python /tmp/smoke_check.py 2>"$WORK/smoke_check.err"; then
+        /opt/hermes/.venv/bin/python /opt/data/.smoke_check.py 2>"$WORK/smoke_check.err"; then
     tail -20 "$WORK/smoke_check.err"
     die "冒烟检查失败"
 fi
+docker exec "$SMOKE_NAME" rm -f /opt/data/.smoke_check.py
 docker exec "$SMOKE_NAME" sh -c '
 set -e; cd /opt/data
 test ! -e plugins/platforms/qqbot/stale_from_old_release.py
