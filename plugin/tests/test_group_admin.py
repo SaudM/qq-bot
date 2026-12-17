@@ -18,6 +18,7 @@ import sys
 import tempfile
 from datetime import date
 import time
+import types
 from pathlib import Path
 
 _TEST_HOME = tempfile.mkdtemp(prefix="qq_group_admin_test_home_")
@@ -1507,6 +1508,75 @@ def test_full_mode_window_closes_on_mentioning_someone_else_or_timeout():
         assert len(env.ingested) == 2
 
 
+def test_nothing_to_read_and_closing_words():
+    for text in ["", "  ", "😂😂", "？？", '<faceType=1,faceId="13",ext="eA==">', "暂不能查看该消息内容",
+                 "[暂不能查看该消息内容]"]:
+        assert ga.nothing_to_read(text), text
+    for text in ["1+1等于几", "怎么充值", "524", "ok"]:
+        assert not ga.nothing_to_read(text), text
+    assert not ga.nothing_to_read("", has_attachments=True)  # an image alone is a question
+    for text in ["好的", "好的，谢谢！", "谢谢啦", "已恢复", "OK", "ok了解", "嗯嗯👍", "了解了"]:
+        assert ga.is_closing(text), text
+    for text in ["好的我再试试", "恢复了吗", "好了吗", "谢谢，还有个问题", "", "😂"]:
+        assert not ga.is_closing(text), text
+
+
+def test_nothing_to_read_never_reaches_the_model():
+    with tmpdir() as t:
+        env = _chat_env(t)
+        _full(env, ALICE, "<@BOT0PENID0000000000000000000001> 😂", mentions=[BOT], msg_id="e1")
+        assert env.ingested == []
+        assert env.group_sends == [(GROUP, ga.NOTHING_TO_READ_REPLY, "e1")]  # @'d: ask again
+        _full(env, ALICE, "<@BOT0PENID0000000000000000000001> 怎么开通", mentions=[BOT])
+        _full(env, ALICE, "暂不能查看该消息内容")  # inside the window, no @: silence
+        assert len(env.ingested) == 1 and len(env.group_sends) == 1
+        asyncio.run(env.adapter._handle_group_message(  # "仅@机器人的消息" mode too
+            {"id": "e2", "group_openid": GROUP}, "e2", "<@BOT0PENID0000000000000000000001>",
+            {"member_openid": BOB}, ""))
+        assert len(env.ingested) == 1 and env.group_sends[-1] == (GROUP, ga.NOTHING_TO_READ_REPLY, "e2")
+        asyncio.run(env.adapter._handle_group_message(  # an image without text still goes through
+            {"id": "e3", "group_openid": GROUP, "attachments": [{"content_type": "image/png", "url": "u"}]},
+            "e3", "", {"member_openid": BOB}, ""))
+        assert len(env.ingested) == 2
+
+
+def test_followup_with_attachment_or_question_about_placeholder_is_not_noise():
+    with tmpdir() as t:
+        env = _chat_env(t)
+        _full(env, ALICE, "怎么开通", mentions=[BOT])
+        asyncio.run(env.adapter._ga_on_full_group_message({
+            "id": "picture-followup", "group_openid": GROUP, "author": {"member_openid": ALICE},
+            "content": "好的", "attachments": [{"content_type": "image/png", "url": "https://example.invalid/a.png"}],
+        }))
+        assert len(env.ingested) == 2 and env.adapter._ga_chat.in_window(GROUP, ALICE, time.time())
+        _full(env, ALICE, "为什么显示暂不能查看该消息内容？")
+        assert len(env.ingested) == 3
+
+
+def test_closing_words_in_the_window_close_it_without_an_answer():
+    with tmpdir() as t:
+        env = _chat_env(t)
+        _full(env, ALICE, "<@BOT0PENID0000000000000000000001> 怎么开通", mentions=[BOT], name="小红")
+        _full(env, ALICE, "好的，谢谢！", name="小红")
+        assert len(env.ingested) == 1 and env.group_sends == []
+        assert not env.adapter._ga_chat.in_window(GROUP, ALICE, time.time())
+        _full(env, ALICE, "那 Base URL 呢", name="小红")  # window closed: not answered
+        assert len(env.ingested) == 1
+        _full(env, ALICE, "<@BOT0PENID0000000000000000000001> 谢谢", mentions=[BOT], name="小红")
+        assert len(env.ingested) == 2  # @'d: the persona answers 道谢
+        assert any(m[2] == "好的，谢谢！" for m in env.adapter._ga_chat.recent(GROUP, 10, time.time()))
+
+
+def test_refusals_are_not_kept_as_chat_context():
+    with tmpdir() as t:
+        env = _chat_env(t)
+        _answer(env, "地区不可用怎么办", "这个我回答不了，文档里没写地区不可用。可以点回答下面的「🙋 没解决，转人工」。")
+        _answer(env, "怎么开通", "请到 api.lmuai.ai 注册。")
+        said = [m[2] for m in env.adapter._ga_chat.recent(GROUP, 10, time.time()) if m[1] == gaa.BOT_SPEAKER]
+        assert said == ["请到 api.lmuai.ai 注册。"]
+        assert ga.is_refusal("  这个我回答不了，它不在灵眸客服的范围内。") and not ga.is_refusal("可以，这个我回答不了的部分请转人工")
+
+
 # What QQ sends for @全体成员 in "获取群内全部消息" mode (checked 2026-12-15): is_you is set on it.
 AT_ALL = {"is_you": True, "scope": "all", "username": "全体成员"}
 
@@ -1594,6 +1664,139 @@ def test_slash_commands_pass_through_without_context():
         asyncio.run(env.adapter._handle_group_message(
             {"id": "a2", "group_openid": GROUP}, "a2", "/help", {"member_openid": ALICE}, ""))
         assert env.ingested[0][1] == "/help" and not env.adapter._ga_chat.in_window(GROUP, ALICE, time.time())
+
+
+CARDS_YAML = """guide_cards:
+  cover: https://docs.example.invalid/cover.png
+  cooldown_minutes: 10
+  cards:
+    - url: https://docs.lmuai.ai/cn/docs/tools/claude-code
+      title: Claude Code 接入
+      description: 地址和密钥怎么填。
+    - url: https://docs.lmuai.ai/cn/docs/tools/cc-switch/
+      title: CC Switch 一键导入
+      description: 一键导入配置。
+"""
+
+
+def test_doc_key_and_pick_guide_card():
+    assert ga.doc_key("https://docs.lmuai.com/docs/tools/claude-code/") == ga.doc_key(
+        "http://DOCS.lmuai.ai/cn/docs/tools/claude-code?x=1#top") == "docs.lmuai.ai/cn/docs/tools/claude-code"
+    rules = ga.parse_guide_cards({"cover": "https://docs.example.invalid/cover.png", "cooldown_minutes": 10, "cards": [
+        {"url": "https://docs.lmuai.ai/cn/docs/tools/claude-code", "title": "Claude Code 接入", "description": "地址和密钥怎么填。"},
+        {"url": "https://docs.lmuai.ai/cn/docs/tools/cc-switch/", "title": "CC Switch 一键导入", "description": "一键导入配置。"}]})
+    assert rules.cooldown_seconds == 600 and len(rules.cards) == 2
+    answer = ("先看[快速开始](https://docs.lmuai.ai/cn/docs/guide/getting-started)，再照"
+              "[CC Switch](https://docs.lmuai.com/docs/tools/cc-switch)或[CLI](https://docs.lmuai.ai/cn/docs/tools/claude-code)。")
+    card, url = ga.pick_guide_card(answer, rules)
+    assert card.title == "CC Switch 一键导入" and url == "https://docs.lmuai.com/docs/tools/cc-switch"  # first match, its own site
+    assert ga.pick_guide_card("地址 `https://api.lmuai.ai`，见 https://docs.lmuai.ai/cn/docs/guide/faq。", rules) is None
+    assert ga.pick_guide_card("见 http://docs.lmuai.ai/cn/docs/tools/claude-code", rules)[1] == \
+        "https://docs.lmuai.ai/cn/docs/tools/claude-code"  # an http link is replaced by the configured https one
+    body = ga.guide_card_body(card, url, rules.cover)
+    assert body == {"type": "tuwen", "content": {"title": "CC Switch 一键导入", "description": "一键导入配置。",
+                                                 "url": url, "pic_url": rules.cover}}
+    assert ga.parse_guide_cards(None) is None and ga.parse_guide_cards({"cover": rules.cover, "cards": []}) is None
+
+
+def test_bad_guide_cards_are_ignored_without_breaking_the_config():
+    base = {"cover": "https://x.invalid/c.png", "cards": [{"url": "https://x.invalid/a", "title": "t", "description": "d"}]}
+    bad = [{"cover": "http://x.invalid/c.png", "cards": base["cards"]},
+           {**base, "cooldown_minutes": -1},
+           {**base, "cards": [{"url": "https://x.invalid/a", "title": "t" * 51, "description": "d"}]},
+           {**base, "cards": [{"url": "https://x.invalid/a", "title": "t", "description": ""}]},
+           {**base, "cards": [base["cards"][0], {**base["cards"][0], "url": "https://x.invalid/a/"}]},
+           ["not a mapping"]]
+    for raw in bad:
+        with pytest.raises(ValueError):
+            ga.parse_guide_cards(raw)
+    cfg = ga.parse_config({"owner_openid": "O", "groups": ["G"], "guide_cards": bad[0]})
+    assert cfg.guide_cards is None and cfg.active
+
+
+def _cards(env):
+    return [(path, body) for path, body in env.posts if body.get("msg_type") == 8]
+
+
+def test_answer_citing_a_tutorial_gets_one_card_then_a_cooldown():
+    with tmpdir() as t:
+        env = _buttons_env(t, extra=CARDS_YAML)
+        answer = "照教程配置：[Claude Code CLI](https://docs.lmuai.ai/cn/docs/tools/claude-code)"
+        _answer(env, "Claude Code 怎么接", answer)
+        (path, body), = _cards(env)
+        assert path.endswith(f"/groups/{GROUP}/messages") and body["msg_id"] == "Q1"
+        assert body["card"]["content"]["url"] == "https://docs.lmuai.ai/cn/docs/tools/claude-code"
+        assert body["card"]["content"]["pic_url"] == "https://docs.example.invalid/cover.png"
+        _answer(env, "再问一次", answer)  # same page, same group, within 10 minutes: no second card
+        assert len(_cards(env)) == 1
+        env.adapter._ga_cards_sent = {k: v - 601 for k, v in env.adapter._ga_cards_sent.items()}
+        _answer(env, "又问一次", answer)
+        assert len(_cards(env)) == 2
+        _answer(env, "私聊问", answer, user=ALICE, chat_type="c2c")  # private chats get one too
+        assert _cards(env)[-1][0].endswith(f"/users/{ALICE}/messages")
+
+
+def test_no_card_for_other_answers_slash_commands_or_without_config():
+    with tmpdir() as t:
+        env = _buttons_env(t, extra=CARDS_YAML)
+        _answer(env, "怎么开通", "看[快速开始](https://docs.lmuai.ai/cn/docs/guide/getting-started)")
+        _answer(env, "/help", "见 https://docs.lmuai.ai/cn/docs/tools/claude-code")
+        _answer(env, "Claude Code 怎么接", "见 https://docs.lmuai.ai/cn/docs/tools/claude-code", ephemeral=True)
+        assert _cards(env) == []
+    with tmpdir() as t:
+        env = _buttons_env(t)
+        _answer(env, "Claude Code 怎么接", "见 https://docs.lmuai.ai/cn/docs/tools/claude-code")
+        assert _cards(env) == []
+
+
+def test_failed_answer_never_sends_a_card_or_starts_cooldown():
+    with tmpdir() as t:
+        env = _buttons_env(t, extra=CARDS_YAML)
+
+        async def failed(*args, **kwargs):
+            return SendResult(success=False, error="not delivered")
+
+        env.adapter.send = failed
+        _answer(env, "怎么接", "见 https://docs.lmuai.ai/cn/docs/tools/claude-code")
+        assert _cards(env) == [] and not env.adapter._ga_cards_sent
+
+
+def test_concurrent_tutorial_cards_send_once_without_query_or_fragment():
+    from types import SimpleNamespace
+    with tmpdir() as t:
+        env = _buttons_env(t, extra=CARDS_YAML)
+        event = SimpleNamespace(text="教程", source=SimpleNamespace(chat_type="group", chat_id=GROUP))
+        url = "https://docs.lmuai.com/docs/tools/cc-switch"
+        original = env.adapter._post_message
+
+        async def delayed(path, body):
+            await asyncio.sleep(0)
+            return await original(path, body)
+
+        async def simultaneous():
+            await asyncio.gather(*(env.adapter._ga_send_guide_card(event, url + "?test=value#section", mid)
+                                   for mid in ("msg-a", "msg-b")))
+
+        env.adapter._post_message = delayed
+        asyncio.run(simultaneous())
+        [(_, body)] = _cards(env)
+        assert body["card"]["content"]["url"] == url
+
+
+def test_failed_card_is_logged_and_the_answer_stands(caplog):
+    with tmpdir() as t:
+        env = _buttons_env(t, extra=CARDS_YAML)
+
+        async def refuse(path, body):
+            if body.get("msg_type") == 8:
+                raise RuntimeError("card refused")
+
+        env.adapter._post_message = refuse
+        _answer(env, "Claude Code 怎么接", "见 https://docs.lmuai.ai/cn/docs/tools/claude-code")
+        assert any("Guide card for docs.lmuai.ai/cn/docs/tools/claude-code" in r.message and "failed" in r.message
+                   for r in caplog.records)
+        assert env.group_sends  # the answer went out
+        assert env.adapter._ga_cards_sent == {}  # not counted: the next answer may try again
 
 
 def test_followups_use_the_question_not_the_context():
@@ -1940,11 +2143,84 @@ def test_register_swaps_adapter_and_keeps_bundled_registration():
         def register_platform(self, **kwargs):
             captured.update(kwargs)
 
-    plugin.register(Ctx())
+    hooks = {}
+
+    class Ctx2(Ctx):
+        def register_hook(self, name, callback):
+            hooks[name] = callback
+
+    plugin.register(Ctx2())
     assert captured["name"] == "qqbot"
     assert captured["adapter_factory"] is gaa.GroupAdminQQAdapter
     assert captured["allowed_users_env"] == "QQ_ALLOWED_USERS"
     assert captured["env_overrides"] and captured["setup_fn"] is not None
+    assert hooks == {"pre_gateway_dispatch": gaa.reset_idle_group_session}  # issue #87
+
+
+class _FakeSessionStore:
+    """The two lookups and the reset the idle hook uses, keyed like the gateway (chat, user)."""
+
+    def __init__(self, idle_minutes):
+        import datetime as dt
+        self.entry = types.SimpleNamespace(updated_at=dt.datetime.fromtimestamp(time.time() - idle_minutes * 60,
+                                                                                tz=dt.timezone.utc))
+        self.resets = []
+
+    def _generate_session_key(self, source):
+        return f"agent:main:qqbot:{source.chat_type}:{source.chat_id}:{source.user_id}"
+
+    def lookup_by_session_key(self, key):
+        return self.entry
+
+    def reset_session(self, key):
+        self.resets.append(key)
+
+
+def _dispatch(env, store, text="怎么开通", chat_type="group", platform="qqbot"):
+    source = types.SimpleNamespace(platform=types.SimpleNamespace(value=platform), chat_type=chat_type,
+                                   chat_id=GROUP, user_id=ALICE)
+    assert gaa._ACTIVE_ADAPTER is env.adapter
+    return gaa.reset_idle_group_session(event=types.SimpleNamespace(source=source, text=text), gateway=None,
+                                        session_store=store)
+
+
+def test_idle_group_session_starts_over_before_the_question(caplog):
+    caplog.set_level("INFO")
+    with tmpdir() as t:
+        env = _buttons_env(t)
+        assert env.adapter._ga_config().session_idle_minutes == 120  # the default
+        store = _FakeSessionStore(idle_minutes=125.5)
+        assert _dispatch(env, store) is None  # never skips or rewrites the message
+        assert store.resets == [f"agent:main:qqbot:group:{GROUP}:{ALICE}"]
+        assert any("Group session idle 125 min; starting a new one" in r.message for r in caplog.records)
+        for kwargs in ({"text": "/help"}, {"chat_type": "dm"}, {"platform": "telegram"}):
+            store = _FakeSessionStore(idle_minutes=500)
+            _dispatch(env, store, **kwargs)
+            assert store.resets == [], kwargs
+        store = _FakeSessionStore(idle_minutes=30)  # still fresh
+        _dispatch(env, store)
+        assert store.resets == []
+        store.entry = None  # first message ever: nothing to reset
+        _dispatch(env, store)
+        assert store.resets == []
+
+
+def test_idle_reset_can_be_turned_off_and_never_breaks_the_turn():
+    with tmpdir() as t:
+        env = _buttons_env(t, extra="session_idle_minutes: 0\n")
+        store = _FakeSessionStore(idle_minutes=10_000)
+        _dispatch(env, store)
+        assert store.resets == []
+    with tmpdir() as t:
+        env = _buttons_env(t)
+        store = _FakeSessionStore(idle_minutes=500)
+
+        def broken(key):
+            raise RuntimeError("store busy")
+
+        store.reset_session = broken
+        assert _dispatch(env, store) is None
+        assert gaa.reset_idle_group_session(event=None, session_store=store) is None
 
 
 # ── Kick buttons on the "auto-approved but on the reject list" notice (issue #7) ──

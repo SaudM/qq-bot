@@ -82,6 +82,39 @@ def _neutralize_kb_tags_in_event(d: dict) -> dict:
     return out
 
 
+_ACTIVE_ADAPTER = None  # the running GroupAdminQQAdapter (one per process: one AppID, one instance)
+
+
+def reset_idle_group_session(event=None, session_store=None, **_kwargs):
+    """``pre_gateway_dispatch`` hook (issue #87): when a group member's Hermes session has been idle
+    longer than ``session_idle_minutes``, start a new one before this message is handled, so old
+    answers (and old refusals) are not carried along forever. Never blocks or rewrites the message."""
+    adapter = _ACTIVE_ADAPTER
+    source = getattr(event, "source", None)
+    platform = getattr(getattr(source, "platform", None), "value", getattr(source, "platform", None))
+    if adapter is None or session_store is None or platform != "qqbot" or getattr(source, "chat_type", "") != "group":
+        return None
+    try:
+        minutes = adapter._ga_config().session_idle_minutes
+        if minutes <= 0 or str(getattr(event, "text", "") or "").lstrip().startswith("/"):
+            return None
+        key = session_store._generate_session_key(source)  # the gateway's own key (as in gateway/session_api.py)
+        entry = session_store.lookup_by_session_key(key)
+        updated = getattr(entry, "updated_at", None)
+        if entry is None or updated is None:
+            return None
+        idle = time.time() - updated.timestamp()
+        if idle < minutes * 60:
+            return None
+        session_store.reset_session(key)
+        logger.info("[%s] Group session idle %d min; starting a new one: group=%s member=%s",
+                    adapter._log_tag, int(idle // 60), str(getattr(source, "chat_id", ""))[:8],
+                    str(getattr(source, "user_id", ""))[:8])
+    except Exception:  # never stand in the way of the answer
+        logger.exception("[QQBot] Idle session reset failed; answering in the old session")
+    return None
+
+
 class GroupAdminQQAdapter(QQAdapter):
     """Bundled QQAdapter + GROUP_MEMBER_EVENT handling (config: ~/.hermes/qq_group_admin.yaml)."""
 
@@ -100,6 +133,8 @@ class GroupAdminQQAdapter(QQAdapter):
     def __init__(self, config, *, ga_config_path: Optional[Path] = None,
                  ga_pending_path: Optional[Path] = None):
         super().__init__(config)
+        global _ACTIVE_ADAPTER
+        _ACTIVE_ADAPTER = self  # for the pre_gateway_dispatch hook (issue #87), which gets no adapter
         default_config, default_pending = ga.default_paths()
         self._ga_config_file = ga.ConfigFile(ga_config_path or default_config)
         self._ga_pending = ga.PendingStore(ga_pending_path or default_pending)
@@ -134,6 +169,8 @@ class GroupAdminQQAdapter(QQAdapter):
         self._ga_tasks: set = set()
         self._ga_sync_running = False
         self._ga_chat = ga.ChatMemory()
+        self._ga_cards_pending: set = set()
+        self._ga_cards_sent: dict = {}  # (chat id, doc key) -> when its tutorial card went out (#6)
         self._ga_bot_ids: dict[str, str] = {}  # group -> the bot's member_openid there
         self._ga_full_mode_logged = False
         self._ga_quote_ok = True  # False after QQ refused a quoted reply once
@@ -270,7 +307,7 @@ class GroupAdminQQAdapter(QQAdapter):
         now = time.time()
         if addressed or (not to_others and self._ga_chat.in_window(group_openid, member, now)):
             await self._ga_group_turn(d, msg_id, self._ga_strip_mentions(content), author,
-                                      str(d.get("timestamp") or ""))
+                                      str(d.get("timestamp") or ""), addressed=addressed)
             return
         if to_others:
             self._ga_chat.close_window(group_openid, member)
@@ -318,13 +355,33 @@ class GroupAdminQQAdapter(QQAdapter):
     def _ga_strip_mentions(content: str) -> str:
         return _LEADING_AT_RE.sub("", _MENTION_TOKEN_RE.sub("", content or "").strip()).strip()
 
-    async def _ga_group_turn(self, d, msg_id, content, author, timestamp) -> None:
+    async def _ga_group_turn(self, d, msg_id, content, author, timestamp, *, addressed: bool = True) -> None:
         """Hand one group message to the agent: panel command -> question, recent messages above it,
-        and (re)open the sender's follow-up window. Slash commands go through untouched."""
+        and (re)open the sender's follow-up window. Slash commands go through untouched. *addressed*:
+        the message @s the bot (False: a follow-up inside the window, without @).
+
+        Issue #87: a message with nothing to read (empty, only emoji, 「暂不能查看该消息内容」) never
+        reaches the model; when it @s the bot it gets a short ask-again reply. A 「好的」「谢谢」 inside
+        the window without @ closes the window and gets no answer."""
         cfg = self._ga_config()
         group_openid = str(d.get("group_openid") or "")
         member = str(author.get("member_openid") or "")
         now = time.time()
+        if ga.nothing_to_read(self._ga_strip_mentions(content), bool(d.get("attachments"))):
+            logger.info("[%s] Group message with nothing to read not answered: group=%s addressed=%s",
+                        self._log_tag, group_openid[:8], addressed)
+            if addressed:
+                try:
+                    await self._send_group_text(group_openid, ga.NOTHING_TO_READ_REPLY, reply_to=msg_id)
+                except Exception as exc:
+                    logger.warning("[%s] Could not ask for the message again: %s", self._log_tag, exc)
+            return
+        if not addressed and not d.get("attachments") and ga.is_closing(content):
+            logger.info("[%s] Closing words in the follow-up window; window closed: group=%s", self._log_tag,
+                        group_openid[:8])
+            self._ga_chat.close_window(group_openid, member)
+            self._ga_chat.record(group_openid, ga.display_name(author), content, now)
+            return
         question = ga.resolve_command_alias(content, cfg.command_aliases) or content
         text = question
         if not question.lstrip().startswith("/"):  # slash commands: no context, not remembered as chat
@@ -516,7 +573,8 @@ class GroupAdminQQAdapter(QQAdapter):
             return await self._ga_send_failure_reply(event, session_key, text_content, detail, metadata,
                                                      reply_to, is_ephemeral_response)
         source = getattr(event, "source", None)
-        if getattr(source, "chat_type", "") == "group" and text_content:
+        if getattr(source, "chat_type", "") == "group" and text_content and not ga.is_refusal(text_content):
+            # a refusal is not kept as context (issue #87): seen above the next question, it invites another
             self._ga_chat.record(str(source.chat_id), BOT_SPEAKER, kb.neutralize_tags(text_content), time.time())
         try:
             prompts = self._ga_followup_prompts(self._ga_question(getattr(event, "text", "")), text_content,
@@ -531,8 +589,46 @@ class GroupAdminQQAdapter(QQAdapter):
                 metadata = {**(metadata or {}), self._GA_FEEDBACK_KEY: feedback}
         except Exception:
             logger.exception("[%s] Feedback buttons failed; sending the answer without them", self._log_tag)
-        return await super().send_final_ledgered(event, session_key, text_content, metadata, reply_to=reply_to,
-                                                 is_ephemeral_response=is_ephemeral_response)
+        result = await super().send_final_ledgered(event, session_key, text_content, metadata, reply_to=reply_to,
+                                                   is_ephemeral_response=is_ephemeral_response)
+        if not is_ephemeral_response and result[0].success:
+            await self._ga_send_guide_card(event, text_content, reply_to)
+        return result
+
+    async def _ga_send_guide_card(self, event, answer: str, reply_to: Optional[str]) -> None:
+        """Issue #6: when *answer* cites a configured tutorial, one 图文卡片 after it (passive reply to the
+        same question; no card without a message id, for slash commands, or within the cooldown for
+        the same page in the same chat). A failed card is only logged; the answer is already out."""
+        rules = self._ga_config().guide_cards
+        source = getattr(event, "source", None)
+        chat_type = getattr(source, "chat_type", "")
+        chat_id = str(getattr(source, "chat_id", "") or "")
+        if (rules is None or not reply_to or chat_type not in ("group", "dm", "c2c") or not chat_id
+                or self._ga_question(getattr(event, "text", "")).lstrip().startswith("/")):
+            return
+        picked = ga.pick_guide_card(answer, rules)
+        if picked is None:
+            return
+        card, url = picked
+        key, now = (chat_id, ga.doc_key(card.url)), time.time()
+        if key in self._ga_cards_pending or now - self._ga_cards_sent.get(key, 0.0) < rules.cooldown_seconds:
+            return
+        kind = "group" if chat_type == "group" else "c2c"
+        body = {"msg_type": 8, "msg_id": reply_to, "msg_seq": self._next_msg_seq(reply_to),
+                "card": ga.guide_card_body(card, url, rules.cover)}
+        self._ga_cards_pending.add(key)
+        try:
+            await self._post_message(self._messages_path(kind, chat_id), body)
+        except Exception as exc:
+            logger.warning("[%s] Guide card for %s to %s=%s failed: %s", self._log_tag, ga.doc_key(card.url), kind,
+                           chat_id[:8], exc)
+            return
+        finally:
+            self._ga_cards_pending.discard(key)
+        self._ga_cards_sent[key] = time.time()
+        if len(self._ga_cards_sent) > 2000:  # keep the map small: drop entries past any cooldown
+            self._ga_cards_sent = {k: t for k, t in self._ga_cards_sent.items() if now - t < rules.cooldown_seconds}
+        logger.info("[%s] Guide card sent: %s to %s=%s", self._log_tag, ga.doc_key(card.url), kind, chat_id[:8])
 
     async def _ga_send_failure_reply(self, event, session_key, failure_text: str, detail: str, metadata,
                                      reply_to, is_ephemeral_response):

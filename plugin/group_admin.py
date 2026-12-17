@@ -64,6 +64,12 @@ class FollowupRule:
     prompts: tuple
 
 
+# Issue #87: Hermes keeps one session per member per group with no time limit (core retired timed
+# resets), so weeks of old answers, refusals included, ride along with every question and the model
+# copies them. A member who has not asked for this long starts a fresh session.
+DEFAULT_SESSION_IDLE_MINUTES = 120
+
+
 @dataclass(frozen=True)
 class GroupAdminConfig:
     owner_openid: str = ""
@@ -78,10 +84,13 @@ class GroupAdminConfig:
     command_aliases: tuple = ()  # (command without "/", question): quick-command panel items
     chat_window_seconds: int = 300  # after an @, the same member may go on without @ this long; 0 = off
     chat_context_messages: int = 10  # recent group messages passed along with a question; 0 = none
+    # issue #87: a group member's Hermes session starts over after this many idle minutes; 0 = never
+    session_idle_minutes: int = DEFAULT_SESSION_IDLE_MINUTES
     spam_watch: Optional["SpamWatchRules"] = None  # issue #46: count ads and lead-offs; None = off
     wakeup: Optional["WakeupRules"] = None  # private-chat follow-up (issue #48); None = off
     # issue #62: the team's group for notices and owner commands; "" = everything goes to the owner's DM
     admin_group: str = ""
+    guide_cards: Optional["GuideCards"] = None  # issue #6: a tutorial card after answers citing a tutorial
 
     @property
     def active(self) -> bool:
@@ -200,6 +209,105 @@ def parse_followups(raw: Any) -> tuple:
             raise ValueError(f"followups rule {n} needs at least one keyword and one prompt")
         rules.append(FollowupRule(keywords=keywords, prompts=prompts))
     return tuple(rules)
+
+
+# ── Tutorial cards after answers (issue #6) ──
+#
+# QQ's 图文卡片 (msg_type 8, card.type "tuwen"): title 1-50 characters, description 1-200, url and
+# pic_url https and at most 1024 characters each (QQ bot docs, POST /v2/groups/{group_openid}/messages).
+
+CARD_TITLE_MAX, CARD_DESCRIPTION_MAX, CARD_URL_MAX = 50, 200, 1024
+DEFAULT_CARD_COOLDOWN_MINUTES = 10
+_ANSWER_URL_RE = re.compile(r"https?://[^\s<>()\[\]\"'`，。；、！？）】]+", re.I)
+
+
+@dataclass(frozen=True)
+class GuideCard:
+    url: str
+    title: str
+    description: str
+
+
+@dataclass(frozen=True)
+class GuideCards:
+    cover: str
+    cooldown_seconds: int
+    cards: tuple  # GuideCard, in match order
+
+    def find(self, url: str) -> Optional[GuideCard]:
+        key = doc_key(url)
+        return next((c for c in self.cards if doc_key(c.url) == key), None)
+
+
+def doc_key(url: str) -> str:
+    """The same docs page whatever the site or spelling: scheme, case, query, fragment and a trailing
+    slash dropped; the domestic site's ``docs.lmuai.com/docs/...`` counts as ``docs.lmuai.ai/cn/docs/...``."""
+    text = re.sub(r"^https?://", "", str(url or "").strip(), flags=re.I)
+    host, _, path = text.partition("/")
+    path = re.split(r"[?#]", path, maxsplit=1)[0].rstrip("/")
+    host = host.lower()
+    if host == "docs.lmuai.com" and path.startswith("docs/"):
+        host, path = "docs.lmuai.ai", "cn/" + path
+    return f"{host}/{path}"
+
+
+def _https(value: Any, name: str) -> str:
+    url = str(value or "").strip()
+    if not url.lower().startswith("https://") or len(url) > CARD_URL_MAX or any(c.isspace() for c in url):
+        raise ValueError(f"{name} must be an https URL of at most {CARD_URL_MAX} characters")
+    return url
+
+
+def parse_guide_cards(raw: Any) -> Optional[GuideCards]:
+    """``guide_cards``: ``{cover, cooldown_minutes, cards: [{url, title, description}]}``; None when
+    missing or without cards. Raises ValueError on a wrong shape."""
+    if raw is None:
+        return None
+    if not isinstance(raw, dict):
+        raise ValueError("guide_cards must be a mapping with cover and cards")
+    cover = _https(raw.get("cover"), "guide_cards.cover")
+    minutes = raw.get("cooldown_minutes", DEFAULT_CARD_COOLDOWN_MINUTES)
+    if isinstance(minutes, bool) or not isinstance(minutes, int) or not 0 <= minutes <= 1440:
+        raise ValueError("guide_cards.cooldown_minutes must be a whole number from 0 to 1440")
+    items = raw.get("cards")
+    if not isinstance(items, list):
+        raise ValueError("guide_cards.cards must be a list")
+    cards, seen = [], set()
+    for n, item in enumerate(items, 1):
+        if not isinstance(item, dict):
+            raise ValueError(f"guide_cards card {n} must be a mapping with url, title and description")
+        url = _https(item.get("url"), f"guide_cards card {n} url")
+        title, description = (" ".join(str(item.get(k) or "").split()) for k in ("title", "description"))
+        if not 1 <= len(title) <= CARD_TITLE_MAX:
+            raise ValueError(f"guide_cards card {n} title must be 1-{CARD_TITLE_MAX} characters")
+        if not 1 <= len(description) <= CARD_DESCRIPTION_MAX:
+            raise ValueError(f"guide_cards card {n} description must be 1-{CARD_DESCRIPTION_MAX} characters")
+        if doc_key(url) in seen:
+            raise ValueError(f"guide_cards card {n}: the same page is listed twice")
+        seen.add(doc_key(url))
+        cards.append(GuideCard(url=url, title=title, description=description))
+    return GuideCards(cover=cover, cooldown_seconds=minutes * 60, cards=tuple(cards)) if cards else None
+
+
+def pick_guide_card(answer: str, rules: Optional[GuideCards]) -> Optional[tuple]:
+    """``(card, url)`` for the first link in *answer* that is one of the configured tutorials, else None.
+    *url* is the link as the answer gave it (domestic or international site) when it is https."""
+    if rules is None or not answer:
+        return None
+    for match in _ANSWER_URL_RE.finditer(str(answer)):
+        # 卡片只需要教程地址，不转发模型输出里的查询参数和片段。
+        found = re.split(r"[?#]", match.group(0), maxsplit=1)[0].rstrip(".,;:!?")
+        card = rules.find(found)
+        if card is not None:
+            url = found if found.lower().startswith("https://") and len(found) <= CARD_URL_MAX else card.url
+            return card, url
+    return None
+
+
+def guide_card_body(card: GuideCard, url: str, cover: str) -> dict:
+    """The ``card`` field of a msg_type 8 message."""
+    return {"type": "tuwen", "content": {"title": card.title, "description": card.description,
+                                         "url": url, "pic_url": cover}}
 
 
 def _norm(text: str) -> str:
@@ -356,6 +464,58 @@ def question_part(text: str) -> str:
     return text
 
 
+# ── Refusals and noise (issue #87) ──
+
+# Every refusal in the persona (rule 2) starts with this; such replies are not kept as chat context,
+# or the next question sees "回答不了" above it and tends to refuse again.
+REFUSAL_PREFIX = "这个我回答不了"
+UNREADABLE_TEXT = "暂不能查看该消息内容"  # what QQ sends for message kinds bots cannot see
+NOTHING_TO_READ_REPLY = "没看到内容，麻烦用文字再发一次问题～"
+_QQ_FACE_RE = re.compile(r"<faceType=[^>]*>")
+# Short closing words that end a follow-up window instead of being answered.
+CLOSING_WORDS = frozenset({
+    "好", "好的", "好滴", "好吧", "行", "行吧", "嗯", "嗯嗯", "哦", "哦哦", "ok", "okay", "收到", "了解",
+    "明白", "明白了", "懂了", "知道了", "谢谢", "谢谢你", "多谢", "感谢", "谢啦", "谢了", "thx", "thanks",
+    "可以了", "好了", "解决了", "已解决", "恢复了", "已恢复", "没事了", "搞定", "搞定了",
+})
+_CLOSING_TAIL = "了啊呀哈呢吧啦"  # particles after a closing word; punctuation is gone already
+
+
+def is_refusal(text: Any) -> bool:
+    return str(text or "").lstrip().startswith(REFUSAL_PREFIX)
+
+
+def _letters(text: str) -> str:
+    """*text* without QQ face tags, whitespace, punctuation, symbols and emoji (lower case)."""
+    text = _QQ_FACE_RE.sub("", text)
+    return "".join(ch for ch in text if unicodedata.category(ch)[0] in "LN").lower()
+
+
+def nothing_to_read(text: Any, has_attachments: bool = False) -> bool:
+    """True when a group message carries nothing the model could answer: no text, only emoji, QQ
+    faces or punctuation, or QQ's 「暂不能查看该消息内容」. Images and files count as content."""
+    if has_attachments:
+        return False
+    text = str(text or "")
+    letters = _letters(text)
+    return not letters or letters == UNREADABLE_TEXT
+
+
+def is_closing(text: Any) -> bool:
+    """A short 「好的」「谢谢」「已恢复」-style message that ends the conversation."""
+    rest = _letters(str(text or ""))
+    if not rest or len(rest) > 10:
+        return False
+    while rest:  # 「好的谢谢」「ok了解」: closing words one after another
+        word = next((w for w in sorted(CLOSING_WORDS, key=len, reverse=True) if rest.startswith(w)), None)
+        if word is None:
+            return False
+        rest = rest[len(word):]
+        if rest.strip(_CLOSING_TAIL) == "":  # 「谢谢啦」「好了呀」
+            return True
+    return True
+
+
 def parse_config(data: Any) -> GroupAdminConfig:
     """Build a config from the parsed YAML mapping; raises ValueError on a wrong shape. A bad
     ``welcome_buttons`` only drops the buttons (logged), so review and welcome keep working."""
@@ -378,6 +538,7 @@ def parse_config(data: Any) -> GroupAdminConfig:
         aliases = ()
     window = _int_setting(data, "chat_window_seconds", 300, 0, 3600)
     context = _int_setting(data, "chat_context_messages", 10, 0, MAX_CONTEXT_MESSAGES)
+    idle = _int_setting(data, "session_idle_minutes", DEFAULT_SESSION_IDLE_MINUTES, 0, 7 * 24 * 60)
     try:
         spam_watch = parse_spam_watch(data.get("spam_watch"))
     except ValueError as exc:
@@ -388,6 +549,11 @@ def parse_config(data: Any) -> GroupAdminConfig:
     except ValueError as exc:
         logger.warning("QQ group admin: followups ignored, answers go out without them: %s", exc)
         followups = ()
+    try:
+        guide_cards = parse_guide_cards(data.get("guide_cards"))
+    except ValueError as exc:
+        logger.warning("QQ group admin: guide_cards ignored, answers go out without tutorial cards: %s", exc)
+        guide_cards = None
     try:
         wakeup = parse_wakeup(data.get("wakeup_followup"))
     except ValueError as exc:
@@ -414,9 +580,11 @@ def parse_config(data: Any) -> GroupAdminConfig:
         wakeup=wakeup,
         welcome_buttons=welcome_buttons,
         followups=followups,
+        guide_cards=guide_cards,
         command_aliases=aliases,
         chat_window_seconds=window,
         chat_context_messages=context,
+        session_idle_minutes=idle,
         spam_watch=spam_watch,
         owner_openid=str(data.get("owner_openid") or "").strip(),
         groups=groups,
@@ -457,10 +625,11 @@ class ConfigFile:
                 self._config = parse_config(fast_safe_load(fh))
             logger.info(
                 "QQ group admin: config loaded from %s (active=%s, groups=%d, open_groups=%d, order_days=%d, rejects=%d, "
-                "welcome_button_rows=%d, followup_rules=%d, spam_watch=%s, wakeup_followup=%s, admin_group=%s)",
+                "welcome_button_rows=%d, followup_rules=%d, guide_cards=%d, spam_watch=%s, wakeup_followup=%s, admin_group=%s)",
                 self.path, self._config.active, len(self._config.groups), len(self._config.open_groups),
                 self._config.order_max_age_days,
                 len(self._config.reject_keywords), len(self._config.welcome_buttons), len(self._config.followups),
+                len(self._config.guide_cards.cards) if self._config.guide_cards else 0,
                 "on" if self._config.spam_watch else "off", "on" if self._config.wakeup else "off",
                 "on" if self._config.admin_group else "off")
         except Exception as exc:

@@ -8,7 +8,10 @@
 答：国内站 `https://api.lmuai.com` 面向中国大陆，网关在境内，国内直连不用代理，国产大模型从这里调用，文档是 [docs.lmuai.com](https://docs.lmuai.com)。国际站 `https://api.lmuai.ai` 是「全量模型」，境外直连，文档是 [docs.lmuai.ai](https://docs.lmuai.ai)。两个站的接口地址规则一样，只是换域名：Anthropic 协议不带 /v1，OpenAI 协议带 /v1，Gemini 原生走 `/v1beta/models/...`。同一把 Key 能不能两站通用、两个站各能用哪些模型，文档里没写，以后台为准，或 @群主 或 @管理员。[快速开始（国内站）](https://docs.lmuai.com/docs/guide/getting-started)
 
 问：人在国内怎么连？要代理吗？
-答：用国内站 `https://api.lmuai.com`，网关在中国境内，国内网络直接调用，不用 VPN 或代理。挂着代理时出口 IP 自动切换，反而容易断流。[常见问题（国内站）](https://docs.lmuai.com/docs/guide/faq)
+答：用国产大模型的，用国内站 `https://api.lmuai.com`，网关在中国境内，国内网络直接调用，不用 VPN 或代理，挂着代理时出口 IP 自动切换，反而容易断流。要用国外模型（如 Claude、GPT、Gemini）的，得用国际站 `https://api.lmuai.ai`，人在国内访问国际站要挂代理，见下一条。[常见问题（国内站）](https://docs.lmuai.com/docs/guide/faq)
+
+问：提示国际模型不可用、「模型不可用」或「当前地区不可用」怎么办？
+答：国内站只有国产大模型，在国内站选国外模型会提示不可用，要改用国际站 `https://api.lmuai.ai`。人在国内访问国际站要挂代理：不挂代理时国际站有时也能打开，但会提示模型不可用，挂上代理再试。如果挂了代理还提示，或者是调用时报「模型不可用 / No available accounts」，看下面「能用哪些模型」那条，检查 Key 所属分组。[快速开始（国内站）](https://docs.lmuai.com/docs/guide/getting-started)（挂代理这部分是客服团队补充的，文档里还没写，回答时不用提这句括号里的话）
 
 ### 开通与接入
 
