@@ -1718,43 +1718,46 @@ _SENSITIVE_RULES = (
     ("承诺或到账时间", re.compile(r"到账|保证|承诺|包退|包换|一定能|肯定能|马上就|今天之内|明天之前|[0-9]+\s*(?:个)?(?:小时|工作日|天)内")),
     ("联系方式", re.compile(r"微信|vx|VX|wx号|加我|手机号|电话|(?<![0-9])1[3-9][0-9]{9}(?![0-9])|QQ号|qq号")),
 )
-# A link: with a scheme, or a bare host on a common top-level domain (not file names like settings.json).
-_URL_HOST_RE = re.compile(
-    r"(?i)(?:https?://((?:[a-z0-9-]+\.)+[a-z]{2,})"
-    r"|(?<![a-z0-9.@/-])((?:[a-z0-9-]+\.)+(?:com|cn|net|org|ai|io|dev|app|xyz|top|cc|me|co|info|site|link|vip|shop|tk|ru)))"
-    r"(?![a-z0-9-])")
 
 
-# Anything else that points somewhere (#86 review): any scheme (its host, however written), a numeric
-# address (with or without a port), or www.<something>. A host the bot cannot read counts as off-site.
-# No \b before the scheme: a Chinese character right before it is a word character too (acceptance 12-17).
-_SCHEME_URL_RE = re.compile(r"(?i)(?<![a-z0-9+.-])[a-z][a-z0-9+.-]{1,15}://([^\s/?#<>\"'`）)\]】，。]*)")
-# Browsers also read 。 ． ｡ as dots in a host name (IDNA): "https://api.lmuai.ai。外站.example/x" goes to
-# 外站.example. Which text after one of them continues the host cannot be told reliably (acceptance
-# 12-17, three rounds of counter-examples), so a host directly followed by one of them and then
-# anything but whitespace, the end or closing punctuation counts as "cannot tell": a person looks
-# first (only a host: after "://" or on its own, not a path like guide.html). The price is an extra draft for "https://docs.lmuai.com。API 文档在左边", never a stray link.
-_ODD_DOT_AFTER_HOST_RE = re.compile(
-    r"(?:(?<=://)|(?<![A-Za-z0-9./@:-]))(?:[A-Za-z0-9-]+\.)+[A-Za-z0-9-]+[\u3002\uff0e\uff61]+(?![\s，、；！？）】」』”’\"'.,;!?)\]]|$)")
+# Anything else that points somewhere (#86 review). Four acceptance rounds (12-17) kept finding ways
+# to make an outside host look official (user info, ｡ 。 ． read as dots by browsers, non-ASCII labels),
+# so the rule is an allowlist: a link passes only when its whole host is an official domain in plain
+# ASCII (an optional port); anything else, or anything that cannot be read, waits for a person.
+_SCHEME_RE = re.compile(r"(?i)(?<![a-z0-9+.-])[a-z][a-z0-9+.-]{1,15}://")
+_BARE_HOST_RE = re.compile(r"(?i)(?<![a-z0-9._@/-])(?:[a-z0-9-]+\.)+(?:com|cn|net|org|ai|io|dev|app|xyz|top|cc|me|co|"
+                           r"info|site|link|vip|shop|tk|ru)(?![a-z0-9-])|(?<![a-z0-9._@/-])www\.")
+# Characters a host name cannot contain: the host ends there (。 ． ｡ are not among them: they are dots).
+_HOST_END = set(" \t\r\n/?#\\，,；;！!？?）)】」』”’\"'<>`、（(【[：")
+_OFFICIAL_AUTHORITY_RE = re.compile(r"(?i)^(?:[a-z0-9-]+\.)*(?:" + "|".join(re.escape(s) for s in OFFICIAL_HOST_SUFFIXES)
+                                    + r")\.?(?::[0-9]{1,5})?$")
 _IP_RE = re.compile(r"(?<![0-9.])(?:[0-9]{1,3}\.){3}[0-9]{1,3}(?![0-9])|\[[0-9a-f:]{3,}\]", re.I)
-_WWW_RE = re.compile(r"(?i)(?<![a-z0-9.-])www\.[^\s/。，、；！？）)】]+")
+_ODD_DOTS = "\u3002\uff0e\uff61"
 
 
-def _official_host(host: str) -> bool:
-    host = host.lower().rsplit("@", 1)[-1].split(":", 1)[0].rstrip(".")
-    return bool(host) and any(host == s or host.endswith("." + s) for s in OFFICIAL_HOST_SUFFIXES)
+def _authority_at(text: str, start: int) -> str:
+    """The host part (with port and user info, if any) of a link whose host starts at *start*."""
+    end = start
+    while end < len(text) and text[end] not in _HOST_END:
+        end += 1
+    return text[start:end].rstrip(_ODD_DOTS)  # 。 at the very end of the host: the sentence ends
+
+
+def _official_authority(authority: str) -> bool:
+    return bool(_OFFICIAL_AUTHORITY_RE.match(authority))
 
 
 def has_offsite_link(text: str) -> bool:
-    """A link that does not go to an official domain, or one whose target cannot be read."""
-    if _ODD_DOT_AFTER_HOST_RE.search(text):
-        return True
-    hosts = [groups[0] or groups[1] for groups in _URL_HOST_RE.findall(text)]
-    hosts += _SCHEME_URL_RE.findall(text)
-    hosts += _WWW_RE.findall(text)
+    """A link whose host is not, in full and in plain ASCII, an official domain (or cannot be read)."""
     if _IP_RE.search(text):
         return True
-    return any(not _official_host(h) for h in hosts)
+    for match in _SCHEME_RE.finditer(text):
+        if not _official_authority(_authority_at(text, match.end())):
+            return True
+    for match in _BARE_HOST_RE.finditer(text):
+        if not _official_authority(_authority_at(text, match.start())):
+            return True
+    return False
 
 
 def sensitive_reasons(*texts: Any) -> list:

@@ -1901,7 +1901,10 @@ class GroupAdminQQAdapter(QQAdapter):
                 (rev, actor, respond), retry = waiting, False
         finally:
             self._ga_learning.discard(number)
-            self._ga_learn_again.pop(number, None)
+            waiting = self._ga_learn_again.pop(number, None)
+            if waiting is not None:  # left over after an error or a cancel: the newer version still gets its turn
+                rev, actor, respond = waiting
+                asyncio.ensure_future(self._ga_ticket_learn(number, actor, respond, rev=rev))
 
     async def _ga_learn_one(self, number: int, actor: str, respond, retry: bool, rev: Optional[int]) -> None:
         entry = self._ga_tickets.get(number) or {}
