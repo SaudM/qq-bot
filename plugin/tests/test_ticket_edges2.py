@@ -162,3 +162,21 @@ def test_a_newer_version_is_learned_by_its_own_call_and_sender():
 def ga_kb():
     import sys
     return sys.modules[ga.__name__.rsplit(".", 1)[0] + ".kb_retriever"]
+
+
+def test_third_round_link_table():
+    """The 25 inputs of the third acceptance round (12-17): True = needs a person first."""
+    drafts = ("请看https://api.lmuai.ai。然后重试。", "https://api.lmuai.ai。API 地址见上。", "https://lmuai.ai。2. 登录",
+              "https://lmuai.ai。https://docs.lmuai.com", "https://api.lmuai.ai。API版本为v1.2。",
+              "https://lmuai.ai。请访问docs.lmuai.com/guide")  # official, but glued to 。 and more text: a draft
+    offsite = ("https://api.lmuai.ai。外站.example/x", "https://api.lmuai.ai。com?lang=zh", "https://docs.lmuai.com。外站。example",
+               "https://www.lmuai.ai。net:8443/help", "https://api.lmuai.ai。外站.example",
+               "https://docs.lmuai.com．outside.example/path", "https://lmuai.ai.example/help")
+    passes = ("https://lmuai.ai", "请打开https://api.lmuai.ai/v1。", "https://docs.lmuai.com。", "https://api.lmuai.com:8443/v1。",
+              "docs.lmuai.com。", "https://www.lmuai.ai/。", "https://www.lmuai.ai。", "www.lmuai.com。",
+              "（https://docs.lmuai.com/guide?lang=zh#start）", "请访问WWW.LMUAI.COM，查看指南。",
+              "https://docs.lmuai.com/guide.html。请看输入/输出示例。", "https://api.lmuai.com:443/v1?mode=chat。")
+    for text in drafts + offsite:
+        assert ga.has_offsite_link(text), text
+    for text in passes:
+        assert not ga.has_offsite_link(text), text

@@ -1733,9 +1733,9 @@ _SCHEME_URL_RE = re.compile(r"(?i)(?<![a-z0-9+.-])[a-z][a-z0-9+.-]{1,15}://([^\s
 # 外站.example. Which text after one of them continues the host cannot be told reliably (acceptance
 # 12-17, three rounds of counter-examples), so a host directly followed by one of them and then
 # anything but whitespace, the end or closing punctuation counts as "cannot tell": a person looks
-# first. The price is an extra draft for "https://docs.lmuai.com。API 文档在左边", never a stray link.
+# first (only a host: after "://" or on its own, not a path like guide.html). The price is an extra draft for "https://docs.lmuai.com。API 文档在左边", never a stray link.
 _ODD_DOT_AFTER_HOST_RE = re.compile(
-    r"(?:[A-Za-z0-9-]+\.)+[A-Za-z0-9-]+[\u3002\uff0e\uff61]+(?![\s，、；！？）】」』”’\"'.,;!?)\]]|$)")
+    r"(?:(?<=://)|(?<![A-Za-z0-9./@:-]))(?:[A-Za-z0-9-]+\.)+[A-Za-z0-9-]+[\u3002\uff0e\uff61]+(?![\s，、；！？）】」』”’\"'.,;!?)\]]|$)")
 _IP_RE = re.compile(r"(?<![0-9.])(?:[0-9]{1,3}\.){3}[0-9]{1,3}(?![0-9])|\[[0-9a-f:]{3,}\]", re.I)
 _WWW_RE = re.compile(r"(?i)(?<![a-z0-9.-])www\.[^\s/。，、；！？）)】]+")
 
