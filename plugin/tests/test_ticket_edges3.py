@@ -106,3 +106,33 @@ def test_a_failing_save_still_takes_the_recalled_row_out():
         env.adapter._ga_tickets.update = flaky
         said = asyncio.run(env.adapter._ga_undo_write(number, "10269", False))
         assert env.kb.deleted == ["10269"] and "删掉了" in said
+
+
+C_INPUTS = (  # sixth round (12-17): browsers go to an outside host for every one of these
+    "{P}\tuser@outside.example", "{P}\nx.outside.example", "{P}\r:443@outside.example", "{P}\t%2eoutside%2eexample",
+    "{P}\t\u200b.outside.example", "{P}\r\nx@outside.example", "{P}\tname@example.com/guide",
+    "{P}.\u200bexample", "{P}.\u00adexample", "{P}。\ufe0fexample", "{P}.\u2060example",
+    "https://lmuai.a\u0131/x", "https://LMUAI.A\u0130/x",
+    "{P}%2eoutside%2eexample", "{P}%2Eexample", "{P}%E3%80%82example", "{P}%EF%BC%8Eexample", "{P}.%65xample",
+    "{P}.%E4%B8%AD%E5%9B%BD", "{P}，x.%65xample", "{P}，x.\u200bexample", "{P}%2Eoutside%2Eexample:8443/help",
+    "{P}%2eexample%2ecom/guide",
+    "https:\\\\outside.example/path", "https:/outside.example/path", "https:outside.example/path",
+    "https:/\\outside.example/path", "https:\t//outside.example/path", "//outside.example/path",
+    "//docs.lmuai.com@outside.example/", "https://lmuai.ai。外站.中国", "https://lmuai.coma.example",
+)
+
+
+def test_sixth_round_links_all_wait_for_a_person():
+    for text in C_INPUTS:
+        text = text.replace("{P}", "https://docs.lmuai.com")
+        assert "不是官方网址的链接" in ga.sensitive_reasons(text), repr(text)
+
+
+def test_ordinary_replies_with_official_links_go_out():
+    for text in ("请打开 https://docs.lmuai.com，然后点登录", "请复制 **https://docs.lmuai.com** 再打开。",
+                 "请打开 [https://docs.lmuai.com] 查看。", "看 [常见问题](https://docs.lmuai.ai/cn/docs/guide/faq)。",
+                 "地址：https://api.lmuai.ai，记得带 /v1", "Base URL 填 `https://api.lmuai.ai/v1`。",
+                 "退款请用注册邮箱发到 support@mail.lmuai.ai 并附订单号", "改 ~/.codex/config.toml 和 settings.json",
+                 "国内站 https://api.lmuai.com/v1?mode=chat#top。", "官网 https://lmuai.ai 和 https://docs.lmuai.com/a_b.html",
+                 "在 Finder 里打开 Claude.app", "请看https://api.lmuai.ai。然后重试。"):
+        assert "不是官方网址的链接" not in ga.sensitive_reasons(text), repr(text)
