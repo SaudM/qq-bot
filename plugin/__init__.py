@@ -9,7 +9,7 @@ from __future__ import annotations
 
 from plugins.platforms.qqbot import register as _bundled_register
 
-from .group_admin_adapter import GroupAdminQQAdapter
+from .group_admin_adapter import GroupAdminQQAdapter, reset_idle_group_session
 
 
 class _SwapAdapterContext:
@@ -30,3 +30,5 @@ class _SwapAdapterContext:
 
 def register(ctx) -> None:
     _bundled_register(_SwapAdapterContext(ctx))
+    # issue #87: idle group sessions start over (session_idle_minutes in qq_group_admin.yaml)
+    ctx.register_hook("pre_gateway_dispatch", reset_idle_group_session)
