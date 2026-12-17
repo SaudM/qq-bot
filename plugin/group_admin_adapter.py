@@ -1760,8 +1760,9 @@ class GroupAdminQQAdapter(QQAdapter):
                 sent = await self._ga_ticket_send(number, entry, label, actor, respond)
             else:
                 sent = await self._ga_ticket_reply(number, entry, label, command.text, actor, respond)
+            sent_rev = int((self._ga_tickets.get(number) or {}).get("sent_rev") or 0) if sent else None
         if sent and self._kb.enabled:  # issues #25, #85: straight into the knowledge base
-            await self._ga_ticket_learn(number, actor, respond)
+            await self._ga_ticket_learn(number, actor, respond, rev=sent_rev)
 
     @staticmethod
     def _ga_stale_click(command: ga.TicketCommand, entry: dict) -> str:
@@ -1870,48 +1871,56 @@ class GroupAdminQQAdapter(QQAdapter):
         text = await self._ga_llm_text("qq_ticket_learn", ga.distill_messages(entry), max_tokens=800)
         return ga.parse_distilled(text, self._ga_config().order_prefix)
 
-    async def _ga_ticket_learn(self, number: int, actor: str, respond, retry: bool = False) -> None:
+    async def _ga_ticket_learn(self, number: int, actor: str, respond, retry: bool = False,
+                               rev: Optional[int] = None) -> None:
         """Turn ticket N's sent answer into a general Q&A and write it into the knowledge base.
+        *rev*: the sent version this automatic call is for (None: 入库 N, the current version).
 
-        #86 review: at most one write per sent version (``learn_rev``), never two at once for the
-        same ticket; when the reply was recalled (or redone) while it was being written, the row
-        just written is deleted again; a write whose answer never came back counts as written
-        (待核对), so nobody is told to send 入库 N again. A version sent while an older one is still
-        being written is learned right after it (acceptance 12-17)."""
+        #86 review and acceptance (12-17): never two writes at once for one ticket; each sent version
+        is tried automatically once (``learn_tried_rev``, kept with the ticket), whatever came of it,
+        so a failed, deleted or recalled one is not written again unless someone sends 入库 N; a call
+        for a version that has since been replaced does nothing (the newer one has its own); a newer
+        version sent while an older one is being written is learned right after it, credited to
+        whoever sent it and answered where they did."""
         if not self._kb.enabled:
             await respond("没有配置知识库（LMU_KB_*），不能入库。")
             return
         if number in self._ga_learning:
             if retry:
                 await respond(f"工单 {number} 正在写进知识库，请稍等。")
-            else:
-                entry = self._ga_tickets.get(number) or {}
-                self._ga_learn_again[number] = (int(entry.get("sent_rev") or 0), actor, respond)
+            elif rev is not None:
+                self._ga_learn_again[number] = (rev, actor, respond)
             return
         self._ga_learning.add(number)
         try:
-            tried = set()  # sent versions already handled in this run: never written twice
             while True:
-                entry = self._ga_tickets.get(number) or {}
-                rev = int(entry.get("sent_rev") or 0)
-                tried.add(rev)
-                if entry.get("status") != "sent" or not entry.get("draft"):
-                    if retry:
-                        await respond(f"工单 {number} 还没有发出去的回答，发出去以后才能入库。")
-                elif entry.get("learned_number") and int(entry.get("learn_rev") or 0) == rev:
-                    if retry:
-                        await respond(f"工单 {number} 已经入库了（知识 {entry['learned_number']}），"
-                                      f"要删掉回复：删知识 {entry['learned_number']}")
-                else:
-                    await self._ga_learn_locked(number, entry, rev, actor, respond)
+                await self._ga_learn_one(number, actor, respond, retry, rev)
                 waiting = self._ga_learn_again.pop(number, None)
-                if waiting is None or waiting[0] in tried:  # nothing newer: done (a deleted one stays deleted)
+                if waiting is None:
                     break
-                _, actor, respond = waiting
-                retry = False
+                (rev, actor, respond), retry = waiting, False
         finally:
             self._ga_learning.discard(number)
             self._ga_learn_again.pop(number, None)
+
+    async def _ga_learn_one(self, number: int, actor: str, respond, retry: bool, rev: Optional[int]) -> None:
+        entry = self._ga_tickets.get(number) or {}
+        current = int(entry.get("sent_rev") or 0)
+        if entry.get("status") != "sent" or not entry.get("draft"):
+            if retry:
+                await respond(f"工单 {number} 还没有发出去的回答，发出去以后才能入库。")
+            return
+        if rev is not None and rev != current:
+            return  # an older version: the one sent since has its own call
+        if entry.get("learned_number") and int(entry.get("learn_rev") or 0) == current:
+            if retry:
+                await respond(f"工单 {number} 已经入库了（知识 {entry['learned_number']}），"
+                              f"要删掉回复：删知识 {entry['learned_number']}")
+            return
+        if not retry and int(entry.get("learn_tried_rev") or 0) == current:
+            return  # tried already (failed, deleted, recalled): only 入库 N tries again
+        self._ga_tickets.update(number, learn_tried_rev=current)
+        await self._ga_learn_locked(number, entry, current, actor, respond)
 
     async def _ga_learn_locked(self, number: int, entry: dict, rev: int, actor: str, respond) -> None:
         try:

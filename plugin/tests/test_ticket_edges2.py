@@ -8,9 +8,17 @@ from test_group_admin import (
 from test_ticket_edges import _hold_first_write
 
 
-def test_official_link_before_sentence_starting_with_api():
-    text = "官网是 https://docs.lmuai.com。API 文档请看左侧菜单。"
-    assert not ga.has_offsite_link(text)
+def test_a_host_glued_to_an_ideographic_dot_is_left_to_a_person():
+    """Third round (12-17): what follows 。 after a host cannot be told apart from more host, so
+    anything but Chinese punctuation, whitespace or the end goes to a draft. An extra draft for
+    "…lmuai.com。API 文档" is the accepted price; a stray link to the customer is not."""
+    assert ga.has_offsite_link("官网是 https://docs.lmuai.com。API 文档请看左侧菜单。")
+    for text in ("https://docs.lmuai.com。", "看 https://api.lmuai.ai/v1。然后重试", "官网 https://lmuai.ai。 下一步",
+                 "地址：https://api.lmuai.ai，记得带 /v1", "www.lmuai.com。"):
+        assert not ga.has_offsite_link(text), text
+    for text in ("https://api.lmuai.ai。外站.example/x", "https://api.lmuai.ai。外站。例子/x", "https://lmuai.ai。evil?x=1",
+                 "https://lmuai.ai。evil:8080", "https://lmuai.ai。。evil.example", "https://lmuai.ai。然后重试"):
+        assert ga.has_offsite_link(text), text
 
 
 def test_ideographic_dot_before_non_ascii_host_label_needs_confirmation():
@@ -86,3 +94,71 @@ def test_deleted_knowledge_is_not_written_back_by_a_queued_learn():
         asyncio.run(asyncio.wait_for(run(), 5))
         assert len(env.kb.pushed) == 1 and env.kb.deleted == ["10269"]
         assert any("已从知识库删掉" in n for n in notices) and env.adapter._ga_learned.recent() == []
+
+
+def _sent(env, number, rev, by):
+    env.adapter._ga_tickets.update(number, status="sent", draft=f"请看{rev}号说明。", sent_rev=rev, rev=rev, sent_by=by)
+
+
+def _collect():
+    said = []
+
+    async def respond(text, keyboard=None):
+        said.append(text)
+    return said, respond
+
+
+def test_a_late_automatic_learn_does_not_retry_a_failed_or_deleted_version():
+    with tmpdir() as t:  # 入库 N failed and finished; the automatic call for the same version comes after
+        env = _ticket_env(t, push_error=ga_kb().KbError("pushData inserted nothing"))
+        number, _ = _open_ticket(env)
+        _sent(env, number, 1, "小李")
+        said, respond = _collect()
+        asyncio.run(env.adapter._ga_ticket_learn(number, "小李", respond, retry=True))
+        env.kb.push_error = None
+        asyncio.run(env.adapter._ga_ticket_learn(number, "小李", respond, rev=1))
+        assert env.kb.pushed == [] and "可以稍后再发" in said[-1]
+        asyncio.run(env.adapter._ga_ticket_learn(number, "小李", respond, retry=True))  # a person may retry
+        assert len(env.kb.pushed) == 1
+    with tmpdir() as t:  # written, then deleted; the automatic call comes after
+        env = _ticket_env(t)
+        number, _ = _open_ticket(env)
+        _sent(env, number, 1, "小李")
+        said, respond = _collect()
+        asyncio.run(env.adapter._ga_ticket_learn(number, "小李", respond, retry=True))
+        asyncio.run(env.adapter._ga_unlearn(1, "小李"))
+        asyncio.run(env.adapter._ga_ticket_learn(number, "小李", respond, rev=1))
+        assert len(env.kb.pushed) == 1 and env.kb.deleted == ["10269"] and env.adapter._ga_learned.recent() == []
+
+
+def test_a_newer_version_is_learned_by_its_own_call_and_sender():
+    with tmpdir() as t:
+        env = _ticket_env(t)
+        number, _ = _open_ticket(env)
+        _sent(env, number, 1, "小李")
+        said_2, respond_2 = _collect()
+        said_3, respond_3 = _collect()
+        said_1, respond_1 = _collect()
+
+        async def run():
+            started, release = _hold_first_write(env)
+            first = asyncio.create_task(env.adapter._ga_ticket_learn(number, "小李", respond_1, rev=1))
+            await asyncio.wait_for(started.wait(), 1)
+            env.adapter._ga_tickets.update(number, status="recalled")
+            _sent(env, number, 2, "小王")
+            await env.adapter._ga_ticket_learn(number, "小王", respond_2, rev=2)  # queued
+            _sent(env, number, 3, "小赵")  # version 3 is out; its own call has not come yet
+            release.set()
+            await first
+            assert env.adapter._ga_learned.recent() == []  # 2 is outdated, 3 is not learned as 小王's
+            await env.adapter._ga_ticket_learn(number, "小赵", respond_3, rev=3)
+
+        asyncio.run(asyncio.wait_for(run(), 5))
+        [(learned, row)] = env.adapter._ga_learned.recent()
+        assert row["by"] == "小赵" and env.adapter._ga_tickets.get(number)["learn_rev"] == 3
+        assert any("已入库" in x for x in said_3) and not any("已入库" in x for x in said_2)
+
+
+def ga_kb():
+    import sys
+    return sys.modules[ga.__name__.rsplit(".", 1)[0] + ".kb_retriever"]

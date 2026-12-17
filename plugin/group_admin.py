@@ -1730,9 +1730,12 @@ _URL_HOST_RE = re.compile(
 # No \b before the scheme: a Chinese character right before it is a word character too (acceptance 12-17).
 _SCHEME_URL_RE = re.compile(r"(?i)(?<![a-z0-9+.-])[a-z][a-z0-9+.-]{1,15}://([^\s/?#<>\"'`）)\]】，。]*)")
 # Browsers also read 。 ． ｡ as dots in a host name (IDNA): "https://api.lmuai.ai。外站.example/x" goes to
-# 外站.example. A host followed by one of them and something that looks like more host (another dot
-# inside it, or a path) counts as off-site; "官网 https://docs.lmuai.com。API 文档在左边" does not.
-_ODD_DOT_AFTER_HOST_RE = re.compile(r"(?:[A-Za-z0-9-]+\.)+[A-Za-z0-9-]+[\u3002\uff0e\uff61]([^\s，、：:；;！!？?（）()\[\]【】<>\"'`]+)")
+# 外站.example. Which text after one of them continues the host cannot be told reliably (acceptance
+# 12-17, three rounds of counter-examples), so a host directly followed by one of them and then
+# anything but whitespace, the end or closing punctuation counts as "cannot tell": a person looks
+# first. The price is an extra draft for "https://docs.lmuai.com。API 文档在左边", never a stray link.
+_ODD_DOT_AFTER_HOST_RE = re.compile(
+    r"(?:[A-Za-z0-9-]+\.)+[A-Za-z0-9-]+[\u3002\uff0e\uff61]+(?![\s，、；！？）】」』”’\"'.,;!?)\]]|$)")
 _IP_RE = re.compile(r"(?<![0-9.])(?:[0-9]{1,3}\.){3}[0-9]{1,3}(?![0-9])|\[[0-9a-f:]{3,}\]", re.I)
 _WWW_RE = re.compile(r"(?i)(?<![a-z0-9.-])www\.[^\s/。，、；！？）)】]+")
 
@@ -1744,10 +1747,8 @@ def _official_host(host: str) -> bool:
 
 def has_offsite_link(text: str) -> bool:
     """A link that does not go to an official domain, or one whose target cannot be read."""
-    for match in _ODD_DOT_AFTER_HOST_RE.finditer(text):
-        rest = match.group(1)
-        if re.search(r"\.[^\s.]", rest) or "/" in rest:
-            return True
+    if _ODD_DOT_AFTER_HOST_RE.search(text):
+        return True
     hosts = [groups[0] or groups[1] for groups in _URL_HOST_RE.findall(text)]
     hosts += _SCHEME_URL_RE.findall(text)
     hosts += _WWW_RE.findall(text)
