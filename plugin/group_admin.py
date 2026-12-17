@@ -1526,7 +1526,10 @@ TICKET_DRAFT_MAX = 800
 TICKET_PREFIX = "tk:"
 TICKET_REPLY_WHAT = "代答"
 TICKET_SEND_WHAT = "回答工单、撤回和删知识"
-_TICKET_DATA_RE = re.compile(r"^tk:(send|drop|recall|forget):([0-9]+)$")
+# Buttons carry the version they were made for (#86 review): [✅ 发送 / ❌ 不发] the draft's ``rev``,
+# [↩️ 撤回] the sent reply's; a click on an older version does nothing. [🗑 删掉] carries the learned
+# number itself, not the ticket's.
+_TICKET_DATA_RE = re.compile(r"^tk:(?:(send|drop|recall):([0-9]+):([0-9]+)|(unlearn):([0-9]+))$")
 _TICKET_REPLY_RE = re.compile(r"^\s*回复\s*([0-9]+)\s*[:：,，]?\s*(.*)$", re.DOTALL)
 _TICKET_WORD_RE = re.compile(r"^\s*(发送|不发|撤回|入库)\s*([0-9]+)\s*$")
 _TICKET_WORD_OPS = {"发送": "send", "不发": "drop", "撤回": "recall", "入库": "learn"}
@@ -1538,10 +1541,11 @@ _TICKET_QUOTE_STRICT_RE = re.compile(r"^\W*(?:转人工工单\s*([0-9]+)|工单\
 
 @dataclass(frozen=True)
 class TicketCommand:
-    op: str  # "reply" | "send" | "drop" | "recall" | "forget" | "learn"
+    op: str  # "reply" | "send" | "drop" | "recall" | "learn" | "unlearn" (button only; number = learned number)
     number: int
     text: str = ""  # reply: what to tell the asker
     quoted: bool = False  # reply given by quoting the ticket (or one of the bot's messages about it)
+    rev: Optional[int] = None  # buttons: the draft / sent version they belong to; None = the current one
 
 
 def parse_ticket_command(text: str, quoted: str = "", strict: bool = False) -> Optional[TicketCommand]:
@@ -1567,13 +1571,24 @@ def parse_ticket_command(text: str, quoted: str = "", strict: bool = False) -> O
     return TicketCommand("reply", int(number), text, quoted=True) if number else None
 
 
-def ticket_data(op: str, number: int) -> str:
-    return f"{TICKET_PREFIX}{op}:{int(number)}"
+def ticket_data(op: str, number: int, rev: Optional[int] = None) -> str:
+    """Button data: ``tk:<op>:<ticket>:<rev>``, or ``tk:unlearn:<learned number>``."""
+    if op == "unlearn":
+        return f"{TICKET_PREFIX}unlearn:{int(number)}"
+    return f"{TICKET_PREFIX}{op}:{int(number)}:{int(rev or 0)}"
 
 
 def parse_ticket_data(data: str) -> Optional[TicketCommand]:
     match = _TICKET_DATA_RE.match(str(data or ""))
-    return TicketCommand(match.group(1), int(match.group(2))) if match else None
+    if not match:
+        return None
+    if match.group(4):
+        return TicketCommand("unlearn", int(match.group(5)))
+    return TicketCommand(match.group(1), int(match.group(2)), rev=int(match.group(3)))
+
+
+def format_stale_button(number: int) -> str:
+    return f"这个按钮是工单 {number} 之前那一版的，已经失效，没有执行。以最新的一条消息为准。"
 
 
 def quoted_text(d: Any) -> str:
@@ -1710,15 +1725,34 @@ _URL_HOST_RE = re.compile(
     r"(?![a-z0-9-])")
 
 
+# Anything else that points somewhere (#86 review): any scheme (its host, however written), a numeric
+# address (with or without a port), or www.<something>. A host the bot cannot read counts as off-site.
+_SCHEME_URL_RE = re.compile(r"(?i)\b[a-z][a-z0-9+.-]{1,15}://([^\s/?#<>\"'`）)\]】，。]*)")
+_IP_RE = re.compile(r"(?<![0-9.])(?:[0-9]{1,3}\.){3}[0-9]{1,3}(?![0-9])|\[[0-9a-f:]{3,}\]", re.I)
+_WWW_RE = re.compile(r"(?i)(?<![a-z0-9.-])www\.[^\s/]+")
+
+
+def _official_host(host: str) -> bool:
+    host = host.lower().rsplit("@", 1)[-1].split(":", 1)[0].rstrip(".")
+    return bool(host) and any(host == s or host.endswith("." + s) for s in OFFICIAL_HOST_SUFFIXES)
+
+
+def has_offsite_link(text: str) -> bool:
+    """A link that does not go to an official domain, or one whose target cannot be read."""
+    hosts = [groups[0] or groups[1] for groups in _URL_HOST_RE.findall(text)]
+    hosts += _SCHEME_URL_RE.findall(text)
+    hosts += _WWW_RE.findall(text)
+    if _IP_RE.search(text):
+        return True
+    return any(not _official_host(h) for h in hosts)
+
+
 def sensitive_reasons(*texts: Any) -> list:
     """Why a reply needs someone to look before it goes out (labels, in order), or []."""
-    joined = "\n".join(str(t or "") for t in texts)
+    joined = unicodedata.normalize("NFKC", "\n".join(str(t or "") for t in texts))
     reasons = [label for label, pattern in _SENSITIVE_RULES if pattern.search(joined)]
-    for groups in _URL_HOST_RE.findall(joined):
-        host = (groups[0] or groups[1]).lower()
-        if not any(host == s or host.endswith("." + s) for s in OFFICIAL_HOST_SUFFIXES):
-            reasons.append("不是官方网址的链接")
-            break
+    if has_offsite_link(joined):
+        reasons.append("不是官方网址的链接")
     return reasons
 
 
@@ -1758,8 +1792,8 @@ ROLE_MEMORY_SECONDS = 3600  # a role seen in someone's message stands in for a c
 def format_click_role_unknown(command: TicketCommand) -> str:
     """A click from someone whose role the bot has not seen lately (a click carries none and the
     member API is closed to the bot). A text command carries the role."""
-    word = {"send": "发送", "drop": "不发", "recall": "撤回", "forget": "删知识"}.get(command.op, "发送")
-    target = command.number
+    word = {"send": "发送", "drop": "不发", "recall": "撤回", "unlearn": "删知识"}.get(command.op, "发送")
+    target = command.number  # unlearn: the learned number the button was made for (#86 review)
     return (f"按钮里没有你在负责人群的身份，这次没有执行（{TICKET_SEND_WHAT}只有负责人群的群主和管理员能用）。"
             f"请 @我 发：{word} {target}")
 
@@ -1806,6 +1840,16 @@ def parse_unlearn_command(text: str) -> Optional[int]:
     return int(match.group(1)) if match else None
 
 
+def is_admin_group_command(text: str) -> bool:
+    """One of the admin group's own commands (not words for a ticket): 删知识 / 已学知识 / 通过 N and the
+    other review and blacklist commands / 公告 / 自检 / 群统计 / 黑名单 / 最近退群 / 使用说明."""
+    text = str(text or "")
+    return bool(parse_unlearn_command(text) is not None or is_learned_list_command(text)
+                or parse_owner_command(text) is not None or parse_broadcast_command(text) is not None
+                or is_self_check_command(text) or is_spam_stats_command(text) or is_blacklist_command(text)
+                or is_leaves_command(text) or is_guide_command(text))
+
+
 def distill_messages(entry: dict) -> list:
     user = "\n\n".join([f"用户的提问：{redact_secrets(entry.get('question')) or '（无）'}",
                         f"团队给的回答：{redact_secrets(entry.get('draft')) or '（无）'}"])
@@ -1843,9 +1887,18 @@ def parse_distilled(text: Any, order_prefix: str = "") -> dict:
 
 def format_learned(number: int, learned: int, qa: dict, found: bool) -> str:
     tail = ("发错了点「🗑 删掉」（或回复：删知识 {0}）。".format(learned) if found else
-            "写进去了，但没查到它在知识库里的编号，要删的话只能到 LMU 后台删。")
+            "已经写进去了，只是还没查到它在知识库里的编号（待核对），不要再发「入库 {0}」。"
+            "要删的话到 LMU 后台删，来源是「{1} {0}」。".format(number, "qq-bot工单"))
     return "\n".join([f"工单 {number} 的回答已入库（知识 {learned}），别人问类似的问题我会照着答：",
                       f"问：{escape_markup(qa['question'])}", f"答：{escape_markup(qa['answer'])}", tail])
+
+
+def format_learn_unknown(number: int, learned: int, qa: dict) -> str:
+    """The write request timed out: LMU may or may not have taken it (#86 review: do not offer a retry)."""
+    return "\n".join([f"工单 {number} 的回答写知识库时超时，不确定写进去没有（记为知识 {learned}，待核对）：",
+                      f"问：{escape_markup(qa['question'])}", f"答：{escape_markup(qa['answer'])}",
+                      f"不要再发「入库 {number}」，以免重复。请到 LMU 后台按来源「qq-bot工单 {number}」核对，"
+                      f"有就留着，要删也在后台删。"])
 
 
 def format_learn_skipped_by_model(number: int, reason: str) -> str:

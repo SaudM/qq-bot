@@ -272,6 +272,11 @@ class KbError(RuntimeError):
     pass
 
 
+class KbWriteUnknown(KbError):
+    """A write whose answer never came back (timeout, dropped connection): LMU may have taken it.
+    Not to be retried blindly (#86 review: a retry would write it twice)."""
+
+
 class LmuKbRetriever:
     """See the module docstring. *client* is anything with an httpx-style async ``post``; by
     default one ``httpx.AsyncClient`` is created on first use and reused (connection pool)."""
@@ -373,10 +378,17 @@ class LmuKbRetriever:
     async def push_qa(self, question: str, answer: str, source: str) -> Optional[str]:
         """Write one Q&A into ``learn_kb_id``; return its row id (found by searching for it), or None
         when it was written but not found in time. Raises KbError when LMU did not take it (also
-        when it already has exactly this Q&A: ``insertLen`` 0)."""
-        data = await self._post(PUSH_DATA_PATH, {"kbId": self.learn_kb_id, "mode": "index",
-                                                 "data": [{"q": question, "a": answer, "source": source}]},
-                                timeout=WRITE_TIMEOUT)
+        when it already has exactly this Q&A: ``insertLen`` 0), KbWriteUnknown when the request went
+        out but no answer came back. Once LMU has said it took the row, nothing raises: a lookup that
+        fails or times out only means "written, id not known yet" (None)."""
+        try:
+            data = await self._post(PUSH_DATA_PATH, {"kbId": self.learn_kb_id, "mode": "index",
+                                                     "data": [{"q": question, "a": answer, "source": source}]},
+                                    timeout=WRITE_TIMEOUT)
+        except KbError:
+            raise
+        except Exception as exc:  # timeout or dropped connection after sending: the write may have happened
+            raise KbWriteUnknown(f"pushData: no answer ({type(exc).__name__})") from exc
         if not isinstance(data, dict) or int(data.get("insertLen") or 0) < 1:
             raise KbError("pushData inserted nothing (already in the knowledge base?)")
         want_q, want_a = _lmu_text(question), _lmu_text(answer)
@@ -385,7 +397,8 @@ class LmuKbRetriever:
             try:
                 hits = await self._post(SEARCH_TEST_PATH, {"kbId": self.learn_kb_id, "text": want_q},
                                         timeout=WRITE_TIMEOUT)
-            except KbError:
+            except Exception as exc:  # the row is in: a failed lookup never turns into "not written"
+                logger.info("[KB] Looking up the written row failed (%s); trying again", type(exc).__name__)
                 continue
             for hit in hits if isinstance(hits, list) else []:
                 if isinstance(hit, dict) and _lmu_text(hit.get("question") or hit.get("q")) == want_q \

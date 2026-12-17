@@ -323,3 +323,29 @@ def test_delete_row_and_learned_source_is_not_cited(monkeypatch):
     block = kb.format_kb_context([hit("401 怎么办", 0.9, source="qq-bot工单 3"), hit("别的", 0.8)])
     assert "qq-bot工单" not in block and "来源：https://docs.example.invalid/x" in block
     assert kb.LEARNED_SOURCE_LINE in block  # or the model makes a link up (12-16)
+
+
+class _Timeouts(WriteClient):
+    """pushData or searchTest raising instead of answering."""
+
+    def __init__(self, push, searches, push_raises=None, search_raises=None):
+        super().__init__(push, searches)
+        self.push_raises, self.search_raises = push_raises, search_raises
+
+    async def post(self, url, json=None, headers=None, timeout=None):
+        if url.endswith(kb.PUSH_DATA_PATH) and self.push_raises:
+            self.calls.append(("POST", url, json, headers))
+            raise self.push_raises
+        if url.endswith(kb.SEARCH_TEST_PATH) and self.search_raises:
+            self.calls.append(("POST", url, json, headers))
+            raise self.search_raises
+        return await super().post(url, json=json, headers=headers, timeout=timeout)
+
+
+def test_push_qa_lookup_timeouts_never_turn_into_not_written(monkeypatch):
+    client = _Timeouts({"code": 200, "data": {"insertLen": 1}}, [], search_raises=TimeoutError("read timeout"))
+    assert asyncio.run(_writer(client, monkeypatch).push_qa("q", "a", "s")) is None  # written, id not known
+    assert len(client.calls) == 1 + kb.FIND_ATTEMPTS
+    client = _Timeouts(None, [], push_raises=TimeoutError("read timeout"))
+    with pytest.raises(kb.KbWriteUnknown):  # may or may not be in: never a plain "not written"
+        asyncio.run(_writer(client, monkeypatch).push_qa("q", "a", "s"))
