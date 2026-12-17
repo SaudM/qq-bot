@@ -147,7 +147,9 @@ class GroupAdminQQAdapter(QQAdapter):
         # lock, so checks and changes never interleave; learning runs after it, once per sent version
         self._ga_ticket_locks: dict = {}  # ticket number -> asyncio.Lock
         self._ga_learning: set = set()  # ticket numbers being written into the knowledge base
-        self._ga_learn_again: set = set()  # sent again while being written: learn the new version after
+        # ticket number -> (sent rev, actor, respond) of a newer version sent while an older one was
+        # still being written: learned right after it, credited to whoever sent it (acceptance 12-17)
+        self._ga_learn_again: dict = {}
         # (admin group, member) -> (member_role, monotonic time) from their last message: a button click
         # carries no role, and the member API may be closed to the bot (issue #83). Memory only.
         self._ga_roles: dict = {}
@@ -1883,13 +1885,16 @@ class GroupAdminQQAdapter(QQAdapter):
             if retry:
                 await respond(f"工单 {number} 正在写进知识库，请稍等。")
             else:
-                self._ga_learn_again.add(number)
+                entry = self._ga_tickets.get(number) or {}
+                self._ga_learn_again[number] = (int(entry.get("sent_rev") or 0), actor, respond)
             return
         self._ga_learning.add(number)
         try:
+            tried = set()  # sent versions already handled in this run: never written twice
             while True:
                 entry = self._ga_tickets.get(number) or {}
                 rev = int(entry.get("sent_rev") or 0)
+                tried.add(rev)
                 if entry.get("status") != "sent" or not entry.get("draft"):
                     if retry:
                         await respond(f"工单 {number} 还没有发出去的回答，发出去以后才能入库。")
@@ -1899,13 +1904,14 @@ class GroupAdminQQAdapter(QQAdapter):
                                       f"要删掉回复：删知识 {entry['learned_number']}")
                 else:
                     await self._ga_learn_locked(number, entry, rev, actor, respond)
-                if number not in self._ga_learn_again:
+                waiting = self._ga_learn_again.pop(number, None)
+                if waiting is None or waiting[0] in tried:  # nothing newer: done (a deleted one stays deleted)
                     break
-                self._ga_learn_again.discard(number)
+                _, actor, respond = waiting
                 retry = False
         finally:
             self._ga_learning.discard(number)
-            self._ga_learn_again.discard(number)
+            self._ga_learn_again.pop(number, None)
 
     async def _ga_learn_locked(self, number: int, entry: dict, rev: int, actor: str, respond) -> None:
         try:
