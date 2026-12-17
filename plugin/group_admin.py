@@ -836,7 +836,7 @@ def parse_feedback_data(data: str) -> Optional[tuple]:
 
 
 def feedback_row(qa_id: str, allowed_openids) -> dict:
-    """One keyboard row: [👍 已解决] [🙋 没解决，转人工], callback buttons only *allowed_openids* may click."""
+    """One keyboard row: [👍 已解决] [🙋 转人工], callback buttons only *allowed_openids* may click."""
     who = [o for o in dict.fromkeys(allowed_openids) if o]
 
     def button(kind: str, label: str, visited: str, style: int) -> dict:
@@ -845,7 +845,7 @@ def feedback_row(qa_id: str, allowed_openids) -> dict:
                 "action": {"type": 1, "data": feedback_data(kind, qa_id), "click_limit": 1,
                            "permission": {"type": 0, "specify_user_ids": who},
                            "unsupport_tips": "没解决的话请直接 @管理员"}}
-    return {"buttons": [button("ok", "👍 已解决", "已解决", 1), button("human", "🙋 没解决，转人工", "已转人工", 0)]}
+    return {"buttons": [button("ok", "👍 已解决", "已解决", 1), button("human", "🙋 转人工", "已转人工", 0)]}
 
 
 class SupportStore:
@@ -880,7 +880,7 @@ class SupportStore:
 
 
 def format_ticket(record: dict, group_label: str, when: str) -> str:
-    """Private ticket to the owner after "没解决，转人工"."""
+    """Private ticket to the owner after "转人工"."""
     return "\n".join([
         "🙋 转人工工单",
         f"群：{group_label}",

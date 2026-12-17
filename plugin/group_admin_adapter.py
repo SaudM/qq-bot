@@ -1471,7 +1471,7 @@ class GroupAdminQQAdapter(QQAdapter):
             logger.warning("[%s] Could not reply to click: %s", self._log_tag, exc)
 
     async def _ga_on_feedback_click(self, d: dict, event) -> None:
-        """[👍 已解决] / [🙋 没解决，转人工] under a group answer (issue #5). ACK first; only the
+        """[👍 已解决] / [🙋 转人工] under a group answer (issue #5). ACK first; only the
         asker or the owner; one escalation per answer; expired answers get a short hint."""
         if not event.id or self._dedup.is_duplicate(f"group-admin-click:{event.id}"):
             return
