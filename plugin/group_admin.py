@@ -287,7 +287,8 @@ def pick_guide_card(answer: str, rules: Optional[GuideCards]) -> Optional[tuple]
     if rules is None or not answer:
         return None
     for match in _ANSWER_URL_RE.finditer(str(answer)):
-        found = match.group(0).rstrip(".,;:!?")
+        # 卡片只需要教程地址，不转发模型输出里的查询参数和片段。
+        found = re.split(r"[?#]", match.group(0), maxsplit=1)[0].rstrip(".,;:!?")
         card = rules.find(found)
         if card is not None:
             url = found if found.lower().startswith("https://") and len(found) <= CARD_URL_MAX else card.url

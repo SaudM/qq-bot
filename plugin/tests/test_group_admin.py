@@ -1678,6 +1678,40 @@ def test_no_card_for_other_answers_slash_commands_or_without_config():
         assert _cards(env) == []
 
 
+def test_failed_answer_never_sends_a_card_or_starts_cooldown():
+    with tmpdir() as t:
+        env = _buttons_env(t, extra=CARDS_YAML)
+
+        async def failed(*args, **kwargs):
+            return SendResult(success=False, error="not delivered")
+
+        env.adapter.send = failed
+        _answer(env, "怎么接", "见 https://docs.lmuai.ai/cn/docs/tools/claude-code")
+        assert _cards(env) == [] and not env.adapter._ga_cards_sent
+
+
+def test_concurrent_tutorial_cards_send_once_without_query_or_fragment():
+    from types import SimpleNamespace
+    with tmpdir() as t:
+        env = _buttons_env(t, extra=CARDS_YAML)
+        event = SimpleNamespace(text="教程", source=SimpleNamespace(chat_type="group", chat_id=GROUP))
+        url = "https://docs.lmuai.com/docs/tools/cc-switch"
+        original = env.adapter._post_message
+
+        async def delayed(path, body):
+            await asyncio.sleep(0)
+            return await original(path, body)
+
+        async def simultaneous():
+            await asyncio.gather(*(env.adapter._ga_send_guide_card(event, url + "?test=value#section", mid)
+                                   for mid in ("msg-a", "msg-b")))
+
+        env.adapter._post_message = delayed
+        asyncio.run(simultaneous())
+        [(_, body)] = _cards(env)
+        assert body["card"]["content"]["url"] == url
+
+
 def test_failed_card_is_logged_and_the_answer_stands(caplog):
     with tmpdir() as t:
         env = _buttons_env(t, extra=CARDS_YAML)
