@@ -397,7 +397,8 @@ def nothing_to_read(text: Any, has_attachments: bool = False) -> bool:
     if has_attachments:
         return False
     text = str(text or "")
-    return UNREADABLE_TEXT in text or not _letters(text)
+    letters = _letters(text)
+    return not letters or letters == UNREADABLE_TEXT
 
 
 def is_closing(text: Any) -> bool:

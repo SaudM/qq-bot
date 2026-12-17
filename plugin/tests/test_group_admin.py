@@ -1539,6 +1539,19 @@ def test_nothing_to_read_never_reaches_the_model():
         assert len(env.ingested) == 2
 
 
+def test_followup_with_attachment_or_question_about_placeholder_is_not_noise():
+    with tmpdir() as t:
+        env = _chat_env(t)
+        _full(env, ALICE, "怎么开通", mentions=[BOT])
+        asyncio.run(env.adapter._ga_on_full_group_message({
+            "id": "picture-followup", "group_openid": GROUP, "author": {"member_openid": ALICE},
+            "content": "好的", "attachments": [{"content_type": "image/png", "url": "https://example.invalid/a.png"}],
+        }))
+        assert len(env.ingested) == 2 and env.adapter._ga_chat.in_window(GROUP, ALICE, time.time())
+        _full(env, ALICE, "为什么显示暂不能查看该消息内容？")
+        assert len(env.ingested) == 3
+
+
 def test_closing_words_in_the_window_close_it_without_an_answer():
     with tmpdir() as t:
         env = _chat_env(t)

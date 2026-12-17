@@ -361,7 +361,7 @@ class GroupAdminQQAdapter(QQAdapter):
                 except Exception as exc:
                     logger.warning("[%s] Could not ask for the message again: %s", self._log_tag, exc)
             return
-        if not addressed and ga.is_closing(content):
+        if not addressed and not d.get("attachments") and ga.is_closing(content):
             logger.info("[%s] Closing words in the follow-up window; window closed: group=%s", self._log_tag,
                         group_openid[:8])
             self._ga_chat.close_window(group_openid, member)
