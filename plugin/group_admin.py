@@ -1720,42 +1720,72 @@ _SENSITIVE_RULES = (
 )
 
 
-# Anything else that points somewhere (#86 review). Four acceptance rounds (12-17) kept finding ways
-# to make an outside host look official (user info, ｡ 。 ． read as dots by browsers, non-ASCII labels),
-# so the rule is an allowlist: a link passes only when its whole host is an official domain in plain
-# ASCII (an optional port); anything else, or anything that cannot be read, waits for a person.
+# Anything else that points somewhere (#86 review). Five acceptance rounds (12-17) kept finding ways
+# to make an outside host look official, so the check follows how browsers read a link (WHATWG URL,
+# IDNA) instead of guessing at its end:
+# - the authority runs until whitespace or / ? # \ (a tab or line break followed by @ or a dot counts
+#   as part of it: browsers drop those characters);
+# - user info (…@host) is dropped: the host after the last @ is where the link goes, and the text
+#   before it must be official too (a linkifier may stop at the @);
+# - 。 ． ｡ are dots; the host must be, in plain ASCII, an official domain (an optional port);
+# - after the host, nothing may add a label: a dot followed by more text anywhere before the end of
+#   the authority ("…lmuai.com，x.evil.example" goes to evil.example). Text glued to the host without
+#   a dot ("…lmuai.com，然后点登录") passes: it only lengthens the last label, which nobody can register.
 _SCHEME_RE = re.compile(r"(?i)(?<![a-z0-9+.-])[a-z][a-z0-9+.-]{1,15}://")
-_BARE_HOST_RE = re.compile(r"(?i)(?<![a-z0-9._@/-])(?:[a-z0-9-]+\.)+(?:com|cn|net|org|ai|io|dev|app|xyz|top|cc|me|co|"
-                           r"info|site|link|vip|shop|tk|ru)(?![a-z0-9-])|(?<![a-z0-9._@/-])www\.")
-# Characters a host name cannot contain: the host ends there (。 ． ｡ are not among them: they are dots).
-_HOST_END = set(" \t\r\n/?#\\，,；;！!？?）)】」』”’\"'<>`、（(【[：")
-_OFFICIAL_AUTHORITY_RE = re.compile(r"(?i)^(?:[a-z0-9-]+\.)*(?:" + "|".join(re.escape(s) for s in OFFICIAL_HOST_SUFFIXES)
-                                    + r")\.?(?::[0-9]{1,5})?$")
+_BARE_HOST_RE = re.compile(r"(?i)(?<![a-z0-9._@/-])(?:www\.|(?:[a-z0-9-]+\.)+(?:com|cn|net|org|ai|io|dev|xyz|top|cc|"
+                           r"me|co|info|site|vip|shop|tk|ru)(?![a-z0-9-]))")
+_AUTHORITY_END = set("/?#\\")
+_CONTROL_SPACE = "\t\r\n"
+_ODD_DOTS_RE = re.compile(r"[\u3002\uff0e\uff61]")
+_HOST_PREFIX_RE = re.compile(r"(?i)[a-z0-9.-]*(?::[0-9]{1,5})?")
+_OFFICIAL_HOST_RE = re.compile(r"(?i)^(?:[a-z0-9-]+\.)*(?:" + "|".join(re.escape(x) for x in OFFICIAL_HOST_SUFFIXES)
+                               + r")(?::[0-9]{1,5})?$")
+# Any IPv4 or IPv6 literal (a four-part version number like 2.0.1.3 also counts: an extra draft, never a stray link).
 _IP_RE = re.compile(r"(?<![0-9.])(?:[0-9]{1,3}\.){3}[0-9]{1,3}(?![0-9])|\[[0-9a-f:]{3,}\]", re.I)
-_ODD_DOTS = "\u3002\uff0e\uff61"
 
 
-def _authority_at(text: str, start: int) -> str:
-    """The host part (with port and user info, if any) of a link whose host starts at *start*."""
+def _authority_at(text: str, start: int) -> tuple:
+    """``(authority, hidden)``: the authority of a link whose host starts at *start*, and whether a
+    tab or line break right after it hides more of it (browsers drop those characters)."""
     end = start
-    while end < len(text) and text[end] not in _HOST_END:
+    while end < len(text) and not text[end].isspace() and text[end] not in _AUTHORITY_END:
         end += 1
-    return text[start:end].rstrip(_ODD_DOTS)  # 。 at the very end of the host: the sentence ends
+    after = end
+    while after < len(text) and text[after] in _CONTROL_SPACE:
+        after += 1
+    hidden = after > end and after < len(text) and (text[after] == "@" or _ODD_DOTS_RE.match(text[after])
+                                                    or text[after] == ".")
+    return text[start:end], hidden
+
+
+def _host_is_official(host: str) -> bool:
+    return bool(_OFFICIAL_HOST_RE.match(host.rstrip(".")))
 
 
 def _official_authority(authority: str) -> bool:
-    return bool(_OFFICIAL_AUTHORITY_RE.match(authority))
+    authority = _ODD_DOTS_RE.sub(".", unicodedata.normalize("NFKC", authority))
+    if "@" in authority:  # user info: the link goes to the host after the last @
+        target = authority.rsplit("@", 1)[1]
+        if not _host_is_official(_HOST_PREFIX_RE.match(target).group(0)) or len(_HOST_PREFIX_RE.match(target).group(0)) != len(target):
+            return False
+        authority = authority.split("@", 1)[0]
+    host = _HOST_PREFIX_RE.match(authority).group(0)
+    rest = authority[len(host):]
+    if not _host_is_official(host):
+        return False
+    if host.endswith(".") and rest[:1].isalnum():  # "…lmuai.com。中国": one more label
+        return False
+    return not re.search(r"\.\w", rest)  # "…lmuai.com，x.evil.example": labels after the host
 
 
 def has_offsite_link(text: str) -> bool:
-    """A link whose host is not, in full and in plain ASCII, an official domain (or cannot be read)."""
+    """A link that does not go, in full, to an official domain (or cannot be read)."""
     if _IP_RE.search(text):
         return True
-    for match in _SCHEME_RE.finditer(text):
-        if not _official_authority(_authority_at(text, match.end())):
-            return True
-    for match in _BARE_HOST_RE.finditer(text):
-        if not _official_authority(_authority_at(text, match.start())):
+    starts = [m.end() for m in _SCHEME_RE.finditer(text)] + [m.start() for m in _BARE_HOST_RE.finditer(text)]
+    for start in starts:
+        authority, hidden = _authority_at(text, start)
+        if hidden or not _official_authority(authority):
             return True
     return False
 

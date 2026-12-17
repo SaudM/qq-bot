@@ -1970,16 +1970,21 @@ class GroupAdminQQAdapter(QQAdapter):
 
     async def _ga_undo_write(self, number: int, row_id: Optional[str], unknown: bool) -> str:
         """Ticket N's reply was recalled while its Q&A was being written: delete the row again."""
-        self._ga_tickets.update(number, learn_status="undone")
         source = f"{kb.LEARNED_SOURCE_PREFIX} {number}"
-        if row_id:
+        try:  # the row first: a failing save must not leave a recalled answer in the knowledge base
+            if row_id:
+                try:
+                    await self._kb.delete_row(row_id)
+                    logger.info("[%s] Ticket %d: row written during the recall deleted again", self._log_tag, number)
+                    return f"工单 {number} 的回答已经撤回，刚写进知识库的那条也删掉了。"
+                except Exception as exc:
+                    logger.warning("[%s] Ticket %d: could not delete the row written during the recall: %s",
+                                   self._log_tag, number, exc)
+        finally:
             try:
-                await self._kb.delete_row(row_id)
-                logger.info("[%s] Ticket %d: row written during the recall deleted again", self._log_tag, number)
-                return f"工单 {number} 的回答已经撤回，刚写进知识库的那条也删掉了。"
+                self._ga_tickets.update(number, learn_status="undone")
             except Exception as exc:
-                logger.warning("[%s] Ticket %d: could not delete the row written during the recall: %s",
-                               self._log_tag, number, exc)
+                logger.warning("[%s] Ticket %d: could not save learn_status=undone: %s", self._log_tag, number, exc)
         logger.warning("[%s] Ticket %d: a row may be left in the knowledge base after the recall (source %s)",
                        self._log_tag, number, source)
         return (f"工单 {number} 的回答已经撤回，但撤回时它正在写进知识库，"

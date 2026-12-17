@@ -59,3 +59,50 @@ def test_a_queued_newer_version_survives_an_error_in_the_older_write():
         asyncio.run(asyncio.wait_for(run(), 5))
         [(_, row)] = env.adapter._ga_learned.recent()
         assert row["by"] == "小王" and env.adapter._ga_tickets.get(number)["learn_rev"] == 2
+
+
+B_INPUTS = (  # fifth round (12-17): every one goes to outside.example (WHATWG URL), or to an IP
+    "https://docs.lmuai.com,@outside.example/help", "https://docs.lmuai.com;@outside.example/help",
+    "https://docs.lmuai.com!@outside.example/help", "https://docs.lmuai.com(@outside.example/help",
+    "https://docs.lmuai.com)@outside.example/help", "https://docs.lmuai.com'@outside.example/help",
+    "https://docs.lmuai.com，@outside.example/help", "https://docs.lmuai.com；@outside.example/help",
+    "https://docs.lmuai.com！@outside.example/help", "https://docs.lmuai.com、@outside.example/help",
+    "https://docs.lmuai.com：@outside.example/help", "https://docs.lmuai.com\t@outside.example/help",
+    "https://docs.lmuai.com\n@outside.example/help", "https://docs.lmuai.com\r@outside.example/help",
+    "https://docs.lmuai.com:443@outside.example/help", "https://docs.lmuai.com%2C@outside.example/help",
+    "https://docs.lmuai.com@outside.example/help", "https://docs.lmuai.com。other.example/help",
+    "https://192.0.2.1/help", "https://3221225985/help", "https://[2001:db8::1]/help",
+    # and a few more of the same kind
+    "https://docs.lmuai.com，x.outside.example/help", "https://docs.lmuai.com\t.outside.example/",
+    "https://lmuai.ai.outside.example", "看 docs.lmuai.com,@outside.example",
+)
+
+
+def test_fifth_round_links_all_wait_for_a_person():
+    for text in B_INPUTS:
+        assert "不是官方网址的链接" in ga.sensitive_reasons(text), repr(text)
+
+
+def test_fifth_round_ordinary_replies_still_go_out():
+    for text in ("请打开 https://docs.lmuai.com，然后点登录", "请打开 https://docs.lmuai.com：选择快速开始。",
+                 "官网 https://api.lmuai.ai\n下一行说明", "退款请用注册邮箱发到 support@mail.lmuai.ai 并附订单号",
+                 "https://docs.lmuai.com/guide.html。请看说明", "请访问WWW.LMUAI.COM，查看指南。",
+                 "https://api.lmuai.com:443/v1?mode=chat。", "（https://docs.lmuai.com/guide?lang=zh#start）"):
+        assert "不是官方网址的链接" not in ga.sensitive_reasons(text), repr(text)
+
+
+def test_a_failing_save_still_takes_the_recalled_row_out():
+    with tmpdir() as t:
+        env = _ticket_env(t)
+        number, _ = _open_ticket(env)
+        _sent(env, number, 1, "小李")
+        update = env.adapter._ga_tickets.update
+
+        def flaky(n, **fields):
+            if fields.get("learn_status") == "undone":
+                raise OSError("disk full")
+            return update(n, **fields)
+
+        env.adapter._ga_tickets.update = flaky
+        said = asyncio.run(env.adapter._ga_undo_write(number, "10269", False))
+        assert env.kb.deleted == ["10269"] and "删掉了" in said
