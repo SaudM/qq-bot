@@ -134,5 +134,48 @@ def test_ordinary_replies_with_official_links_go_out():
                  "地址：https://api.lmuai.ai，记得带 /v1", "Base URL 填 `https://api.lmuai.ai/v1`。",
                  "退款请用注册邮箱发到 support@mail.lmuai.ai 并附订单号", "改 ~/.codex/config.toml 和 settings.json",
                  "国内站 https://api.lmuai.com/v1?mode=chat#top。", "官网 https://lmuai.ai 和 https://docs.lmuai.com/a_b.html",
-                 "在 Finder 里打开 Claude.app", "请看https://api.lmuai.ai。然后重试。"):
+                 "请看https://api.lmuai.ai。然后重试。"):
         assert "不是官方网址的链接" not in ga.sensitive_reasons(text), repr(text)
+
+
+# Seventh round (12-17): text glued on after an official host, read the way a browser does.
+P = "https://docs.lmuai.com"
+GLUED_OUTSIDE = (
+    "https://lmuai.ai。中国", P + "。中国", P + "。公司?go=1", P + "．网络#top", P + "｡香港", P + "。中国。",
+    "https://api.lmuai.ai。中国#start", "https://lmuai.com。台灣",
+    P + "，测试.com", P + "；测试.net/help", P + "！测试.org", P + "、测试.cn", P + "）测试.com/a",
+    P + "。外站，测试.com", P + "。外站；测试.net", P + "。外站！测试.cn", P + "。外站（测试）.com",
+    "https://lmuai.ai。示例，中文.de/help",
+    P + "\n\n.com", P + "\n\n.x.de/help", P + "\n\n.outside.example", "https://lmuai.ai\n\n.net", P + "\r\n\t.com",
+    "https://lmuai.ai+test.de", "https://lmuai.ai(test).app", "outside.app", "outside.de/help", "测试.com", "x.中国",
+    "support@mail.lmuai.ai。中国", "support@mail.lmuai.ai\n.com",
+    P + "\U0001f98a.com/guide", P + "☁.net/login", "outside。com", "outside．com",
+)
+GLUED_FINE = (
+    "官网是 https://lmuai.com。API 文档在左侧。", "请看 https://docs.lmuai.com。输入/输出示例在第二节。",
+    "官网 https://lmuai.ai\n文档：https://docs.lmuai.com", "官网 https://lmuai.ai\nhttps://docs.lmuai.com 是帮助中心。",
+    "请打开 https://docs.lmuai.com。2. 点击右上角的登录。", P + "\ncn", "请把截图发到 support@mail.lmuai.ai。谢谢",
+    "改 ~/.codex/config.toml、auth.json 和 .env", "Node.js 版本要 18 以上", "重启电脑。中国大陆用户请先开代理。", "请先退出。App 重新打开后再试。", "https://lmuai.com。東京",  # .東京 is not a top-level domain
+)
+# Fine to a reader but on a real top-level domain (.app .dev .md) or an address: a draft, accepted.
+GLUED_DRAFT = ("双击 Claude.app 打开客户端。", "请重新加载 .env.dev 文件。", "请填写自己的邮箱，例如 user@example.com。",
+               "看 CLAUDE.md")
+
+
+def test_seventh_round_glued_text():
+    for text in GLUED_OUTSIDE + GLUED_DRAFT:
+        assert "不是官方网址的链接" in ga.sensitive_reasons(text), repr(text)
+    for text in GLUED_FINE:
+        assert "不是官方网址的链接" not in ga.sensitive_reasons(text), repr(text)
+
+
+def test_link_parts_without_a_domain_still_need_a_look():
+    """Each of these is caught only by the //, :/, \\\\, @ or %xx sign (the seventh round's mutation
+    test removed that sign and nothing failed)."""
+    for text in ("//intranet/help", "user@intranet", "outside%2ehost", "\\\\server\\share", "abc:/intranet"):
+        assert "不是官方网址的链接" in ga.sensitive_reasons(text), repr(text)
+
+
+def test_top_level_domains_come_from_the_iana_list():
+    assert {"com", "cn", "app", "de", "中国", "xn--fiqs8s", "example"} <= ga.TLDS
+    assert not {"json", "toml", "env", "js", "api", "txt"} & ga.TLDS

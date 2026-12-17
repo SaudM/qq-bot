@@ -9,15 +9,16 @@ from test_ticket_edges import _hold_first_write
 
 
 def test_a_host_glued_to_an_ideographic_dot_is_left_to_a_person():
-    """Third round (12-17): what follows 。 after a host cannot be told apart from more host, so
-    anything but Chinese punctuation, whitespace or the end goes to a draft. An extra draft for
-    "…lmuai.com。API 文档" is the accepted price; a stray link to the customer is not."""
-    assert ga.has_offsite_link("官网是 https://docs.lmuai.com。API 文档请看左侧菜单。")
+    """Third round (12-17), revised in the seventh: what follows 。 after a host may be more host. It
+    only goes somewhere else when it ends in a real top-level domain ("…lmuai.ai。外站.中国");
+    "…lmuai.com。API 文档" makes the host "docs.lmuai.com.api", which no site can have."""
+    assert not ga.has_offsite_link("官网是 https://docs.lmuai.com。API 文档请看左侧菜单。")
     for text in ("https://docs.lmuai.com。", "看 https://api.lmuai.ai/v1。然后重试", "官网 https://lmuai.ai。 下一步",
-                 "地址：https://api.lmuai.ai，记得带 /v1", "www.lmuai.com。"):
+                 "地址：https://api.lmuai.ai，记得带 /v1", "www.lmuai.com。", "https://lmuai.ai。evil?x=1",
+                 "https://lmuai.ai。evil:8080"):
         assert not ga.has_offsite_link(text), text
-    for text in ("https://api.lmuai.ai。外站.example/x", "https://api.lmuai.ai。外站。例子/x", "https://lmuai.ai。evil?x=1",
-                 "https://lmuai.ai。evil:8080", "https://lmuai.ai。。evil.example", "https://lmuai.ai。外站.中国"):
+    for text in ("https://api.lmuai.ai。外站.example/x", "https://lmuai.ai。。evil.example", "https://lmuai.ai。外站.中国",
+                 "https://lmuai.ai。中国", "https://lmuai.ai。evil.com?x=1"):
         assert ga.has_offsite_link(text), text
 
 
@@ -166,9 +167,10 @@ def ga_kb():
 
 def test_third_round_link_table():
     """The 25 inputs of the third acceptance round (12-17): True = needs a person first."""
-    drafts = ("https://lmuai.ai。请访问docs.lmuai.com/guide", "https://api.lmuai.ai。API 地址见上。", "https://lmuai.ai。2. 登录",
-              "https://lmuai.ai。https://docs.lmuai.com", "https://api.lmuai.ai。API版本为v1.2。",
-              )  # official, but glued to 。 and then English or digits: a draft
+    drafts = ("https://lmuai.ai。请访问docs.lmuai.com/guide",)  # glued on, ends in .com: a draft
+    # glued on, but the host would end in .api / .2 / .https / .v1: no such site (seventh round)
+    passes_now = ("https://api.lmuai.ai。API 地址见上。", "https://lmuai.ai。2. 登录",
+                  "https://lmuai.ai。https://docs.lmuai.com", "https://api.lmuai.ai。API版本为v1.2。")
     offsite = ("https://api.lmuai.ai。外站.example/x", "https://api.lmuai.ai。com?lang=zh", "https://docs.lmuai.com。外站。example",
                "https://www.lmuai.ai。net:8443/help", "https://api.lmuai.ai。外站.example",
                "https://docs.lmuai.com．outside.example/path", "https://lmuai.ai.example/help")
@@ -178,5 +180,5 @@ def test_third_round_link_table():
               "https://docs.lmuai.com/guide.html。请看输入/输出示例。", "https://api.lmuai.com:443/v1?mode=chat。")
     for text in drafts + offsite:
         assert ga.has_offsite_link(text), text
-    for text in passes:
+    for text in passes + passes_now:
         assert not ga.has_offsite_link(text), text

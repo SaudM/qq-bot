@@ -1720,74 +1720,103 @@ _SENSITIVE_RULES = (
 )
 
 
-# Links (#86 review). Six acceptance rounds (12-17) kept finding new ways to make a link look official
+# Links (#86 review). Seven acceptance rounds (12-17) kept finding new ways to make a link look official
 # and still go elsewhere (user info, tabs, zero-width characters, %-encoding, look-alike letters,
-# backslashes...). So the check is conservative (chosen 12-17 after the sixth round): a reply
-# goes out unseen only when every link in it is a plain official address, and nothing else in the
-# text looks like any part of a link. Everything else waits for a person: an extra click now and then
-# (an e-mail address, a %-encoded link), never an outside link sent unseen.
+# backslashes, text glued on after the host...). So the check is conservative (chosen 12-17 after the
+# sixth round): a reply goes out unseen only when every link in it is a plain official address and
+# nothing else in the text looks like any part of a link. Everything else waits for a person: an extra
+# click now and then (an e-mail address, a %-encoded link), never an outside link sent unseen.
+# "Goes elsewhere" means a host that could be a real site: one ending in a real top-level domain.
 OFFICIAL_EMAIL = "support@mail.lmuai.ai"
 _EMAIL_RE = re.compile(r"(?<![A-Za-z0-9._%+-])" + re.escape(OFFICIAL_EMAIL) + r"(?![A-Za-z0-9.-])", re.I | re.ASCII)
 # A plain official address: optional http(s)://, an official host in ASCII letters, an optional port,
 # an optional path, query or fragment of plain ASCII (no %, @ or backslash).
 _OFFICIAL_URL_RE = re.compile(
     r"(?<![A-Za-z0-9._%+@/\\-])(?:https?://)?(?:[a-z0-9-]+\.)*(?:" + "|".join(re.escape(x) for x in OFFICIAL_HOST_SUFFIXES)
-    + r")(?![A-Za-z0-9-])(?::[0-9]{1,5}(?![0-9]))?((?:[/?#][A-Za-z0-9._~/=&?#+-]*)?)", re.I | re.ASCII)
-# What may follow an official address: closing punctuation, then the end, whitespace or text that is
-# not ASCII (a Chinese sentence going on).
-_DOT_LIKE = ".\u3002\uff0e\uff61"
-_LINK_CLOSERS = set(",.;:!?)]}>*_'\"。、】」』”’…")
+    + r")(?![A-Za-z0-9-])(:[0-9]{1,5}(?![0-9]))?((?:[/?#][A-Za-z0-9._~/=&?#+-]*)?)", re.I | re.ASCII)
+
+
+def _load_tlds() -> frozenset:
+    path = Path(__file__).with_name("tlds.txt")
+    names = {line.strip() for line in path.read_text(encoding="utf-8").splitlines()
+             if line.strip() and not line.startswith("#")}
+    for name in list(names):
+        if name.startswith("xn--"):
+            try:
+                names.add(name.encode("ascii").decode("idna"))
+            except UnicodeError:
+                pass
+    # names that are not real top-level domains but name test or private hosts
+    return frozenset(names | {"example", "invalid", "test", "localhost", "local", "internal", "lan", "home", "corp"})
+
+
+TLDS = _load_tlds()
+_DOT_LIKE = ".\u3002\uff61"  # NFKC already turned the full-width dot into "."
+# Characters that end a host (WHATWG): a space, / ? # \ : @, and % (which the leftovers check catches).
+_HOST_END = re.compile(r"[\s/?#\\:@%<>\[\]^|]")
+
+
+def _tld_after(text: str, i: int) -> bool:
+    """Whether the label starting at *i* (just after a dot) is a real top-level domain."""
+    j = i
+    while j < len(text) and (text[j].isalnum() or text[j] == "-" or unicodedata.category(text[j]).startswith("M")):
+        j += 1
+    return j > i and text[i:j].lower() in TLDS
+
+
+def _host_goes_on(text: str, end: int) -> bool:
+    """Text glued on after an official host at *end* (no port or path) makes a host on a real
+    top-level domain: "lmuai.ai。中国", "docs.lmuai.com🦊.com", and across lines, which browsers drop
+    ("docs.lmuai.com\\n\\n.outside.example")."""
+    tail = re.sub(r"[\t\n\r]", "", text[end:])
+    stop = _HOST_END.search(tail)
+    tail = tail[:stop.start()] if stop else tail
+    return any(c in _DOT_LIKE and _tld_after(tail, k + 1) for k, c in enumerate(tail))
+
+
+def _bare_host(text: str) -> bool:
+    """A host written without http(s)://: something, a dot, then a real top-level domain ("outside.app",
+    "测试.com", "x.中国"). The ideographic 。 counts as a dot only right after an ASCII letter or digit
+    ("outside。com"), so a Chinese sentence ending in 。 is fine. Not after a space or "/", so ".env"
+    and "~/.codex" are fine; file names like "config.toml" are fine because .toml is not a domain."""
+    for k, c in enumerate(text):
+        if k == 0 or c not in _DOT_LIKE:
+            continue
+        left = text[k - 1]
+        if c != "." and not (left.isascii() and (left.isalnum() or left == "-")):
+            continue
+        if not _HOST_END.match(left) and _tld_after(text, k + 1):
+            return True
+    return False
+
+
 # Anything left that looks like (part of) a link.
 _LINK_SIGNS = (
     re.compile(r"(?i)(?<![a-z])(?:https?|ftp|wss?|file|javascript|data|mailto|tel)\s*:"),  # a scheme, with or without //
     re.compile(r"//|:/|\\\\|@|%[0-9A-Fa-f]{2}"),
     re.compile(r"(?i)(?<![a-z0-9.-])www\."),
     re.compile(r"(?<![0-9.])(?:[0-9]{1,3}\.){3}[0-9]{1,3}(?![0-9])|\[[0-9a-f:]{3,}\]", re.I),  # IPs (and 2.0.1.3)
-    re.compile(r"[A-Za-z0-9][\u3002\uff0e\uff61][A-Za-z0-9]"),  # 。 ． ｡ read as dots
-    re.compile(r"(?i)(?<![a-z0-9.-])(?:[a-z0-9-]+\.)+(?:com|cn|net|org|ai|io|dev|xyz|top|cc|me|co|info|site|vip|shop|"
-               r"tk|ru|link|example)(?![a-z0-9-])"),  # a bare host on a common top-level domain
     re.compile(r"[\t\r\u00ad\u034f\u061c\u115f\u1160\u17b4\u17b5\u180b-\u180f\u200b-\u200f\u202a-\u202e"
                r"\u2060-\u206f\u3164\ufe00-\ufe0f\ufeff\uffa0]"),  # invisible characters, tab, carriage return
 )
 
 
-def _bad_after_link(text: str, end: int, has_path: bool) -> bool:
-    """What follows an official address at *end* could make it go somewhere else."""
-    if end < len(text) and not has_path and text[end].isalpha() and not text[end].isascii():
-        return True  # "…lmuai.com然后": the host itself goes on
-    k = end
-    while k < len(text) and text[k] in _LINK_CLOSERS:
-        k += 1
-    if k >= len(text):
-        return False
-    if any(c in _DOT_LIKE for c in text[end:k]) and not has_path:
-        # "…lmuai.ai。外站.中国": after a dot the host may go on, also in Chinese; one more dot in what
-        # follows (before a space or a comma) and it could reach a registrable outside domain
-        run = re.match(r"[^\s，,;；!！?？()（）]*", text[k:]).group(0).rstrip(_DOT_LIKE)
-        if re.search(r"[.\u3002\uff0e\uff61/:]", run):
-            return True
-    nxt = text[k]
-    if nxt == "\n":  # a new line: fine unless it goes on with more address ("\nx.evil.example")
-        run = re.match(r"\n(\S*)", text[k:]).group(1)
-        return bool(re.search(r"[.@%:/\\]", run))
-    if nxt.isspace():
-        return False
-    return nxt.isascii() and (nxt.isalnum() or nxt in "@%\\/:.-_~")
-
-
 def has_offsite_link(text: str) -> bool:
     """Anything that is not plainly an official address and looks like a link (see above)."""
-    text = _EMAIL_RE.sub(" ", unicodedata.normalize("NFKC", str(text or "")))
+    text = unicodedata.normalize("NFKC", str(text or ""))
     rest, last = [], 0
-    for match in _OFFICIAL_URL_RE.finditer(text):
-        if _bad_after_link(text, match.end(), bool(match.group(1))):
+    for match in sorted(list(_OFFICIAL_URL_RE.finditer(text)) + list(_EMAIL_RE.finditer(text)), key=lambda m: m.start()):
+        if match.start() < last:
+            continue  # the e-mail address's host, already taken
+        is_url = match.re is _OFFICIAL_URL_RE
+        if (not is_url or not (match.group(1) or match.group(2))) and _host_goes_on(text, match.end()):
             return True
         rest.append(text[last:match.start()])
         rest.append(" ")
         last = match.end()
     rest.append(text[last:])
     leftover = "".join(rest)
-    return any(sign.search(leftover) for sign in _LINK_SIGNS)
+    return _bare_host(leftover) or any(sign.search(leftover) for sign in _LINK_SIGNS)
 
 
 def sensitive_reasons(*texts: Any) -> list:
