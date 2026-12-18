@@ -1209,7 +1209,7 @@ def test_answer_gets_feedback_buttons_only_asker_and_owner_may_click():
         env = Env(Path(t))
         qa_id = _answer(env, "怎么开通？", "先注册。")
         [row] = [r for r in env.group_keyboards[-1]["content"]["rows"]]
-        assert [b["render_data"]["label"] for b in row["buttons"]] == ["👍 已解决", "🙋 没解决，转人工"]
+        assert [b["render_data"]["label"] for b in row["buttons"]] == ["👍 已解决", "🙋 转人工"]
         for b in row["buttons"]:
             assert b["action"]["type"] == 1 and b["action"]["permission"] == {"type": 0, "specify_user_ids": [MEMBER, OWNER]}
         assert qa_id and env.group_sends[-1][1] == "先注册。"  # the answer text is unchanged
@@ -1569,7 +1569,7 @@ def test_closing_words_in_the_window_close_it_without_an_answer():
 def test_refusals_are_not_kept_as_chat_context():
     with tmpdir() as t:
         env = _chat_env(t)
-        _answer(env, "地区不可用怎么办", "这个我回答不了，文档里没写地区不可用。可以点回答下面的「🙋 没解决，转人工」。")
+        _answer(env, "地区不可用怎么办", "这个我回答不了，文档里没写地区不可用。可以点回答下面的「🙋 转人工」。")
         _answer(env, "怎么开通", "请到 api.lmuai.ai 注册。")
         said = [m[2] for m in env.adapter._ga_chat.recent(GROUP, 10, time.time()) if m[1] == gaa.BOT_SPEAKER]
         assert said == ["请到 api.lmuai.ai 注册。"]
