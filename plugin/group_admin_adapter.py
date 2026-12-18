@@ -1552,7 +1552,7 @@ class GroupAdminQQAdapter(QQAdapter):
             logger.warning("[%s] Could not reply to click: %s", self._log_tag, exc)
 
     async def _ga_on_feedback_click(self, d: dict, event) -> None:
-        """[👍 已解决] / [🙋 没解决，转人工] under a group answer (issue #5). ACK first; only the
+        """[👍 已解决] / [🙋 转人工] under a group answer (issue #5). ACK first; only the
         asker or the owner; one escalation per answer; expired answers get a short hint."""
         if not event.id or self._dedup.is_duplicate(f"group-admin-click:{event.id}"):
             return
@@ -1599,7 +1599,7 @@ class GroupAdminQQAdapter(QQAdapter):
             number = 0
             logger.warning("[%s] Could not save the ticket for answer %s: %s", self._log_tag, qa_id, exc)
         ticket = ga.format_ticket(record, await self._ga_group_label(record["group_openid"]),
-                                  time.strftime("%m-%d %H:%M", time.localtime(now)), number)
+                                  ga.beijing_time(now), number)  # Beijing time: the container runs in UTC
         reached = await self._ga_notify(ticket, what=f"Ticket for answer {qa_id}")
         if reached:
             logger.info("[%s] Answer %s escalated to the %s", self._log_tag, qa_id,
