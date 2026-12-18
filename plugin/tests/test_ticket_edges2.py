@@ -2,7 +2,7 @@
 import asyncio
 
 from test_group_admin import (
-    ADMIN, TEAM_A, TEAM_B, _click_coro, _fixed_rewrite, _open_ticket, _quote,
+    ADMIN, TEAM_A, TEAM_B, _admin_click, _admin_say, _admin_texts, _click_coro, _confirm, _fixed_rewrite, _open_ticket, _quote,
     _ticket_env, _to_customers, ga, tmpdir,
 )
 from test_ticket_edges import _hold_first_write
@@ -34,7 +34,7 @@ def test_ideographic_dot_before_non_ascii_host_label_needs_confirmation():
         assert (ga.has_offsite_link(text), entry["status"], len(_to_customers(env))) == (True, "drafted", 0)
 
 
-def test_queued_answer_uses_second_managers_name_and_reply_target():
+def test_new_preview_uses_second_managers_name_and_review_session():
     with tmpdir() as t:
         env = _ticket_env(t, roles={TEAM_A: "admin", TEAM_B: "admin"}, rewrite={"reply": "请看快速开始。"})
         number, ticket = _open_ticket(env)
@@ -50,16 +50,25 @@ def test_queued_answer_uses_second_managers_name_and_reply_target():
 
         async def run():
             started, release = _hold_first_write(env)
-            first = asyncio.create_task(quote("msg-a", TEAM_A, "小李", "看快速开始"))
+            await quote("msg-a", TEAM_A, "小李", "看快速开始")
+            first = asyncio.create_task(_click_coro(env, "kc:ok:1:1:1"))
             try:
                 await started.wait()
                 await _click_coro(env, ga.ticket_data("recall", number, 1))
                 env.adapter._ga_rewrite = _fixed_rewrite(env, "请看接入说明。")
                 await quote("msg-b", TEAM_B, "小王", "看接入说明")
+                assert env.adapter._ga_candidates.get(2)["by"] == "小王"
+                await _click_coro(env, "kc:ok:2:1:2", operator=TEAM_B)
             finally:
                 release.set()
                 await first
 
+        # Distinct LMU rows even when the older request finishes last.
+        async def push(question, answer, source):
+            env.kb.pushed.append((question, answer, source))
+            return "second" if "接入" in answer else "first"
+
+        env.kb.push_qa = push
         env.adapter._ga_distill = distill
         asyncio.run(asyncio.wait_for(run(), 5))
         entry = env.adapter._ga_tickets.get(number)
@@ -67,34 +76,33 @@ def test_queued_answer_uses_second_managers_name_and_reply_target():
         [(_, learned)] = env.adapter._ga_learned.recent()
         assert learned["answer"] == "请看接入说明。"
         [reply_to] = [ref for group, text, ref in env.group_sends if group == ADMIN and "已入库（知识" in text]
-        assert (learned["by"], reply_to) == ("小王", "msg-b")
+        assert (learned["by"], reply_to) == ("小王", "")
+        assert learned["row_id"] == "second" and env.kb.deleted == ["first"]
+        assert entry["learn_status"] == "learned"
 
 
-def test_deleted_knowledge_is_not_written_back_by_a_queued_learn():
-    """Manual 入库 and the automatic one overlap on the same version; the Q&A is deleted while the
-    first write's notice goes out: the queued call must not write the same version again."""
+def test_deleted_knowledge_is_not_written_back_by_a_late_learn():
     with tmpdir() as t:
         env = _ticket_env(t)
-        number, ticket = _open_ticket(env)
-        env.adapter._ga_tickets.update(number, status="sent", draft="请看快速开始。", sent_rev=1, rev=1)
-        notices = []
-
-        async def respond(text, keyboard=None):
-            notices.append(text)
-            if "已入库（知识" in text:  # someone deletes it right as the notice arrives
-                notices.append(await env.adapter._ga_unlearn(1, "小李"))
+        number, _ = _open_ticket(env)
+        _sent(env, number, 1, "小李")
+        _admin_say(env, "入库 1", role="admin")
+        assert env.kb.attempts == 0
+        _, respond = _collect()
 
         async def run():
             started, release = _hold_first_write(env)
-            first = asyncio.create_task(env.adapter._ga_ticket_learn(number, "小李", respond, retry=True))
+            first = asyncio.create_task(_click_coro(env, "kc:ok:1:1:1"))
             await asyncio.wait_for(started.wait(), 1)
-            await env.adapter._ga_ticket_learn(number, "小王", respond)  # the automatic one, same version
+            await env.adapter._ga_candidate_create(number, 1, "小王", respond)
             release.set()
             await first
 
         asyncio.run(asyncio.wait_for(run(), 5))
+        _admin_click(env, ga.ticket_data("unlearn", 1))
+        _admin_click(env, "kc:ok:1:1:1")
         assert len(env.kb.pushed) == 1 and env.kb.deleted == ["10269"]
-        assert any("已从知识库删掉" in n for n in notices) and env.adapter._ga_learned.recent() == []
+        assert any("已从知识库删掉" in n for n in _admin_texts(env)) and env.adapter._ga_learned.recent() == []
 
 
 def _sent(env, number, rev, by):
@@ -110,26 +118,25 @@ def _collect():
 
 
 def test_a_late_automatic_learn_does_not_retry_a_failed_or_deleted_version():
-    with tmpdir() as t:  # 入库 N failed and finished; the automatic call for the same version comes after
+    with tmpdir() as t:
         env = _ticket_env(t, push_error=ga_kb().KbError("pushData inserted nothing"))
         number, _ = _open_ticket(env)
         _sent(env, number, 1, "小李")
         said, respond = _collect()
-        asyncio.run(env.adapter._ga_ticket_learn(number, "小李", respond, retry=True))
+        _admin_say(env, "入库 1", role="admin")
+        _confirm(env)
         env.kb.push_error = None
-        asyncio.run(env.adapter._ga_ticket_learn(number, "小李", respond, rev=1))
-        assert env.kb.pushed == [] and "可以稍后再发" in said[-1]
-        asyncio.run(env.adapter._ga_ticket_learn(number, "小李", respond, retry=True))  # a person may retry
+        asyncio.run(env.adapter._ga_candidate_create(number, 1, "小李", respond))
+        assert env.kb.pushed == [] and not said and len(env.distilled) == 1
+        _admin_click(env, "kc:ok:1:1:1")
+        assert env.kb.attempts == 1
+        _admin_say(env, "入库 1", role="admin")
+        assert env.kb.attempts == 1
+        _confirm(env)
         assert len(env.kb.pushed) == 1
-    with tmpdir() as t:  # written, then deleted; the automatic call comes after
-        env = _ticket_env(t)
-        number, _ = _open_ticket(env)
-        _sent(env, number, 1, "小李")
-        said, respond = _collect()
-        asyncio.run(env.adapter._ga_ticket_learn(number, "小李", respond, retry=True))
         asyncio.run(env.adapter._ga_unlearn(1, "小李"))
-        asyncio.run(env.adapter._ga_ticket_learn(number, "小李", respond, rev=1))
-        assert len(env.kb.pushed) == 1 and env.kb.deleted == ["10269"] and env.adapter._ga_learned.recent() == []
+        asyncio.run(env.adapter._ga_candidate_create(number, 1, "小李", respond))
+        assert len(env.distilled) == 1 and env.kb.deleted == ["10269"] and env.adapter._ga_learned.recent() == []
 
 
 def test_a_newer_version_is_learned_by_its_own_call_and_sender():
@@ -137,27 +144,31 @@ def test_a_newer_version_is_learned_by_its_own_call_and_sender():
         env = _ticket_env(t)
         number, _ = _open_ticket(env)
         _sent(env, number, 1, "小李")
-        said_2, respond_2 = _collect()
-        said_3, respond_3 = _collect()
-        said_1, respond_1 = _collect()
+        _, respond = _collect()
 
         async def run():
             started, release = _hold_first_write(env)
-            first = asyncio.create_task(env.adapter._ga_ticket_learn(number, "小李", respond_1, rev=1))
+            await env.adapter._ga_candidate_create(number, 1, "小李", respond)
+            first = asyncio.create_task(_click_coro(env, "kc:ok:1:1:1"))
             await asyncio.wait_for(started.wait(), 1)
             env.adapter._ga_tickets.update(number, status="recalled")
             _sent(env, number, 2, "小王")
-            await env.adapter._ga_ticket_learn(number, "小王", respond_2, rev=2)  # queued
-            _sent(env, number, 3, "小赵")  # version 3 is out; its own call has not come yet
+            await env.adapter._ga_candidate_create(number, 2, "小王", respond)
+            _sent(env, number, 3, "小赵")
             release.set()
             await first
-            assert env.adapter._ga_learned.recent() == []  # 2 is outdated, 3 is not learned as 小王's
-            await env.adapter._ga_ticket_learn(number, "小赵", respond_3, rev=3)
+            await _click_coro(env, "kc:ok:2:1:2")
+            assert env.adapter._ga_learned.recent() == []
+            assert env.adapter._ga_candidates.get(2)["state"] == "withdrawn"
+            await env.adapter._ga_candidate_create(number, 3, "小赵", respond)
+            assert env.adapter._ga_candidates.get(3)["by"] == "小赵"
+            env.adapter._ga_remember_name(ADMIN, TEAM_A, "小赵")
+            await _click_coro(env, "kc:ok:3:1:3")
 
         asyncio.run(asyncio.wait_for(run(), 5))
         [(learned, row)] = env.adapter._ga_learned.recent()
         assert row["by"] == "小赵" and env.adapter._ga_tickets.get(number)["learn_rev"] == 3
-        assert any("已入库" in x for x in said_3) and not any("已入库" in x for x in said_2)
+        assert len(env.kb.pushed) == 2 and env.kb.deleted == ["10269"]
 
 
 def ga_kb():

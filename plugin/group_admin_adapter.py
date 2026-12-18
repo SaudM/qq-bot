@@ -32,6 +32,7 @@ import time
 from pathlib import Path
 from typing import Any, Optional
 from urllib.parse import quote
+from weakref import WeakValueDictionary
 
 from plugins.platforms.qqbot.adapter import QQAdapter
 from plugins.platforms.qqbot.constants import DEFAULT_API_TIMEOUT
@@ -146,10 +147,10 @@ class GroupAdminQQAdapter(QQAdapter):
         # #86 review: every state change of one ticket (draft, send, drop, recall) runs under its own
         # lock, so checks and changes never interleave; learning runs after it, once per sent version
         self._ga_ticket_locks: dict = {}  # ticket number -> asyncio.Lock
-        self._ga_learning: set = set()  # ticket numbers being written into the knowledge base
-        # ticket number -> (sent rev, actor, respond) of a newer version sent while an older one was
-        # still being written: learned right after it, credited to whoever sent it (acceptance 12-17)
-        self._ga_learn_again: dict = {}
+        self._ga_candidates = ga.CandidateStore(self._ga_tickets.path.parent / ga.CANDIDATES_FILENAME)
+        self._ga_interrupted = self._ga_candidates.recover()
+        self._ga_distilling: set = set()  # (ticket, sent rev), independent of recall and newer versions
+        self._ga_candidate_locks = WeakValueDictionary()  # candidate number -> asyncio.Lock
         # (admin group, member) -> (member_role, monotonic time) from their last message: a button click
         # carries no role, and the member API may be closed to the bot (issue #83). Memory only.
         self._ga_roles: dict = {}
@@ -223,6 +224,9 @@ class GroupAdminQQAdapter(QQAdapter):
         elif event_type in ("READY", "RESUMED"):
             if event_type == "READY":  # a new session; RESUMED continues the old one (issue #42)
                 self._ga_spawn(self._ga_self_check())
+            if self._ga_interrupted:
+                interrupted, self._ga_interrupted = self._ga_interrupted, []
+                self._ga_spawn(self._ga_report_interrupted(interrupted))
             self._ga_start_wakeup_loop()  # private follow-ups (issue #48), started once
             if not self._ga_sync_running:
                 # Requests filed while we were offline are not pushed again; fetch them (issue #3).
@@ -536,7 +540,8 @@ class GroupAdminQQAdapter(QQAdapter):
             logger.info("[%s] Owner ticket command (not sent to agent): %s %d", self._log_tag, ticket.op,
                         ticket.number)
             target = ("c2c", user_openid)
-            await self._ga_ticket_command(ticket, "群主", self._ga_message_responder(target, msg_id))
+            await self._ga_ticket_command(ticket, "群主", self._ga_message_responder(target, msg_id),
+                                          preview_reply_to=None if cfg.admin_group else msg_id)
             return
         if is_owner and ga.is_self_check_command(content):
             logger.info("[%s] Owner self-check command intercepted (not sent to agent)", self._log_tag)
@@ -1181,7 +1186,8 @@ class GroupAdminQQAdapter(QQAdapter):
                         ticket.number, member[:8])
             may_answer, role = await self._ga_may_answer(group_openid, member, author)
             if may_answer:
-                await self._ga_ticket_command(ticket, actor, self._ga_message_responder(target, msg_id))
+                await self._ga_ticket_command(ticket, actor, self._ga_message_responder(target, msg_id),
+                                              preview_reply_to=msg_id)
             elif quote_only:  # a plain member quoting a ticket to talk about it: just chat
                 logger.info("[%s] Admin group ticket quote by a plain member ignored: member=%s", self._log_tag,
                             member[:8])
@@ -1487,6 +1493,9 @@ class GroupAdminQQAdapter(QQAdapter):
         if event is not None and event.button_data.startswith(ga.FEEDBACK_PREFIX):
             await self._ga_on_feedback_click(d, event)
             return
+        if event is not None and event.button_data.startswith(ga.CANDIDATE_PREFIX):
+            await self._ga_on_candidate_click(d, event)
+            return
         if event is not None and event.button_data.startswith(ga.TICKET_PREFIX):
             await self._ga_on_ticket_click(d, event)
             return
@@ -1708,7 +1717,8 @@ class GroupAdminQQAdapter(QQAdapter):
                     f"admin group member={operator[:8]}" if in_admin_group else "owner")
         await self._ga_ticket_command(command, actor, respond)
 
-    async def _ga_ticket_command(self, command: ga.TicketCommand, actor: str, respond) -> None:
+    async def _ga_ticket_command(self, command: ga.TicketCommand, actor: str, respond,
+                                 *, preview_reply_to=None) -> None:
         """A reply to ticket N, or 发送 / 不发 / 撤回 / 入库 N / [🗑 删掉], already checked to come from the
         admin group's owner or an admin (or the owner in a DM). *respond* answers them.
 
@@ -1724,7 +1734,7 @@ class GroupAdminQQAdapter(QQAdapter):
             await respond(f"没有编号 {number} 的工单（工单只留最近 30 天）。")
             return
         if command.op == "learn":
-            await self._ga_ticket_learn(number, actor, respond, retry=True)
+            await self._ga_candidate_again(number, actor, respond, preview_reply_to)
             return
         async with self._ga_ticket_lock(number):
             entry = self._ga_tickets.get(number) or {}
@@ -1761,8 +1771,8 @@ class GroupAdminQQAdapter(QQAdapter):
             else:
                 sent = await self._ga_ticket_reply(number, entry, label, command.text, actor, respond)
             sent_rev = int((self._ga_tickets.get(number) or {}).get("sent_rev") or 0) if sent else None
-        if sent and self._kb.enabled:  # issues #25, #85: straight into the knowledge base
-            await self._ga_ticket_learn(number, actor, respond, rev=sent_rev)
+        if sent and self._kb.enabled:
+            await self._ga_candidate_create(number, sent_rev, actor, respond)
 
     @staticmethod
     def _ga_stale_click(command: ga.TicketCommand, entry: dict) -> str:
@@ -1831,6 +1841,8 @@ class GroupAdminQQAdapter(QQAdapter):
             text = f'<qqbot-at-user id="{member}" /> {draft}'
         try:
             result = await self._send_group_text(group_openid, text, reply_to=entry.get("msg_id") or None)
+            if getattr(result, "success", True) is False:
+                raise RuntimeError("QQ 未确认发送成功")
         except Exception as exc:
             logger.warning("[%s] Ticket %d reply to group=%s failed: %s", self._log_tag, number, group_openid[:8], exc)
             await respond(f"工单 {number} 的回答没发出去（{str(exc)[:80]}）。请直接到「{label}」回复 {ga.who(entry)}。")
@@ -1838,7 +1850,8 @@ class GroupAdminQQAdapter(QQAdapter):
         sent_id = str(getattr(result, "message_id", "") or "")
         rev = int(entry.get("rev") or 0)
         entry = self._ga_tickets.update(number, status="sent", sent_by=actor, sent_at=time.time(),
-                                        sent_msg_id=sent_id, sent_rev=rev) or entry
+                                        sent_msg_id=sent_id, sent_rev=rev, learned_number=None,
+                                        learn_status="", learn_rev=None) or entry
         self._ga_chat.record(group_openid, BOT_SPEAKER, kb.neutralize_tags(draft), time.time())
         logger.info("[%s] Ticket %d reply (rev %d) sent to group=%s", self._log_tag, number, rev, group_openid[:8])
         await respond(ga.format_ticket_sent(number, entry, label, draft, actor),
@@ -1858,137 +1871,262 @@ class GroupAdminQQAdapter(QQAdapter):
             return
         self._ga_tickets.update(number, status="recalled", recalled_by=actor)
         logger.info("[%s] Ticket %d reply recalled", self._log_tag, number)
-        tail = ""
-        if entry.get("learned_number"):
-            tail = " " + await self._ga_unlearn(int(entry["learned_number"]), actor)
-        elif number in self._ga_learning:  # still being written: the writer deletes it when it is done
-            tail = " 它正在写进知识库，写完会马上删掉。"
+        rev = int(entry.get("sent_rev") or 0)
+        store = self._ga_candidates
+        tail = " 待确认入库的候选已作废，不会写入。" if store.withdraw_pending(number) else ""
+        candidate = store.for_ticket(number, rev)
+        row = store.current(candidate) if candidate else None
+        if row and row["state"] == "writing":  # do not wait for the candidate lock
+            tail += " 它正在写进知识库，写完会马上删掉。"
+        elif (row and row["state"] == "unverified") or entry.get("learn_status") == "unverified":
+            tail += ga.format_recall_check(number)
+        elif entry.get("learned_number") and int(entry.get("learn_rev") or 0) == rev:
+            learned = int(entry["learned_number"])
+            saved = self._ga_learned.get(learned)
+            if saved and saved["ticket"] == number and (not row or row.get("learned") == learned):
+                tail += " " + await self._ga_unlearn(learned, actor)
+            else:
+                tail += ga.format_recall_check(number)
         await respond(f"工单 {number} 的回答已撤回。{tail}".strip())
 
-    # ── Learning from team replies (issues #25, #85) ──
+    # ── Learning from team replies (issues #25, #85, #98) ──
 
     async def _ga_distill(self, entry: dict) -> dict:
         text = await self._ga_llm_text("qq_ticket_learn", ga.distill_messages(entry), max_tokens=800)
         return ga.parse_distilled(text, self._ga_config().order_prefix)
 
-    async def _ga_ticket_learn(self, number: int, actor: str, respond, retry: bool = False,
-                               rev: Optional[int] = None) -> None:
-        """Turn ticket N's sent answer into a general Q&A and write it into the knowledge base.
-        *rev*: the sent version this automatic call is for (None: 入库 N, the current version).
+    async def _ga_report_interrupted(self, interrupted: list) -> None:
+        group = self._ga_config().admin_group
+        if group:
+            for candidate, ticket in interrupted:
+                try:
+                    await self._send_group_text(group, ga.format_candidate_restart(candidate, ticket))
+                except Exception:
+                    logger.warning("Candidate %d restart notice failed", candidate)
 
-        #86 review and acceptance (12-17): never two writes at once for one ticket; each sent version
-        is tried automatically once (``learn_tried_rev``, kept with the ticket), whatever came of it,
-        so a failed, deleted or recalled one is not written again unless someone sends 入库 N; a call
-        for a version that has since been replaced does nothing (the newer one has its own); a newer
-        version sent while an older one is being written is learned right after it, credited to
-        whoever sent it and answered where they did."""
-        if not self._kb.enabled:
-            await respond("没有配置知识库（LMU_KB_*），不能入库。")
-            return
-        if number in self._ga_learning:
-            if retry:
-                await respond(f"工单 {number} 正在写进知识库，请稍等。")
-            elif rev is not None:
-                self._ga_learn_again[number] = (rev, actor, respond)
-            return
-        self._ga_learning.add(number)
-        try:
-            while True:
-                await self._ga_learn_one(number, actor, respond, retry, rev)
-                waiting = self._ga_learn_again.pop(number, None)
-                if waiting is None:
-                    break
-                (rev, actor, respond), retry = waiting, False
-        finally:
-            self._ga_learning.discard(number)
-            waiting = self._ga_learn_again.pop(number, None)
-            if waiting is not None:  # left over after an error or a cancel: the newer version still gets its turn
-                rev, actor, respond = waiting
-                asyncio.ensure_future(self._ga_ticket_learn(number, actor, respond, rev=rev))
+    def _ga_candidate_session(self) -> str:
+        cfg = self._ga_config()
+        return f"admin_group:{cfg.admin_group}" if cfg.admin_group else f"owner_dm:{cfg.owner_openid}"
 
-    async def _ga_learn_one(self, number: int, actor: str, respond, retry: bool, rev: Optional[int]) -> None:
+    async def _ga_candidate_create(self, number: int, rev: int, actor: str, respond, *,
+                                   manual: bool = False, reply_to=None) -> None:
+        """Distill a snapshot of the sent version once. No ticket lock during the model call."""
         entry = self._ga_tickets.get(number) or {}
-        current = int(entry.get("sent_rev") or 0)
-        if entry.get("status") != "sent" or not entry.get("draft"):
-            if retry:
-                await respond(f"工单 {number} 还没有发出去的回答，发出去以后才能入库。")
+        if not self._kb.enabled or not self._ga_still_sent(number, rev) or not entry.get("draft"):
             return
-        if rev is not None and rev != current:
-            return  # an older version: the one sent since has its own call
-        if entry.get("learned_number") and int(entry.get("learn_rev") or 0) == current:
-            if retry:
-                await respond(f"工单 {number} 已经入库了（知识 {entry['learned_number']}），"
-                              f"要删掉回复：删知识 {entry['learned_number']}")
+        if (not manual and entry.get("learn_tried_rev") == rev) or entry.get("candidate_rev") == rev:
             return
-        if not retry and int(entry.get("learn_tried_rev") or 0) == current:
-            return  # tried already (failed, deleted, recalled): only 入库 N tries again
-        self._ga_tickets.update(number, learn_tried_rev=current)
-        await self._ga_learn_locked(number, entry, current, actor, respond)
-
-    async def _ga_learn_locked(self, number: int, entry: dict, rev: int, actor: str, respond) -> None:
+        key = (number, rev)
+        if key in self._ga_distilling:
+            if manual:
+                await respond(f"工单 {number} 正在整理通用问答，请稍等。")
+            return
+        self._ga_tickets.update(number, learn_tried_rev=rev)
+        self._ga_distilling.add(key)
         try:
-            qa = await self._ga_distill(entry)
+            qa = await self._ga_distill(dict(entry))
         except Exception as exc:
-            logger.warning("[%s] Ticket %d distill failed: %s", self._log_tag, number, type(exc).__name__)
-            await respond(f"工单 {number} 没整理成通用问答（{type(exc).__name__}），没入库。可以稍后再发：入库 {number}")
+            logger.warning("Ticket %d distill failed: %s", number, type(exc).__name__)
+            if self._ga_still_sent(number, rev):
+                await respond(f"工单 {number} 没整理成通用问答（{type(exc).__name__}），没入库。可以稍后再发：入库 {number}")
+            return
+        finally:
+            self._ga_distilling.discard(key)
+        if not self._ga_still_sent(number, rev):
+            logger.info("Ticket %d rev %d withdrawn during distillation", number, rev)
             return
         if "skip" in qa:
             self._ga_tickets.update(number, learn_status="not_general")
-            logger.info("[%s] Ticket %d not written into the knowledge base: not general", self._log_tag, number)
+            logger.info("Ticket %d not written into the knowledge base: not general", number)
             await respond(ga.format_learn_skipped_by_model(number, qa["skip"]))
             return
-        if not self._ga_still_sent(number, rev):  # recalled while the model was distilling: write nothing
-            logger.info("[%s] Ticket %d recalled before it was written into the knowledge base", self._log_tag, number)
+        session = self._ga_candidate_session()
+        if not self._kb.enabled or not self._ga_still_sent(number, rev):
+            logger.info("Ticket %d rev %d no longer eligible for preview", number, rev)
             return
-        unknown = False
+        candidate = self._ga_candidates.add(number, rev, qa, entry.get("sent_by") or actor, session, time.time())
+        # Keep a marker even after trimming the candidate: never reopen a closed decision.
+        self._ga_tickets.update(number, candidate_rev=rev)
+        logger.info("Candidate %d created for ticket %d rev %d", candidate, number, rev)
+        await self._ga_candidate_preview(candidate, reply_to)
+
+    async def _ga_candidate_preview(self, number: int, reply_to=None) -> None:
+        """One destination and no buttonless fallback. The saved session binds every copy of the card."""
+        row = self._ga_candidates.current(number)
+        if not row or row["state"] != "pending" or not self._kb.enabled:
+            return
+        kind, target = row["session"].split(":", 1)
+        ticket, rev = row["ticket"], row["rev"]
+        buttons = [{"id": f"kc-{op}", "group_id": f"kc-{number}",
+                    "render_data": {"label": label, "visited_label": "已点击", "style": style},
+                    "action": {"type": 1, "data": f"kc:{op}:{number}:{ticket}:{rev}", "click_limit": 1,
+                               "permission": {"type": 2}, "unsupport_tips": "请使用支持按钮的 QQ 客户端"}}
+                   for op, label, style in (("ok", "✅ 确认入库", 1), ("no", "❌ 不入库", 0))]
+        keyboard = _Keyboard({"content": {"rows": [{"buttons": buttons}]}})
+        sender = self._send_group_text if kind == "admin_group" else self._send_c2c_text
         try:
-            row_id = await self._kb.push_qa(qa["question"], qa["answer"], f"{kb.LEARNED_SOURCE_PREFIX} {number}")
-        except kb.KbWriteUnknown as exc:
-            logger.warning("[%s] Ticket %d knowledge base write unconfirmed: %s", self._log_tag, number, exc)
-            row_id, unknown = None, True
+            if not target or row["session"] != self._ga_candidate_session():
+                raise ValueError("invalid preview session")
+            result = await sender(target, ga.format_candidate(number, ticket, rev, row),
+                                  reply_to=reply_to, keyboard=keyboard)
+            if getattr(result, "success", True) is False:
+                raise RuntimeError("preview refused")
         except Exception as exc:
-            logger.warning("[%s] Ticket %d knowledge base write failed: %s", self._log_tag, number, exc)
-            await respond(f"工单 {number} 没写进知识库（{str(exc)[:80]}）。可以稍后再发：入库 {number}")
+            logger.warning("Candidate %d preview send failed (%s)", number, type(exc).__name__)
             return
-        if not self._ga_still_sent(number, rev):  # recalled while writing: take the row out again
-            await respond(await self._ga_undo_write(number, row_id, unknown))
+        self._ga_candidates.update(number, message_id=str(getattr(result, "message_id", "") or ""))
+
+    async def _ga_candidate_again(self, ticket: int, actor: str, respond, reply_to=None) -> None:
+        """入库 N can request a preview, never authorize a write."""
+        if not self._kb.enabled:
+            await respond(ga.CANDIDATE_NO_KB)
             return
-        learned = self._ga_learned.add(qa["question"], qa["answer"], row_id or "", number, actor, time.time())
-        self._ga_tickets.update(number, learn_status="unverified" if unknown or not row_id else "learned",
+        entry = self._ga_tickets.get(ticket) or {}
+        rev = int(entry.get("sent_rev") or 0)
+        store = self._ga_candidates
+        number = store.for_ticket(ticket, rev)
+        row = store.current(number) if number else None
+        if row and row["state"] == "withdrawn":
+            await respond(ga.format_candidate_already(number, row, manual=True))
+        elif not self._ga_still_sent(ticket, rev) or not entry.get("draft"):
+            await respond(f"工单 {ticket} 还没有发出去的回答，发出去以后才能入库。")
+        elif entry.get("learn_status") == "deleted" and entry.get("learn_rev") == rev:
+            await respond(f"工单 {ticket} 这一版的知识已删除，不会再写入。")
+        elif row:
+            if row["state"] not in ("pending", "failed"):
+                await respond(ga.format_candidate_already(number, row, manual=True))
+            elif row["session"] != self._ga_candidate_session():
+                await respond(ga.CANDIDATE_WRONG_SESSION)
+            else:
+                # No await between reading the state and re-arming a definite failure.
+                if row["state"] == "failed":
+                    store.update(number, state="pending", decided_by="", decided_at=None)
+                await self._ga_candidate_preview(number, reply_to)
+        elif entry.get("learned_number") and entry.get("learn_rev") == rev:  # pre-#98 or trimmed
+            state = "unverified" if entry.get("learn_status") == "unverified" else "written"
+            await respond(ga.format_candidate_already(number, dict(ticket=ticket, state=state,
+                                                                   learned=entry["learned_number"])))
+        elif entry.get("candidate_rev") == rev:
+            await respond(f"工单 {ticket} 这一版的候选记录已清理，不会重复写入。")
+        else:
+            await self._ga_candidate_create(ticket, rev, actor, respond, manual=True, reply_to=reply_to)
+
+    async def _ga_on_candidate_click(self, d: dict, event) -> None:
+        if not event.id or self._dedup.is_duplicate(f"group-admin-click:{event.id}"):
+            return
+        command = ga.parse_candidate_data(event.button_data)
+        cfg = self._ga_config()
+        operator = str(event.operator_openid or "")
+        group = str(event.group_openid or "")
+        in_group = event.scene == "group" and group and group == cfg.admin_group
+        owner = event.scene == "c2c" and operator == cfg.owner_openid
+        allowed = command and cfg.active and operator and (in_group or owner)
+        try:
+            await self._acknowledge_interaction(event.id, INTERACTION_OK if allowed else INTERACTION_NO_PERMISSION)
+        except Exception:
+            logger.warning("Candidate button ACK failed")
+        if not allowed:
+            logger.warning("Candidate button click refused: scene=%s operator=%s", event.scene, operator[:8])
+            return
+        target = ("group", group) if in_group else ("c2c", operator)
+        session = f"admin_group:{group}" if in_group else f"owner_dm:{operator}"
+        respond = self._ga_click_responder(target, str(d.get("_ga_event_id") or ""))
+        actor = "群主"
+        if in_group:
+            role = await self._ga_click_role(group, operator)
+            if role not in ga.ADMIN_GROUP_MANAGER_ROLES:
+                logger.info("Candidate button click refused: role=%s operator=%s", role or "unknown", operator[:8])
+                await respond(ga.format_manager_only("处理入库候选", role) if role else
+                              ga.CANDIDATE_UNKNOWN_ROLE.format(command.ticket))
+                return
+            actor = await self._ga_actor(group, operator)
+        number = command.number
+        if not self._ga_candidates.get(number):
+            await respond(f"候选 {number} 不存在或已失效。")
+            return
+        keyboard = None
+        lock = self._ga_candidate_locks.setdefault(number, asyncio.Lock())
+        async with lock:
+            row = self._ga_candidates.current(number)
+            if not row or (row["ticket"], row["rev"]) != (command.ticket, command.rev):
+                logger.warning("Candidate button click refused: mismatched candidate %d", number)
+                text = ga.format_stale_button(command.ticket)
+            elif row["session"] != session or self._ga_candidate_session() != session:
+                logger.warning("Candidate button click refused: wrong session for candidate %d", number)
+                text = ga.CANDIDATE_WRONG_SESSION
+            elif row["state"] == "written" and not self._ga_learned.get(row["learned"]):
+                text = f"候选 {number} 已处理，知识 {row['learned']} 已删除或不在本地记录中，不会再写入。"
+            elif row["state"] != "pending":
+                text = ga.format_candidate_already(number, row)
+            elif not self._ga_still_sent(command.ticket, command.rev):
+                self._ga_candidates.update(number, state="withdrawn")
+                text = ga.format_stale_button(command.ticket)
+            elif command.op == "no":
+                self._ga_candidates.update(number, state="rejected", decided_by=actor, decided_at=time.time())
+                logger.info("Candidate %d rejected by %s", number, operator[:8])
+                text = ga.format_candidate_rejected(number)
+            elif not self._kb.enabled:
+                text = ga.CANDIDATE_NO_KB
+            else:
+                self._ga_candidates.update(number, state="writing", decided_by=actor, decided_at=time.time())
+                logger.info("Candidate %d confirmed by %s", number, operator[:8])
+                text, keyboard = await self._ga_candidate_write(number, row)
+        await respond(text, keyboard=keyboard)
+
+    async def _ga_candidate_write(self, number: int, row: dict) -> tuple:
+        """Only called by a confirmed click under the candidate lock, after persisting writing."""
+        ticket, rev = row["ticket"], row["rev"]
+        store = self._ga_candidates
+        if not self._ga_still_sent(ticket, rev):
+            store.update(number, state="withdrawn")
+            return ga.format_stale_button(ticket), None
+        try:
+            row_id = await self._kb.push_qa(row["question"], row["answer"], f"{kb.LEARNED_SOURCE_PREFIX} {ticket}")
+        except kb.KbWriteUnknown:
+            row_id = None
+        except Exception as exc:
+            logger.warning("Candidate %d write failed (%s)", number, type(exc).__name__)
+            if not self._ga_still_sent(ticket, rev):
+                store.update(number, state="withdrawn")
+                return ga.format_stale_button(ticket), None
+            store.update(number, state="failed")
+            return ga.format_candidate_already(number, row), None
+        if not self._ga_still_sent(ticket, rev):
+            removed, text = await self._ga_undo_write(ticket, rev, row_id)
+            store.update(number, state="withdrawn" if removed else "unverified", row_id=row_id or "")
+            return text, None
+        learned = self._ga_learned.add(row["question"], row["answer"], row_id or "", ticket,
+                                       row["decided_by"], time.time())
+        self._ga_tickets.update(ticket, learn_status="learned" if row_id else "unverified",
                                 learned_number=learned, learn_rev=rev)
-        logger.info("[%s] Ticket %d written into the knowledge base as learned %d (row %s)", self._log_tag, number,
-                    learned, row_id or ("unconfirmed" if unknown else "not found"))
-        if unknown:
-            await respond(ga.format_learn_unknown(number, learned, qa))
-            return
-        await respond(ga.format_learned(number, learned, qa, bool(row_id)),
-                      keyboard=self._ga_forget_keyboard(learned) if row_id else None)
+        store.update(number, state="written" if row_id else "unverified", learned=learned, row_id=row_id or "")
+        if not row_id:
+            logger.warning("Candidate %d write unconfirmed (learned %d)", number, learned)
+            return ga.format_learn_unknown(ticket, learned, row), None
+        logger.info("Candidate %d written into the knowledge base as learned %d (row %s)", number, learned, row_id)
+        return ga.format_learned(ticket, learned, row, True), self._ga_forget_keyboard(learned)
 
     def _ga_still_sent(self, number: int, rev: int) -> bool:
         entry = self._ga_tickets.get(number) or {}
         return entry.get("status") == "sent" and int(entry.get("sent_rev") or 0) == rev
 
-    async def _ga_undo_write(self, number: int, row_id: Optional[str], unknown: bool) -> str:
-        """Ticket N's reply was recalled while its Q&A was being written: delete the row again."""
-        source = f"{kb.LEARNED_SOURCE_PREFIX} {number}"
-        try:  # the row first: a failing save must not leave a recalled answer in the knowledge base
-            if row_id:
-                try:
-                    await self._kb.delete_row(row_id)
-                    logger.info("[%s] Ticket %d: row written during the recall deleted again", self._log_tag, number)
-                    return f"工单 {number} 的回答已经撤回，刚写进知识库的那条也删掉了。"
-                except Exception as exc:
-                    logger.warning("[%s] Ticket %d: could not delete the row written during the recall: %s",
-                                   self._log_tag, number, exc)
-        finally:
+    async def _ga_undo_write(self, number: int, rev: int, row_id: Optional[str]) -> tuple:
+        """Compensate only the interrupted write. A newer reply may already have its own row."""
+        if row_id:
             try:
-                self._ga_tickets.update(number, learn_status="undone")
+                await self._kb.delete_row(row_id)
             except Exception as exc:
-                logger.warning("[%s] Ticket %d: could not save learn_status=undone: %s", self._log_tag, number, exc)
-        logger.warning("[%s] Ticket %d: a row may be left in the knowledge base after the recall (source %s)",
-                       self._log_tag, number, source)
-        return (f"工单 {number} 的回答已经撤回，但撤回时它正在写进知识库，"
-                f"{'不确定写进去没有' if unknown else '写进去的那条没删掉'}。请到 LMU 后台按来源「{source}」查一下，有就删掉。")
+                logger.warning("Ticket %d: could not delete recalled row (%s)", number, type(exc).__name__)
+            else:
+                if (self._ga_tickets.get(number) or {}).get("sent_rev") == rev:
+                    try:
+                        self._ga_tickets.update(number, learn_status="undone")
+                    except Exception as exc:
+                        logger.warning("Ticket %d: could not save learn_status=undone (%s)", number, type(exc).__name__)
+                logger.info("Ticket %d: row written during the recall deleted again", number)
+                return True, f"工单 {number} 的回答已经撤回，刚写进知识库的那条也删掉了。"
+        logger.warning("Ticket %d: a row may be left in the knowledge base after the recall", number)
+        return False, f"工单 {number} 的回答已经撤回。" + ga.format_recall_check(number)
 
     async def _ga_unlearn(self, learned: int, by: str) -> str:
         entry = self._ga_learned.get(learned)
@@ -1999,8 +2137,8 @@ class GroupAdminQQAdapter(QQAdapter):
         try:
             await self._kb.delete_row(entry["row_id"])
         except Exception as exc:
-            logger.warning("[%s] Learned %d delete failed: %s", self._log_tag, learned, exc)
-            return f"知识 {learned} 没删掉（{str(exc)[:80]}），请稍后再试。"
+            logger.warning("Learned %d delete failed (%s)", learned, type(exc).__name__)
+            return f"知识 {learned} 没删掉。" + ga.format_recall_check(entry["ticket"])
         self._ga_learned.pop(learned)
         ticket = self._ga_tickets.get(int(entry.get("ticket") or 0)) if entry.get("ticket") else None
         if ticket is not None and ticket.get("learned_number") == learned:

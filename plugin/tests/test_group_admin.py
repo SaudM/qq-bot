@@ -4178,9 +4178,10 @@ class FakeKbWriter:
 
     def __init__(self, row_id="10269", push_error=None, delete_error=None):
         self.row_id, self.push_error, self.delete_error = row_id, push_error, delete_error
-        self.pushed, self.deleted = [], []
+        self.pushed, self.deleted, self.attempts = [], [], 0
 
     async def push_qa(self, question, answer, source):
+        self.attempts += 1
         if self.push_error is not None:
             raise self.push_error
         self.pushed.append((question, answer, source))
@@ -4332,7 +4333,13 @@ def test_ticket_is_numbered_saved_and_tells_how_to_answer():
         assert entry["msg_id"] == "QMSG1" and entry["member_openid"] == MEMBER and entry["status"] == "open"
 
 
-def test_manager_quote_is_sent_straight_away_then_learned(caplog):
+def _confirm(env, *, operator=TEAM_A):
+    ok, no = _datas(env.group_keyboards[-1])
+    assert ok.startswith("kc:ok:") and no == ok.replace(":ok:", ":no:")
+    _admin_click(env, ok, operator=operator)
+
+
+def test_manager_quote_is_sent_straight_away_then_previewed(caplog):
     with tmpdir() as t:
         env = _ticket_env(t)
         number, ticket = _open_ticket(env)
@@ -4346,7 +4353,9 @@ def test_manager_quote_is_sent_straight_away_then_learned(caplog):
         receipt = [t for g, t, _ in env.group_sends if g == ADMIN and "已发到「测试群」" in t]
         assert receipt and DRAFT in receipt[0] and receipt[0].startswith("小李：")
         assert ga.ticket_data("recall", number, 1) in _datas(env.group_keyboards[-2])
-        # then straight into the knowledge base, without asking
+        assert env.kb.attempts == 0 and "尚未写入" in env.group_sends[-1][1]
+        with caplog.at_level(logging.INFO):
+            _confirm(env)
         assert env.distilled[0]["draft"] == DRAFT
         assert env.kb.pushed == [(LEARNED_QA["question"], LEARNED_QA["answer"], f"qq-bot工单 {number}")]
         assert "已入库（知识 1）" in env.group_sends[-1][1]
@@ -4468,6 +4477,7 @@ def test_recall_takes_the_learned_answer_out_too():
         env = _ticket_env(t)
         number, ticket = _open_ticket(env)
         _quote(env, "让他用国际站", ticket)
+        _confirm(env)
         _admin_click(env, ga.ticket_data("recall", number, 1), operator=TEAM_A)
         [url] = [c["url"] for c in env.http.calls if c.get("method") == "DELETE"]
         assert url.endswith(f"/v2/groups/{GROUP}/messages/sent-2")
@@ -4499,9 +4509,12 @@ def test_learning_skips_personal_answers_and_retries_failures():
         env = _ticket_env(t, push_error=kb.KbError("HTTP 200, code=500 无权限"))
         number, ticket = _open_ticket(env)
         _quote(env, "让他用国际站", ticket)
-        assert f"没写进知识库（HTTP 200, code=500 无权限）。可以稍后再发：入库 {number}" in env.group_sends[-1][1]
+        _confirm(env)
+        assert _said(env, f"可以发「入库 {number}」重新确认")
         env.kb.push_error = None
         _admin_say(env, f"入库 {number}", role="admin")
+        assert env.kb.attempts == 1 and _datas(env.group_keyboards[-1])[0] == "kc:ok:1:1:1"
+        _confirm(env)
         assert len(env.kb.pushed) == 1 and "已入库（知识 1）" in env.group_sends[-1][1]
         _admin_say(env, f"入库 {number}", role="admin")
         assert len(env.kb.pushed) == 1 and "已经入库了（知识 1）" in env.group_sends[-1][1]
@@ -4519,6 +4532,7 @@ def test_forget_button_and_learned_list():
         assert env.group_sends[-1][1] == "还没有通过工单写进知识库的内容。"
         number, ticket = _open_ticket(env)
         _quote(env, "让他用国际站", ticket)
+        _confirm(env)
         _admin_say(env, ga.LEARNED_LIST_COMMAND, member=TEAM_B, role="member")  # listing is open
         assert "国内站选不了 Claude 分组" in env.group_sends[-1][1]
         _admin_click(env, ga.ticket_data("unlearn", 1), operator=TEAM_A)
@@ -4529,7 +4543,9 @@ def test_forget_button_and_learned_list():
         env = _ticket_env(t, row_id=None)  # written, but its id was not found
         number, ticket = _open_ticket(env)
         _quote(env, "让他用国际站", ticket)
-        assert "待核对" in env.group_sends[-1][1] and "到 LMU 后台删" in env.group_sends[-1][1] and env.group_keyboards[-1] is None
+        _confirm(env)
+        assert _said(env, "待核对") and _said(env, "到 LMU 后台按来源")
+        assert env.adapter._ga_candidates.get(1)["state"] == "unverified"
         _admin_say(env, "删知识 1", role="admin")
         assert env.kb.deleted == [] and f"来源是「qq-bot工单 {number}」" in env.group_sends[-1][1]
 
@@ -4575,6 +4591,11 @@ def test_owner_answers_tickets_in_a_private_chat_without_an_admin_group():
         env.c2c_message(f"回复 {number} 让他用国际站")
         [(_, sent, reply_to)] = _to_customers(env)
         assert sent.endswith(DRAFT) and reply_to == "QMSG1" and env.ingested == []
+        assert "尚未写入" in env.c2c[-1][1] and env.kb.attempts == 0
+        ok, _ = _datas(env.keyboards[-1].to_dict())
+        _click(env, ok, operator=MEMBER)
+        assert env.kb.attempts == 0 and env.acks[-1][1] == 4
+        _click(env, ok)
         assert any("已发到「测试群」" in t for _, t, _ in env.c2c) and "已入库（知识 1）" in env.c2c[-1][1]
         env.c2c_message(ga.LEARNED_LIST_COMMAND)
         assert "国内站选不了 Claude 分组" in env.c2c[-1][1]
@@ -4623,7 +4644,7 @@ def test_guide_only_in_the_admin_group():
 def test_distilled_answer_parsing_masks_private_details():
     text = '<think>想</think>结果：{"question": "401 怎么办", "answer": "订单 sub2_20261201aB3kX9mQ 先看余额 ' + KEY + '"}'
     qa = ga.parse_distilled(text, "sub2_")
-    assert qa == {"question": "401 怎么办", "answer": "订单 （订单号） 先看余额 sk-***"}
+    assert qa == {"question": "401 怎么办", "answer": "订单 （订单号） 先看余额 sk-***", "scope": ""}
     assert ga.parse_distilled('{"skip": "只适用于他"}') == {"skip": "只适用于他"}
     assert ga.parse_distilled('{"question": "怎么办？", "answer": "先充值，再重建。"}')["question"] == "怎么办？"
     for bad in ("没有 JSON", '{"question": "", "answer": "a"}', "[1, 2]"):
@@ -4749,7 +4770,9 @@ def test_recall_while_learning_takes_the_new_row_out_again():
         env.kb.push_qa = slow_push
 
         async def run():
-            reply = asyncio.create_task(_quote_coro(env, "让他用国际站", ticket))
+            await _quote_coro(env, "让他用国际站", ticket)
+            assert env.kb.attempts == 0
+            reply = asyncio.create_task(_click_coro(env, _datas(env.group_keyboards[-1])[0]))
             await _until(lambda: writing)  # sent, and now being written
             await asyncio.wait_for(_click_coro(env, ga.ticket_data("recall", number, 1)), 1)  # does not wait
             assert env.adapter._ga_tickets.get(number)["status"] == "recalled"
@@ -4778,12 +4801,14 @@ def test_manual_learn_while_learning_and_after_writes_once():
         env.kb.push_qa = slow_push
 
         async def run():
-            reply = asyncio.create_task(_quote_coro(env, "让他用国际站", ticket))
+            await _quote_coro(env, "让他用国际站", ticket)
+            assert env.kb.attempts == 0
+            reply = asyncio.create_task(_click_coro(env, _datas(env.group_keyboards[-1])[0]))
             await _until(lambda: writing)
             msg_id = "gmsg-retry"
             await env.adapter._handle_group_message({"id": msg_id, "group_openid": ADMIN}, msg_id, f"入库 {number}",
                                                     {"member_openid": TEAM_A, "member_role": "admin"}, "")
-            assert _said(env, f"工单 {number} 正在写进知识库")
+            assert _said(env, "候选 1 正在处理")
             gate.set()
             await reply
 
@@ -4808,6 +4833,7 @@ def test_unlearn_buttons_and_commands_use_the_learned_number():
 
         env.adapter._ga_distill = distill
         _quote(env, "让他用国际站", ticket_2)
+        _confirm(env)
         assert (first, second) == (1, 2) and env.adapter._ga_tickets.get(2)["learned_number"] == 1
         notice = next(x for x in _admin_texts(env) if "工单 2 的回答已入库" in x)
         assert "工单 2 的回答已入库（知识 1）" in notice and _datas(env.group_keyboards[-1]) == [ga.ticket_data("unlearn", 1)]
@@ -4823,6 +4849,7 @@ def test_quoted_unlearn_in_the_owner_dm_is_the_command_too():
         number, ticket = _open_ticket(env)
         d = {"id": "dm1", "message_type": 103, "msg_elements": [{"content": ticket}]}
         asyncio.run(env.adapter._handle_c2c_message(d, "dm1", "让他用国际站", {"user_openid": OWNER}, ""))
+        _click(env, _datas(env.keyboards[-1].to_dict())[0])
         notice = env.c2c[-1][1]
         assert "已入库（知识 1）" in notice
         d = {"id": "dm2", "message_type": 103, "msg_elements": [{"content": notice}]}
@@ -4868,16 +4895,20 @@ def test_an_unconfirmed_write_counts_as_written_and_is_not_offered_again():
         env = _ticket_env(t, push_error=kb.KbWriteUnknown("pushData: no answer (ReadTimeout)"))
         number, ticket = _open_ticket(env)
         _quote(env, "让他用国际站", ticket)
-        notice = env.group_sends[-1][1]
+        _confirm(env)
+        notice = _admin_texts(env)[-1]
         assert "不确定写进去没有（记为知识 1，待核对）" in notice and f"不要再发「入库 {number}」" in notice
         assert env.adapter._ga_tickets.get(number)["learn_status"] == "unverified"
         _admin_say(env, f"入库 {number}", role="admin")
-        assert "已经入库了（知识 1）" in env.group_sends[-1][1]
+        assert "待核对" in env.group_sends[-1][1]
+        _admin_click(env, "kc:ok:1:1:1")
+        assert env.kb.attempts == 1
     with tmpdir() as t:
         env = _ticket_env(t, push_error=kb.KbError("pushData inserted nothing"))  # surely not written: retry offered
         number, ticket = _open_ticket(env)
         _quote(env, "让他用国际站", ticket)
-        assert f"可以稍后再发：入库 {number}" in env.group_sends[-1][1] and env.adapter._ga_learned.recent() == []
+        _confirm(env)
+        assert _said(env, f"可以发「入库 {number}」重新确认") and env.adapter._ga_learned.recent() == []
 
 
 def test_a_digest_that_did_not_go_out_is_tried_again():

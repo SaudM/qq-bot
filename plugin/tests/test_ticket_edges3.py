@@ -1,7 +1,7 @@
 """Ticket edge cases from the #86 fourth acceptance round (12-17): fakes only."""
 import asyncio
 
-from test_group_admin import _open_ticket, _quote, _ticket_env, _to_customers, ga, tmpdir
+from test_group_admin import ADMIN, TEAM_A, _click_coro, _open_ticket, _quote, _ticket_env, _to_customers, ga, tmpdir
 from test_ticket_edges import _hold_first_write
 from test_ticket_edges2 import _collect, _sent
 
@@ -32,7 +32,7 @@ def test_an_offsite_link_in_the_rewrite_waits_for_a_person():
             assert env.adapter._ga_tickets.get(number)["status"] == "drafted" and _to_customers(env) == [], link
 
 
-def test_a_queued_newer_version_survives_an_error_in_the_older_write():
+def test_a_newer_version_survives_an_error_in_the_older_write():
     with tmpdir() as t:
         env = _ticket_env(t)
         number, _ = _open_ticket(env)
@@ -41,20 +41,20 @@ def test_a_queued_newer_version_survives_an_error_in_the_older_write():
 
         async def run():
             started, release = _hold_first_write(env)
-            first = asyncio.create_task(env.adapter._ga_ticket_learn(number, "小李", respond, rev=1))
+            await env.adapter._ga_candidate_create(number, 1, "小李", respond)
+            first = asyncio.create_task(_click_coro(env, "kc:ok:1:1:1"))
             await asyncio.wait_for(started.wait(), 1)
             _sent(env, number, 2, "小王")
-            await env.adapter._ga_ticket_learn(number, "小王", respond, rev=2)  # queued behind version 1
+            await env.adapter._ga_candidate_create(number, 2, "小王", respond)
             first.cancel()  # the older write dies (cancelled, or an unexpected error)
             try:
                 await first
             except asyncio.CancelledError:
                 pass
             release.set()
-            for _ in range(200):
-                if env.adapter._ga_learned.recent():
-                    break
-                await asyncio.sleep(0)
+            assert env.kb.attempts == 0
+            env.adapter._ga_remember_name(ADMIN, TEAM_A, "小王")
+            await _click_coro(env, "kc:ok:2:1:2")
 
         asyncio.run(asyncio.wait_for(run(), 5))
         [(_, row)] = env.adapter._ga_learned.recent()
@@ -104,7 +104,8 @@ def test_a_failing_save_still_takes_the_recalled_row_out():
             return update(n, **fields)
 
         env.adapter._ga_tickets.update = flaky
-        said = asyncio.run(env.adapter._ga_undo_write(number, "10269", False))
+        removed, said = asyncio.run(env.adapter._ga_undo_write(number, 1, "10269"))
+        assert removed
         assert env.kb.deleted == ["10269"] and "删掉了" in said
 
 

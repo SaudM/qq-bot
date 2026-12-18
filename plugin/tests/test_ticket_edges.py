@@ -4,7 +4,7 @@ import asyncio
 import pytest
 
 from test_group_admin import (
-    ADMIN, TEAM_A, TEAM_B, _admin_click, _admin_texts, _click_coro, _datas,
+    ADMIN, TEAM_A, TEAM_B, _admin_click, _admin_texts, _click_coro, _confirm, _datas,
     _fixed_rewrite, _open_ticket, _quote, _quote_coro, _ticket_env,
     _to_customers, ga, tmpdir,
 )
@@ -18,6 +18,7 @@ def test_first_receipt_cannot_recall_second_answer():
         [button] = [data for k in env.group_keyboards for data in _datas(k)
                     if data.startswith("tk:recall:")]
         assert button == ga.ticket_data("recall", number, 1)
+        _confirm(env)
         _admin_click(env, button)
         assert env.adapter._ga_tickets.get(number)["status"] == "recalled"
         env.adapter._ga_rewrite = _fixed_rewrite(env, "请看接入说明。")
@@ -55,6 +56,9 @@ def test_two_managers_quote_one_ticket():
         assert entry["status"] == "sent" and entry["sent_rev"] == entry["rev"] == 1
         assert entry["draft"] == replies[entry["instruction"]] and entry["draft"] in answer
         assert reply_to == entry["msg_id"] and entry["sent_msg_id"]
+        assert env.kb.attempts == 0 and len(env.distilled) == 1
+        [ok] = [d for k in env.group_keyboards for d in _datas(k) if d.startswith("kc:ok:")]
+        _admin_click(env, ok)
         assert len(env.rewrites) == len(env.kb.pushed) == 1
         assert entry["learn_rev"] == 1 and entry["learn_status"] == "learned"
 
@@ -100,7 +104,8 @@ def test_runtime_error_from_writer_allows_retry():
         env = _ticket_env(t, push_error=RuntimeError("fake writer failure"))
         number, ticket = _open_ticket(env)
         _quote(env, "看快速开始", ticket)
-        assert f"可以稍后再发：入库 {number}" in env.group_sends[-1][1]
+        _confirm(env)
+        assert f"可以发「入库 {number}」重新确认" in _admin_texts(env)[-1] and env.kb.attempts == 1
         entry = env.adapter._ga_tickets.get(number)
         assert entry["status"] == "sent" and not entry.get("learned_number")
         assert entry.get("learn_status") not in ("learned", "unverified")
@@ -128,13 +133,14 @@ def test_manual_retry_returns_while_first_write_is_pending():
 
         async def run():
             started, release = _hold_first_write(env)
-            first = asyncio.create_task(_quote_coro(env, "看快速开始", ticket))
+            await _quote_coro(env, "看快速开始", ticket)
+            first = asyncio.create_task(_click_coro(env, _datas(env.group_keyboards[-1])[0]))
             try:
                 await asyncio.wait_for(started.wait(), 1)
                 await asyncio.wait_for(env.adapter._handle_group_message(
                     {"id": "retry", "group_openid": ADMIN}, "retry", f"入库 {number}",
                     {"member_openid": TEAM_B, "member_role": "admin"}, ""), 1)
-                assert "正在写进知识库" in env.group_sends[-1][1]
+                assert "正在处理" in env.group_sends[-1][1]
             finally:
                 release.set()
                 await first
@@ -150,7 +156,8 @@ def test_second_answer_learned_after_first_write_is_undone():
 
         async def run():
             started, release = _hold_first_write(env)
-            first = asyncio.create_task(_quote_coro(env, "看快速开始", ticket))
+            await _quote_coro(env, "看快速开始", ticket)
+            first = asyncio.create_task(_click_coro(env, _datas(env.group_keyboards[-1])[0]))
             try:
                 await asyncio.wait_for(started.wait(), 1)
                 await asyncio.wait_for(_click_coro(env, ga.ticket_data("recall", number, 1)), 1)
@@ -166,6 +173,9 @@ def test_second_answer_learned_after_first_write_is_undone():
                 release.set()
                 await first
             await second
+            assert len(env.kb.pushed) == 1
+            env.kb.row_id = "second-row"
+            await _click_coro(env, "kc:ok:2:1:2")
 
         async def distill(entry):
             return {"question": "如何接入？", "answer": entry["draft"]}
