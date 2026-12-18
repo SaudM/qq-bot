@@ -15,6 +15,7 @@ import logging
 import os
 import shutil
 import sys
+import re
 import tempfile
 from datetime import date
 import time
@@ -1246,6 +1247,8 @@ def test_escalation_sends_one_ticket_and_replies_in_group():
         for expected in ("转人工工单", f"群：测试群", "提问人：小红", "问题：报 401 怎么办？",
                          "机器人的回答：检查密钥。"):
             assert expected in ticket, expected
+        when = re.search(r"时间：(\d\d-\d\d \d\d:\d\d)", ticket).group(1)  # Beijing time, whatever the TZ
+        assert when in {ga.beijing_time(time.time() - d) for d in (0, 60)}, ticket
         [(path, body)] = env.posts
         assert path == f"/v2/groups/{GROUP}/messages" and body["event_id"].startswith("INTERACTION_CREATE:")
         assert ga.ESCALATED_REPLY in body["markdown"]["content"]
