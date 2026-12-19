@@ -2062,9 +2062,17 @@ _PRIVACY_RULES = (
     ("邮箱", re.compile(r"[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}")),
     ("电话号码", re.compile(r"(?<![0-9])1[3-9][0-9]{9}(?![0-9])"
                          r"|\+\s?[0-9][0-9\s().-]{6,}[0-9]"
-                         r"|(?:电话|手机|座机|tel|phone)\s*[:：]?\s*[0-9][0-9\s().-]{5,}", re.I)),
-    ("QQ 号或微信号", re.compile(r"(?<![A-Za-z])(?:QQ|qq|扣扣|微信|vx|VX|wx|WX)\s*(?:号)?\s*[:：]?\s*[A-Za-z0-9_-]{5,}")),
-    ("长串数字（订单号、账号等）", re.compile(r"(?<![0-9.])[0-9](?:[\s-]?[0-9]){6,}(?![0-9.])")),
+                         # at least 7 digits after the word: "手机 1.52.0 版本" is not a number
+                         r"|(?:电话|手机|座机|tel|phone)\s*(?:号码|号)?\s*(?:是|为|[:：])?\s*[0-9](?:[\s().-]?[0-9]){6,}", re.I)),
+    # "QQ号码是 12345", "我qq是987654", "微信：abc_123"
+    ("QQ 号或微信号", re.compile(r"(?<![A-Za-z])(?:QQ|qq|扣扣|微信|vx|VX|wx|WX)\s*(?:号码|号)?\s*(?:是|为|[:：])?\s*"
+                              r"[A-Za-z0-9_-]{5,}")),
+    # a sentence may end right after the number ("订单 12345678."); a decimal ("1234567.5") is not one
+    ("长串数字（订单号、账号等）", re.compile(r"(?<![0-9.])[0-9](?:[\s-]?[0-9]){6,}(?!\.?[0-9])"
+                                    r"(?!\s*(?:tokens?|次|个|字|行|条|ms|毫秒|秒|元|KB|MB|GB|kb|mb|gb))")),
+    # a key or code in a link, official ones included ("lmuai.ai/reset?token=...")
+    ("链接里的凭据", re.compile(r"[?&#](?:[A-Za-z_]*(?:token|code|key|secret|sig|sign|auth|pass|pwd|ticket|invite|session))"
+                              r"[A-Za-z_]*=", re.I)),
     # an openid, a user ID or a key: one run of 20+ letters and digits that has both
     ("账号 ID 或密钥", re.compile(r"(?<![A-Za-z0-9])(?=[A-Za-z0-9]*[0-9])(?=[A-Za-z0-9]*[A-Za-z])[A-Za-z0-9]{20,}"
                               r"(?![A-Za-z0-9])")),
@@ -2073,7 +2081,8 @@ _OFFICIAL_EMAIL_RE = re.compile(r"support@mail\.lmuai\.ai", re.I)
 # What the bot calls someone without a nickname ("群主" replies from the owner's DM): not a name
 _ROLE_WORDS = frozenset({"群主", "管理员", "客服", "人工客服", "机器人"})
 # Dates are not personal: "2026-12-18", "2026/12/18", "2026年12月18日" would otherwise be a long number
-_DATE_RE = re.compile(r"(?<![0-9])20[0-9]{2}\s*[-/.年]\s*[01]?[0-9]\s*[-/.月]\s*[0-3]?[0-9]\s*日?(?![0-9])")
+_DATE_RE = re.compile(r"(?<![0-9])20[0-9]{2}\s*[-/.年]\s*[01]?[0-9]\s*[-/.月]\s*[0-3]?[0-9]\s*日?(?![0-9])"
+                      r"|(?<=[A-Za-z0-9]-)20[0-9]{6}(?![0-9])")  # the date in a model name: claude-sonnet-4-20250514
 
 
 def candidate_privacy_problems(qa: dict, known_names=()) -> list:
@@ -2093,7 +2102,13 @@ def candidate_privacy_problems(qa: dict, known_names=()) -> list:
     folded = text.lower()
     for name in known_names:
         name = unicodedata.normalize("NFKC", str(name or "")).strip().lower()
-        if len(name) >= 2 and name not in _ROLE_WORDS and name in folded:
+        if len(name) < 2 or name in _ROLE_WORDS:
+            continue
+        if name.isascii():  # a whole word, at least 3 letters: "ai" must not match "lmuai.ai"
+            found = len(name) >= 3 and re.search(rf"(?<![a-z0-9]){re.escape(name)}(?![a-z0-9])", folded)
+        else:
+            found = name in folded
+        if found:
             problems.append("提问人或回答人的昵称")
             break
     return problems
@@ -2136,6 +2151,8 @@ def format_candidate_already(number: int, row: dict, *, manual: bool = False) ->
         return f"工单 {ticket} 的写入结果待核对{ref}，请到 LMU 后台按来源「qq-bot工单 {ticket}」核对，不要重复入库。"
     if state == "failed":
         return f"候选 {number} 没写进知识库。可以发「入库 {ticket}」重新确认。"
+    if state == "unsafe":
+        return f"工单 {ticket} 这一版整理出来的问答里有没法可靠脱敏的内容，不入库。"
     if state == "rejected":
         text = f"工单 {ticket} 这一版已经选择不入库了，不会再写入。" if manual else f"候选 {number} 已选择不入库，不会再写入。"
     elif state == "expired":
