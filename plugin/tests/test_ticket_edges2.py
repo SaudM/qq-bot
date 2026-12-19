@@ -66,7 +66,9 @@ def test_new_preview_uses_second_managers_name_and_review_session():
         # Distinct LMU rows even when the older request finishes last.
         async def push(question, answer, source):
             env.kb.pushed.append((question, answer, source))
-            return "second" if "接入" in answer else "first"
+            row_id = "second" if "接入" in answer else "first"
+            env.kb.rows[row_id] = (question, answer, source)  # #102: deletes check what the row holds
+            return row_id
 
         env.kb.push_qa = push
         env.adapter._ga_distill = distill

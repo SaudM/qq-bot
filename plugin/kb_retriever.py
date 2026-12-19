@@ -407,24 +407,39 @@ class LmuKbRetriever:
         if not isinstance(data, dict) or int(data.get("insertLen") or 0) < 1:
             raise KbError("pushData inserted nothing (already in the knowledge base?)")
         want_q, want_a = _lmu_text(question), _lmu_text(answer)
+        searched = False
         for attempt in range(FIND_ATTEMPTS):
             await asyncio.sleep(FIND_GAP)
-            try:
-                hits = await self._post(SEARCH_TEST_PATH, {"kbId": self.learn_kb_id, "text": want_q},
-                                        timeout=WRITE_TIMEOUT)
-            except Exception as exc:  # the row is in: a failed lookup never turns into "not written"
-                logger.info("[KB] Looking up the written row failed (%s); trying again", type(exc).__name__)
-                continue
-            for hit in hits if isinstance(hits, list) else []:
-                if isinstance(hit, dict) and _lmu_text(hit.get("question") or hit.get("q")) == want_q \
-                        and _lmu_text(hit.get("answer") or hit.get("a")) == want_a and hit.get("id") is not None:
-                    return str(hit["id"])
+            found, ok = await self._find_written(want_q, want_a)
+            searched = searched or ok
+            if found:
+                return found
         # #102: LMU embeds the row in the background and silently drops it when the knowledge base
         # already has one whose question is nearly the same (generateVector: similarity >= 0.96 and
-        # not 15% longer). Once its queue is empty and the row is still not there, it was dropped.
-        if await self._queue_empty():
-            raise KbWriteSkipped("pushData accepted, but LMU dropped the row as a duplicate")
+        # not 15% longer). Only when the queue is empty, and a search made after that still does
+        # not find it, was it dropped (#102 review: not when every search failed, and not when the
+        # row landed just after the last search).
+        if searched and await self._queue_empty():
+            found, ok = await self._find_written(want_q, want_a)
+            if found:
+                return found
+            if ok:
+                raise KbWriteSkipped("pushData accepted, but LMU did not keep the row")
         return None
+
+    async def _find_written(self, want_q: str, want_a: str) -> tuple:
+        """``(row id or None, whether the search answered)``."""
+        try:
+            hits = await self._post(SEARCH_TEST_PATH, {"kbId": self.learn_kb_id, "text": want_q},
+                                    timeout=WRITE_TIMEOUT)
+        except Exception as exc:  # the row is in: a failed lookup never turns into "not written"
+            logger.info("[KB] Looking up the written row failed (%s); trying again", type(exc).__name__)
+            return None, False
+        for hit in hits if isinstance(hits, list) else []:
+            if isinstance(hit, dict) and _lmu_text(hit.get("question") or hit.get("q")) == want_q \
+                    and _lmu_text(hit.get("answer") or hit.get("a")) == want_a and hit.get("id") is not None:
+                return str(hit["id"]), True
+        return None, True
 
     async def _queue_empty(self) -> bool:
         """True only when LMU says its embedding queue for ``learn_kb_id`` is empty."""

@@ -331,3 +331,82 @@ def test_recall_after_another_replacement_leaves_the_row(tmp_path):
 
 def test_skipped_message_names_other_causes(tmp_path):
     assert "余额不足" in ga.format_learn_skipped_by_lmu(3) and "qq-bot工单 3" in ga.format_learn_skipped_by_lmu(3)
+
+
+# ── Second review follow-ups ──
+
+def test_unlearn_of_an_added_row_a_later_ticket_replaced_keeps_it(tmp_path):
+    env = _env(tmp_path)
+    _card(env, rows=())
+    _confirm(env)  # ticket 1 adds row 20001 (learned 1)
+    [new_id] = list(env.kb.rows)
+    _, ticket = _open_ticket(env, msg_id="Q2")
+    from test_group_admin import _fixed_rewrite
+    env.adapter._ga_rewrite = _fixed_rewrite(env, "第二版答案。")
+    env.adapter._ga_distill = _distill_to(env, "第二版答案。")
+    _quote(env, "第二版答案", ticket)
+    _confirm(env)  # ticket 2 replaces it (learned 2)
+    assert env.kb.rows[new_id]["answer"] == "第二版答案。"
+    _admin_say(env, "删知识 1", role="admin")
+    assert new_id in env.kb.rows and env.kb.deleted == [] and _said(env, "没有删掉")
+    _admin_say(env, "删知识 2", role="admin")  # restores ticket 1's answer, the row it replaced
+    assert env.kb.rows[new_id]["question"] == OLD["question"] and env.kb.rows[new_id]["answer"] != "第二版答案。"
+
+
+def test_unlearn_of_a_row_already_gone_just_drops_the_record(tmp_path):
+    env = _env(tmp_path)
+    _card(env, rows=())
+    _confirm(env)
+    env.kb.rows.clear()
+    _admin_say(env, "删知识 1", role="admin")
+    assert env.adapter._ga_learned.get(1) is None and env.kb.deleted == []
+    assert _said(env, "已从知识库删掉") and not _said(env, "没有删掉")
+
+
+def test_pushdata_landing_on_one_of_our_rows_is_restored_not_deleted(tmp_path):
+    env = _env(tmp_path)
+    _card(env, rows=())
+    _confirm(env)  # learned 1, row 20001
+    [row_id] = list(env.kb.rows)
+    env.kb.find_same = _none  # LMU's own check hits, ours does not
+
+    async def push_onto_existing(question, answer, source):
+        env.kb.attempts += 1
+        env.kb.rows[row_id].update(answer=answer, source=source)
+        return row_id
+
+    env.kb.push_qa = push_onto_existing
+    _, ticket = _open_ticket(env, msg_id="Q2")
+    env.adapter._ga_distill = _distill_to(env, "LMU 原地升级的更长的答案。" * 3)
+    _quote(env, "更长的答案", ticket)
+    _confirm(env)  # learned 2
+    assert env.adapter._ga_learned.get(2)["replaced"]["answer"] == env.adapter._ga_learned.get(1)["answer"]
+    _admin_say(env, "删知识 2", role="admin")
+    assert row_id in env.kb.rows and env.kb.deleted == []
+
+
+async def _none(question):
+    return None
+
+
+def _lmu_drop(monkeypatch, searches, queue):
+    retriever, client = _lmu(monkeypatch, searches, queue)
+    return retriever
+
+
+def test_skipped_needs_a_search_that_answered(monkeypatch):
+    class Client(tk._Timeouts):
+        async def post(self, url, json=None, headers=None, timeout=None):
+            if url.endswith(tk.kb.TRAINING_DATA_PATH):
+                return tk.FakeResponse({"code": 200, "data": {"qaListLen": 0, "vectorListLen": 0}})
+            return await super().post(url, json=json, headers=headers, timeout=timeout)
+
+    client = Client({"code": 200, "data": {"insertLen": 1}}, [], search_raises=TimeoutError("fake"))
+    assert asyncio.run(tk._writer(client, monkeypatch).push_qa("q", "a", "s")) is None  # unverified, not "dropped"
+
+
+def test_row_landing_after_the_last_search_is_found(monkeypatch):
+    found = {"id": "77", "question": "q", "answer": "a", "score": 1.0}
+    searches = [tk.ok()] * tk.kb.FIND_ATTEMPTS + [tk.ok(found)]
+    retriever = _lmu_drop(monkeypatch, searches, {"code": 200, "data": {"qaListLen": 0, "vectorListLen": 0}})
+    assert asyncio.run(retriever.push_qa("q", "a", "s")) == "77"
