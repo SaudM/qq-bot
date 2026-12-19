@@ -104,7 +104,8 @@ def test_a_failing_save_still_takes_the_recalled_row_out():
             return update(n, **fields)
 
         env.adapter._ga_tickets.update = flaky
-        removed, said = asyncio.run(env.adapter._ga_undo_write(number, 1, "10269"))
+        env.kb.rows["10269"] = ("q", "a", "s")
+        removed, said = asyncio.run(env.adapter._ga_undo_write(number, 1, "10269", None, "a"))
         assert removed
         assert env.kb.deleted == ["10269"] and "删掉了" in said
 

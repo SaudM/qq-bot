@@ -345,8 +345,7 @@ class _Timeouts(WriteClient):
 def test_push_qa_lookup_timeouts_never_turn_into_not_written(monkeypatch):
     client = _Timeouts({"code": 200, "data": {"insertLen": 1}}, [], search_raises=TimeoutError("read timeout"))
     assert asyncio.run(_writer(client, monkeypatch).push_qa("q", "a", "s")) is None  # written, id not known
-    assert len(client.calls) == 1 + kb.FIND_ATTEMPTS + 1  # + the queue check (#102)
-    assert client.calls[-1][1].endswith(kb.TRAINING_DATA_PATH)
+    assert len(client.calls) == 1 + kb.FIND_ATTEMPTS  # every search failed: no queue check, unverified (#102)
     client = _Timeouts(None, [], push_raises=TimeoutError("read timeout"))
     with pytest.raises(kb.KbWriteUnknown):  # may or may not be in: never a plain "not written"
         asyncio.run(_writer(client, monkeypatch).push_qa("q", "a", "s"))

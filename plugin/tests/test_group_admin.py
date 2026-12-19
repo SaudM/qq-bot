@@ -4179,12 +4179,14 @@ class FakeKbWriter:
     def __init__(self, row_id="10269", push_error=None, delete_error=None):
         self.row_id, self.push_error, self.delete_error = row_id, push_error, delete_error
         self.pushed, self.deleted, self.attempts = [], [], 0
+        self.rows = {}  # row id -> (question, answer, source), for get_row (#102)
 
     async def push_qa(self, question, answer, source):
         self.attempts += 1
         if self.push_error is not None:
             raise self.push_error
         self.pushed.append((question, answer, source))
+        self.rows[str(self.row_id)] = (question, answer, source)
         return self.row_id
 
     async def delete_row(self, row_id):
@@ -4196,7 +4198,11 @@ class FakeKbWriter:
         return None
 
     async def get_row(self, row_id):
-        return None
+        """#102: what *row_id* holds (the last push to it), None once deleted or never written."""
+        if str(row_id) in self.deleted or str(row_id) not in self.rows:
+            return None
+        question, answer, source = self.rows[str(row_id)]
+        return {"id": str(row_id), "question": question, "answer": answer, "source": source}
 
 
 def _ticket_env(t, *, admin=True, roles=None, rewrite=None, distilled=LEARNED_QA, kb_writer=True, **kb_kwargs):
