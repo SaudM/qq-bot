@@ -34,8 +34,17 @@ MODES = (MODE_SEARCH_TEST, MODE_HYBRID)
 SEARCH_TEST_PATH = "/api/openapi/kb/searchTest"
 PUSH_DATA_PATH = "/api/openapi/kb/pushData"  # issue #25: answers the team confirmed
 DEL_DATA_PATH = "/api/openapi/kb/delDataById"
+# #102: changing a row LMU already has (pushData would drop it as a duplicate) and telling a dropped
+# write from a slow one
+UPDATE_DATA_PATH = "/api/openapi/kb/updateData"
+GET_DATA_PATH = "/api/openapi/kb/getDataById"
+TRAINING_DATA_PATH = "/api/openapi/kb/getTrainingData"
+# LMU's own duplicate threshold (generateVector, DEFAULT_WRITE_SIM_THRESHOLD): a question at least this
+# close to an existing one is the same question, and pushData would not add it
+SAME_QUESTION_SCORE = 0.96
 WRITE_TIMEOUT = 15.0
 LEARNED_SOURCE_LINE = "来源：无（团队客服整理的回答，没有链接，回答末尾不要附来源）"
+LEARNED_PRIORITY_LINE = "这是团队确认过的回答，和「官方文档知识」说法不一致时，以这条为准。"
 LEARNED_SOURCE_PREFIX = "qq-bot工单"  # source of a taught answer: "qq-bot工单 12", to find them in LMU's console
 FIND_ATTEMPTS, FIND_GAP = 5, 2.0  # pushData returns no id; the row is searchable ~3 s later (12-16 probe)
 HYBRID_PATH = "/api/openapi/kb/hybridSearch"
@@ -210,6 +219,7 @@ def _entry(index: int, hit: dict) -> str:
     if source.startswith(LEARNED_SOURCE_PREFIX):
         # a taught answer has no link; told nothing, the model invents one to follow persona rule 11 (12-16)
         lines.append(LEARNED_SOURCE_LINE)
+        lines.append(LEARNED_PRIORITY_LINE)  # #102: the team's own answer wins over the static docs
     elif source:
         lines.append(f"来源：{source}")
     return "\n".join(lines)
@@ -275,6 +285,11 @@ class KbError(RuntimeError):
 class KbWriteUnknown(KbError):
     """A write whose answer never came back (timeout, dropped connection): LMU may have taken it.
     Not to be retried blindly (#86 review: a retry would write it twice)."""
+
+
+class KbWriteSkipped(KbError):
+    """LMU took the row but did not keep it: its queue is empty and the row is not there, which
+    means it was dropped as a near duplicate of an existing row (#102)."""
 
 
 class LmuKbRetriever:
@@ -404,7 +419,73 @@ class LmuKbRetriever:
                 if isinstance(hit, dict) and _lmu_text(hit.get("question") or hit.get("q")) == want_q \
                         and _lmu_text(hit.get("answer") or hit.get("a")) == want_a and hit.get("id") is not None:
                     return str(hit["id"])
+        # #102: LMU embeds the row in the background and silently drops it when the knowledge base
+        # already has one whose question is nearly the same (generateVector: similarity >= 0.96 and
+        # not 15% longer). Once its queue is empty and the row is still not there, it was dropped.
+        if await self._queue_empty():
+            raise KbWriteSkipped("pushData accepted, but LMU dropped the row as a duplicate")
         return None
+
+    async def _queue_empty(self) -> bool:
+        """True only when LMU says its embedding queue for ``learn_kb_id`` is empty."""
+        try:
+            data = await self._post(TRAINING_DATA_PATH, {"kbId": self.learn_kb_id}, timeout=WRITE_TIMEOUT)
+        except Exception as exc:
+            logger.info("[KB] Queue check failed (%s)", type(exc).__name__)
+            return False
+        if not isinstance(data, dict) or "vectorListLen" not in data:
+            return False
+        try:
+            return int(data.get("vectorListLen") or 0) == 0 and int(data.get("qaListLen") or 0) == 0
+        except (TypeError, ValueError):
+            return False
+
+    async def find_same(self, question: str) -> Optional[dict]:
+        """The row in ``learn_kb_id`` whose question LMU would treat as the same one (#102):
+        ``{"id", "question", "answer", "source", "score"}`` for the best hit at or above
+        ``SAME_QUESTION_SCORE``, else None. Raises KbError when the lookup fails."""
+        try:
+            hits = await self._post(SEARCH_TEST_PATH, {"kbId": self.learn_kb_id, "text": _lmu_text(question)},
+                                    timeout=WRITE_TIMEOUT)
+        except KbError:
+            raise
+        except Exception as exc:
+            raise KbError(f"searchTest: {type(exc).__name__}") from exc
+        best = None
+        for raw in hits if isinstance(hits, list) else []:
+            hit = _hit(raw)
+            if hit is None or raw.get("id") is None or hit["score"] < SAME_QUESTION_SCORE:
+                continue
+            if best is None or hit["score"] > best["score"]:
+                best = dict(hit, id=str(raw["id"]))
+        return best
+
+    async def get_row(self, row_id: str) -> Optional[dict]:
+        """``{"id", "question", "answer", "source"}`` of one row, None when LMU says it is gone
+        (code 404). Raises KbError on any other failure."""
+        try:
+            data = await self._post(GET_DATA_PATH, {"dataId": str(row_id)}, timeout=WRITE_TIMEOUT)
+        except KbError as exc:
+            if "code=404" in str(exc):
+                return None
+            raise
+        except Exception as exc:
+            raise KbError(f"getDataById: {type(exc).__name__}") from exc
+        if not isinstance(data, dict) or data.get("id") is None:
+            return None
+        return {"id": str(data["id"]), "question": str(data.get("question") or data.get("q") or ""),
+                "answer": str(data.get("answer") or data.get("a") or ""), "source": str(data.get("source") or "")}
+
+    async def update_row(self, row_id: str, question: str, answer: str, source: str) -> None:
+        """Rewrite one row in place (LMU ``updateData`` re-embeds the question). KbWriteUnknown when
+        no answer came back, KbError when LMU refused."""
+        try:
+            await self._post(UPDATE_DATA_PATH, {"dataId": str(row_id), "q": question, "a": answer, "source": source},
+                             timeout=WRITE_TIMEOUT)
+        except KbError:
+            raise
+        except Exception as exc:
+            raise KbWriteUnknown(f"updateData: no answer ({type(exc).__name__})") from exc
 
     async def delete_row(self, row_id: str) -> None:
         """Delete one row by id; KbError when LMU refuses."""

@@ -4192,6 +4192,12 @@ class FakeKbWriter:
             raise self.delete_error
         self.deleted.append(row_id)
 
+    async def find_same(self, question):  # #102: no existing row with this question
+        return None
+
+    async def get_row(self, row_id):
+        return None
+
 
 def _ticket_env(t, *, admin=True, roles=None, rewrite=None, distilled=LEARNED_QA, kb_writer=True, **kb_kwargs):
     """Env with a fake rewrite and distill (both record their input), member roles for click lookups

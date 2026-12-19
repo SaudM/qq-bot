@@ -1953,7 +1953,10 @@ class CandidateStore(_NumberedStore):
             "ticket": ticket, "rev": rev, "question": qa["question"], "answer": answer, "scope": scope,
             "state": "pending", "created_at": now, "expires_at": now + CANDIDATE_TTL_SECONDS,
             "by": by, "message_id": "", "session": session, "decided_by": "", "decided_at": None,
-            "learned": None, "row_id": ""}
+            "learned": None, "row_id": "",
+            # #102: the existing row with the same question this one would change, or None
+            "replaces": dict(qa["replaces"]) if isinstance(qa.get("replaces"), dict) else None,
+            "same_unknown": bool(qa.get("same_unknown"))}
         self._trim(now)
         self._save()
         return number
@@ -2026,10 +2029,17 @@ class CandidateStore(_NumberedStore):
 def format_candidate(candidate_no: int, ticket: int, rev: int, qa: dict) -> str:
     scope = qa.get("scope") or ""
     answer = qa["answer"].removesuffix(f"\n适用范围：{scope}") if scope else qa["answer"]
-    lines = [f"📚 待确认入库 · 工单 {ticket} · 第 {rev} 版（尚未写入）",
-             f"问：{escape_markup(qa['question'])}", f"答：{escape_markup(answer)}"]
+    old = qa.get("replaces") if isinstance(qa.get("replaces"), dict) else None
+    title = "📚 待确认入库 · 修改知识库已有条目" if old else "📚 待确认入库"
+    lines = [f"{title} · 工单 {ticket} · 第 {rev} 版（尚未写入）"]
+    if old:  # #102: LMU would drop a second row with the same question; this one changes the first
+        lines += [f"知识库里已经有这个问题，确认后替换原来那条：",
+                  f"原来的答：{escape_markup(excerpt(old.get('answer'), 300))}", "新的："]
+    lines += [f"问：{escape_markup(qa['question'])}", f"答：{escape_markup(answer)}"]
     if scope:
         lines.append(f"适用范围：{escape_markup(scope)}")
+    if qa.get("same_unknown"):
+        lines.append("（没查到知识库里是否已有同样的问题；如果已有，LMU 可能不收这条。）")
     lines.append(f"候选 {candidate_no} 仅限本群群主或管理员处理（私聊仅限群主）。"
                  "点「✅ 确认入库」才会写进知识库；创建后 24 小时内不处理自动失效，不会入库。")
     return "\n".join(lines)
@@ -2151,6 +2161,8 @@ def format_candidate_already(number: int, row: dict, *, manual: bool = False) ->
         return f"工单 {ticket} 的写入结果待核对{ref}，请到 LMU 后台按来源「qq-bot工单 {ticket}」核对，不要重复入库。"
     if state == "failed":
         return f"候选 {number} 没写进知识库。可以发「入库 {ticket}」重新确认。"
+    if state == "skipped":
+        return format_learn_skipped_by_lmu(ticket)
     if state == "unsafe":
         return f"工单 {ticket} 这一版整理出来的问答里有没法可靠脱敏的内容，不入库。"
     if state == "rejected":
@@ -2259,6 +2271,19 @@ def format_learn_unknown(number: int, learned: int, qa: dict) -> str:
                       f"有就留着，要删也在后台删。"])
 
 
+def format_learned_replaced(number: int, learned: int, qa: dict) -> str:
+    return "\n".join([f"工单 {number} 的回答已替换知识库里原来那条（知识 {learned}），别人问类似的问题我会照新的答：",
+                      f"问：{escape_markup(qa['question'])}", f"答：{escape_markup(qa['answer'])}",
+                      f"发错了点「🗑 删掉」（或回复：删知识 {learned}），会恢复成原来那条。"])
+
+
+def format_learn_skipped_by_lmu(number: int) -> str:
+    """#102: pushData took it, LMU dropped it as a near duplicate (its queue is empty, the row is not there)."""
+    return (f"工单 {number} 的回答没写进知识库：LMU 收下后没有留下这条。多半是知识库里已经有差不多的问答"
+            f"（被当成重复），也可能是 LMU 生成向量失败或余额不足。请到 LMU 后台按来源「qq-bot工单 {number}」"
+            f"确认，要改原来那条就在后台直接改。")
+
+
 def format_learn_skipped_by_model(number: int, reason: str) -> str:
     return f"工单 {number} 的回答只适用于这位用户（{escape_markup(reason) or '内容太少'}），没入库。"
 
@@ -2271,11 +2296,17 @@ class LearnedStore(_NumberedStore):
     LABEL = "learned"
     REQUIRED = "question"
 
-    def add(self, question: str, answer: str, row_id: str, ticket: int, by: str, now: float) -> int:
+    def add(self, question: str, answer: str, row_id: str, ticket: int, by: str, now: float,
+            replaced: Optional[dict] = None) -> int:
+        """*replaced*: the row LMU had before this one overwrote it in place (#102), restored by
+        删知识 N instead of deleting the row."""
         data = self._load()
         number = self._new_number()
         data[self.KEY][str(number)] = {"question": question, "answer": answer, "row_id": str(row_id or ""),
                                        "ticket": int(ticket), "by": by, "at": int(now)}
+        if replaced:
+            data[self.KEY][str(number)]["replaced"] = {k: str(replaced.get(k) or "")
+                                                      for k in ("question", "answer", "source")}
         for old in sorted(data[self.KEY], key=int)[:-LEARNED_MAX_ENTRIES]:
             del data[self.KEY][old]
         self._save()
@@ -2296,7 +2327,8 @@ def format_learned_list(rows) -> str:
     lines = [f"通过工单写进知识库的内容（最近 {len(rows)} 条，删掉一条回复：删知识 N）："]
     for number, entry in rows:
         lines.append(f"{number}. {beijing_time(entry.get('at'))} {escape_markup(entry.get('by')) or ''}："
-                     f"{escape_markup(excerpt(entry.get('question'), 40))}")
+                     f"{escape_markup(excerpt(entry.get('question'), 40))}"
+                     + ("（替换了原有知识）" if entry.get("replaced") else ""))
     return "\n".join(lines)
 
 
