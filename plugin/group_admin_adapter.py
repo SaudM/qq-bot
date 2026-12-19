@@ -535,6 +535,12 @@ class GroupAdminQQAdapter(QQAdapter):
             await self._ga_reply_owner(user_openid, await self._ga_unlearn(ga.parse_unlearn_command(content), "owner"),
                                        msg_id)
             return
+        decision = ga.parse_candidate_command(content) if is_owner else None
+        if decision is not None:  # 确认入库 C / 不入库 C (#99)
+            logger.info("[%s] Owner candidate %s %d", self._log_tag, decision[0], decision[1])
+            await self._ga_candidate_text(decision[0], decision[1], f"owner_dm:{user_openid}", "群主", user_openid,
+                                          self._ga_message_responder(("c2c", user_openid), msg_id))
+            return
         ticket = ga.parse_ticket_command(content, ga.quoted_text(d)) if is_owner else None
         if ticket is not None:
             logger.info("[%s] Owner ticket command (not sent to agent): %s %d", self._log_tag, ticket.op,
@@ -1073,6 +1079,8 @@ class GroupAdminQQAdapter(QQAdapter):
         user_openid may be empty in this event and is not used."""
         group_openid = str(d.get("group_openid") or "")
         member_openid = str(d.get("member_openid") or "")
+        # #99: someone who left (or was removed from) the admin group loses the role their messages showed
+        self._ga_roles.pop((group_openid, member_openid), None)
         if not self._ga_config().covers(group_openid) or not member_openid:
             logger.info("[%s] GROUP_MEMBER_REMOVE ignored (group not configured or no member): group=%s",
                         self._log_tag, group_openid[:8])
@@ -1195,6 +1203,15 @@ class GroupAdminQQAdapter(QQAdapter):
                 logger.info("[%s] Admin group %s refused: member=%s role=%s", self._log_tag, ga.TICKET_SEND_WHAT,
                             member[:8], role or "unknown")
                 await self._ga_reply(target, ga.format_manager_only(ga.TICKET_SEND_WHAT, role), msg_id)
+            return
+        decision = ga.parse_candidate_command(text)
+        if decision is not None:
+            # #99: a text message carries the sender's role as it is now, unlike a click
+            if await self._ga_manager_ok(group_openid, member, author, "处理入库候选", target, msg_id):
+                logger.info("[%s] Admin group candidate %s %d by member=%s", self._log_tag, decision[0], decision[1],
+                            member[:8])
+                await self._ga_candidate_text(decision[0], decision[1], f"admin_group:{group_openid}", actor, member,
+                                              self._ga_message_responder(target, msg_id))
             return
         command = ga.parse_owner_command(text)
         if command is not None:
@@ -1649,11 +1666,13 @@ class GroupAdminQQAdapter(QQAdapter):
         return _Keyboard({"content": {"rows": [{"buttons": row}]}})
 
     def _ga_draft_keyboard(self, number: int, rev: int) -> "_Keyboard":
+        ref = ga.ticket_ref(number, rev)  # #99: the text form names the version too
         return self._ga_ticket_buttons(number, rev, [("send", "✅ 发送", "已发送", 1), ("drop", "❌ 不发", "不发", 0)],
-                                       f"请回复：发送 {number} / 不发 {number}")
+                                       f"请回复：发送 {ref} / 不发 {ref}")
 
     def _ga_recall_keyboard(self, number: int, rev: int) -> "_Keyboard":
-        return self._ga_ticket_buttons(number, rev, [("recall", "↩️ 撤回", "已撤回", 0)], f"请回复：撤回 {number}")
+        return self._ga_ticket_buttons(number, rev, [("recall", "↩️ 撤回", "已撤回", 0)],
+                                       f"请回复：撤回 {ga.ticket_ref(number, rev)}")
 
     def _ga_forget_keyboard(self, learned: int) -> "_Keyboard":
         return self._ga_ticket_buttons(learned, None, [("unlearn", "🗑 删掉", "已删掉", 0)],
@@ -1738,11 +1757,18 @@ class GroupAdminQQAdapter(QQAdapter):
             return
         async with self._ga_ticket_lock(number):
             entry = self._ga_tickets.get(number) or {}
+            current = self._ga_unversioned_refused(command, entry)
+            if current:
+                logger.info("[%s] Ticket %d bare %s refused: redrafted, rev %d", self._log_tag, number, command.op,
+                            current)
+                word = {"send": "发送", "drop": "不发"}[command.op]
+                await respond(ga.format_needs_version(word, number, current))
+                return
             stale = self._ga_stale_click(command, entry)
             if stale:
-                logger.info("[%s] Ticket %d %s button for rev %s ignored: %s", self._log_tag, number, command.op,
-                            command.rev, stale)
-                await respond(ga.format_stale_button(number))
+                logger.info("[%s] Ticket %d %s %s for rev %s ignored: %s", self._log_tag, number, command.op,
+                            "text" if command.typed else "button", command.rev, stale)
+                await respond(ga.format_stale_text(number) if command.typed else ga.format_stale_button(number))
                 return
             if command.op == "recall":
                 await self._ga_ticket_recall(number, entry, actor, respond)
@@ -1775,9 +1801,19 @@ class GroupAdminQQAdapter(QQAdapter):
             await self._ga_candidate_create(number, sent_rev, actor, respond)
 
     @staticmethod
+    def _ga_unversioned_refused(command: ga.TicketCommand, entry: dict) -> int:
+        """A bare 发送 N / 不发 N (no version) is only clear while the ticket has had one draft (#99):
+        after a redraft the sender may have read an older one. The version to name, else 0. A bare
+        撤回 N stays allowed: it can only mean the reply that is out now, and the 2 minutes are short."""
+        if command.rev is not None or command.op not in ("send", "drop"):
+            return 0
+        current = int(entry.get("rev") or 0)
+        return current if current > 1 else 0
+
+    @staticmethod
     def _ga_stale_click(command: ga.TicketCommand, entry: dict) -> str:
-        """Why a button click no longer applies ("" when it does). Text commands (no rev) always
-        mean the current version."""
+        """Why a button click, or a text command that named its version, no longer applies ("" when
+        it does). Bare text commands are checked by ``_ga_unversioned_refused`` first."""
         if command.rev is None:
             return ""
         if command.op in ("send", "drop"):
@@ -1896,13 +1932,17 @@ class GroupAdminQQAdapter(QQAdapter):
         return ga.parse_distilled(text, self._ga_config().order_prefix)
 
     async def _ga_report_interrupted(self, interrupted: list) -> None:
-        group = self._ga_config().admin_group
-        if group:
-            for candidate, ticket in interrupted:
-                try:
-                    await self._send_group_text(group, ga.format_candidate_restart(candidate, ticket))
-                except Exception:
-                    logger.warning("Candidate %d restart notice failed", candidate)
+        """The admin group, or the owner's DM without one (#99): wherever the candidates are handled."""
+        for candidate, ticket in interrupted:
+            if not await self._ga_notify(ga.format_candidate_restart(candidate, ticket),
+                                         what=f"candidate {candidate} restart notice"):
+                logger.warning("Candidate %d restart notice failed", candidate)
+
+    def _ga_candidate_privacy(self, entry: dict, qa: dict) -> list:
+        """What in a candidate cannot be reliably removed (#99): the deterministic rules plus the
+        asker's and the replier's nicknames."""
+        names = [entry.get("username"), entry.get("sent_by"), entry.get("drafted_by"), qa.get("by")]
+        return ga.candidate_privacy_problems(qa, [n for n in names if n and not str(n).startswith("（")])
 
     def _ga_candidate_session(self) -> str:
         cfg = self._ga_config()
@@ -1939,6 +1979,12 @@ class GroupAdminQQAdapter(QQAdapter):
             self._ga_tickets.update(number, learn_status="not_general")
             logger.info("Ticket %d not written into the knowledge base: not general", number)
             await respond(ga.format_learn_skipped_by_model(number, qa["skip"]))
+            return
+        problems = self._ga_candidate_privacy(entry, qa)
+        if problems:  # #99: never stored, shown or written; the log names the kinds, never the text
+            self._ga_tickets.update(number, learn_status="unsafe")
+            logger.info("Ticket %d not written into the knowledge base: unsafe (%s)", number, ",".join(problems))
+            await respond(ga.format_candidate_unsafe(number, problems))
             return
         session = self._ga_candidate_session()
         if not self._kb.enabled or not self._ga_still_sent(number, rev):
@@ -1986,12 +2032,23 @@ class GroupAdminQQAdapter(QQAdapter):
         store = self._ga_candidates
         number = store.for_ticket(ticket, rev)
         row = store.current(number) if number else None
+        still_sent = self._ga_still_sent(ticket, rev) and entry.get("draft")
         if row and row["state"] == "withdrawn":
             await respond(ga.format_candidate_already(number, row, manual=True))
-        elif not self._ga_still_sent(ticket, rev) or not entry.get("draft"):
-            await respond(f"工单 {ticket} 还没有发出去的回答，发出去以后才能入库。")
+        elif row and row["state"] == "unverified" or (not row and entry.get("learn_status") == "unverified"
+                                                       and entry.get("learn_rev") == rev):
+            # #99: a write whose outcome is unknown (also after a recall) must be checked by hand, never
+            # reported as "not sent"
+            await respond(ga.format_candidate_already(number, row or dict(
+                ticket=ticket, state="unverified", learned=entry.get("learned_number"))))
         elif entry.get("learn_status") == "deleted" and entry.get("learn_rev") == rev:
             await respond(f"工单 {ticket} 这一版的知识已删除，不会再写入。")
+        elif not still_sent and row and row["state"] not in ("pending", "failed"):
+            await respond(ga.format_candidate_already(number, row, manual=True))
+        elif not still_sent and entry.get("status") == "recalled":
+            await respond(f"工单 {ticket} 的回答已撤回，不会入库。")
+        elif not still_sent:
+            await respond(f"工单 {ticket} 还没有发出去的回答，发出去以后才能入库。")
         elif row:
             if row["state"] not in ("pending", "failed"):
                 await respond(ga.format_candidate_already(number, row, manual=True))
@@ -2040,17 +2097,30 @@ class GroupAdminQQAdapter(QQAdapter):
                               ga.CANDIDATE_UNKNOWN_ROLE.format(command.ticket))
                 return
             actor = await self._ga_actor(group, operator)
-        number = command.number
-        if not self._ga_candidates.get(number):
+        await self._ga_candidate_decide(command.op, command.number, (command.ticket, command.rev), session, actor,
+                                        operator, respond)
+
+    async def _ga_candidate_text(self, op: str, number: int, session: str, actor: str, operator: str,
+                                 respond) -> None:
+        """确认入库 C / 不入库 C (#99), from someone already checked to be a manager right now (the role
+        in their message). Same checks as the card's buttons, bound to the candidate's own version."""
+        row = self._ga_candidates.get(number)
+        bound = (row["ticket"], row["rev"]) if row else None
+        await self._ga_candidate_decide(op, number, bound, session, actor, operator, respond)
+
+    async def _ga_candidate_decide(self, op: str, number: int, bound: Optional[tuple], session: str, actor: str,
+                                   operator: str, respond) -> None:
+        if not bound or not self._ga_candidates.get(number):
             await respond(f"候选 {number} 不存在或已失效。")
             return
+        ticket, rev = bound
         keyboard = None
         lock = self._ga_candidate_locks.setdefault(number, asyncio.Lock())
         async with lock:
             row = self._ga_candidates.current(number)
-            if not row or (row["ticket"], row["rev"]) != (command.ticket, command.rev):
+            if not row or (row["ticket"], row["rev"]) != (ticket, rev):
                 logger.warning("Candidate button click refused: mismatched candidate %d", number)
-                text = ga.format_stale_button(command.ticket)
+                text = ga.format_stale_button(ticket)
             elif row["session"] != session or self._ga_candidate_session() != session:
                 logger.warning("Candidate button click refused: wrong session for candidate %d", number)
                 text = ga.CANDIDATE_WRONG_SESSION
@@ -2058,10 +2128,10 @@ class GroupAdminQQAdapter(QQAdapter):
                 text = f"候选 {number} 已处理，知识 {row['learned']} 已删除或不在本地记录中，不会再写入。"
             elif row["state"] != "pending":
                 text = ga.format_candidate_already(number, row)
-            elif not self._ga_still_sent(command.ticket, command.rev):
+            elif not self._ga_still_sent(ticket, rev):
                 self._ga_candidates.update(number, state="withdrawn")
-                text = ga.format_stale_button(command.ticket)
-            elif command.op == "no":
+                text = ga.format_stale_button(ticket)
+            elif op == "no":
                 self._ga_candidates.update(number, state="rejected", decided_by=actor, decided_at=time.time())
                 logger.info("Candidate %d rejected by %s", number, operator[:8])
                 text = ga.format_candidate_rejected(number)
@@ -2080,6 +2150,12 @@ class GroupAdminQQAdapter(QQAdapter):
         if not self._ga_still_sent(ticket, rev):
             store.update(number, state="withdrawn")
             return ga.format_stale_button(ticket), None
+        problems = self._ga_candidate_privacy(self._ga_tickets.get(ticket) or {}, row)
+        if problems:  # a candidate saved before #99, or one the rules have since learned to catch
+            store.update(number, state="unsafe")
+            self._ga_tickets.update(ticket, learn_status="unsafe")
+            logger.warning("Candidate %d not written: unsafe (%s)", number, ",".join(problems))
+            return ga.format_candidate_unsafe(ticket, problems), None
         try:
             row_id = await self._kb.push_qa(row["question"], row["answer"], f"{kb.LEARNED_SOURCE_PREFIX} {ticket}")
         except kb.KbWriteUnknown:
@@ -2094,6 +2170,8 @@ class GroupAdminQQAdapter(QQAdapter):
         if not self._ga_still_sent(ticket, rev):
             removed, text = await self._ga_undo_write(ticket, rev, row_id)
             store.update(number, state="withdrawn" if removed else "unverified", row_id=row_id or "")
+            if not removed:  # #99: the ticket remembers it too, should the candidate be trimmed
+                self._ga_tickets.update(ticket, learn_status="unverified", learn_rev=rev)
             return text, None
         learned = self._ga_learned.add(row["question"], row["answer"], row_id or "", ticket,
                                        row["decided_by"], time.time())
@@ -2610,6 +2688,7 @@ class GroupAdminQQAdapter(QQAdapter):
                 name = str((data or {}).get("group_name") or "").strip()
             except Exception as exc:
                 logger.debug("[%s] Group info lookup failed for %s: %s", self._log_tag, group_openid, exc)
+            name = ga.clean_group_label(name)  # #99: QQ's name goes into Markdown notices
             if name:
                 self._ga_group_names[group_openid] = name
         return name or group_openid  # the openid only when the group name is unknown

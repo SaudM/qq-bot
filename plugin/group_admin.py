@@ -1531,7 +1531,9 @@ TICKET_SEND_WHAT = "回答工单、撤回和删知识"
 # number itself, not the ticket's.
 _TICKET_DATA_RE = re.compile(r"^tk:(?:(send|drop|recall):([0-9]+):([0-9]+)|(unlearn):([0-9]+))$")
 _TICKET_REPLY_RE = re.compile(r"^\s*回复\s*([0-9]+)\s*[:：,，]?\s*(.*)$", re.DOTALL)
-_TICKET_WORD_RE = re.compile(r"^\s*(发送|不发|撤回|入库)\s*([0-9]+)\s*$")
+# 发送 / 不发 / 撤回 take an optional version (#99): "发送 12-2" is version 2 of ticket 12, checked like a
+# button; a bare "发送 12" only works while the ticket has never been redrafted (see _ga_stale_click).
+_TICKET_WORD_RE = re.compile(r"^\s*(发送|不发|撤回|入库)\s*([0-9]+)(?:\s*[-－—]\s*([0-9]+))?\s*$")
 _TICKET_WORD_OPS = {"发送": "send", "不发": "drop", "撤回": "recall", "入库": "learn"}
 _TICKET_IN_QUOTE_RE = re.compile(r"工单\s*([0-9]+)")
 # Without an @ (the admin group in "获取群内全部消息" mode), only a quote of the ticket itself or of its
@@ -1546,6 +1548,7 @@ class TicketCommand:
     text: str = ""  # reply: what to tell the asker
     quoted: bool = False  # reply given by quoting the ticket (or one of the bot's messages about it)
     rev: Optional[int] = None  # buttons: the draft / sent version they belong to; None = the current one
+    typed: bool = False  # a text command that named its version ("发送 12-2", #99), checked like a button
 
 
 def parse_ticket_command(text: str, quoted: str = "", strict: bool = False) -> Optional[TicketCommand]:
@@ -1553,9 +1556,15 @@ def parse_ticket_command(text: str, quoted: str = "", strict: bool = False) -> O
     a draft or a receipt; with *strict*, only the ticket or its draft), the words to tell the asker.
     None when it is none of these, or a reply has no words."""
     text = str(text or "").strip()
-    match = _TICKET_WORD_RE.match(text)
+    # NFKC only to read the command words ("１２－２"); a reply keeps its own punctuation
+    match = _TICKET_WORD_RE.match(unicodedata.normalize("NFKC", text))
     if match:
-        return TicketCommand(_TICKET_WORD_OPS[match.group(1)], int(match.group(2)))
+        op = _TICKET_WORD_OPS[match.group(1)]
+        if match.group(3) is None:
+            return TicketCommand(op, int(match.group(2)))
+        if op == "learn":
+            return None  # 入库 N never takes a version
+        return TicketCommand(op, int(match.group(2)), rev=int(match.group(3)), typed=True)
     match = _TICKET_REPLY_RE.match(text)
     if match:
         words = match.group(2).strip()
@@ -1589,6 +1598,21 @@ def parse_ticket_data(data: str) -> Optional[TicketCommand]:
 
 def format_stale_button(number: int) -> str:
     return f"这个按钮是工单 {number} 之前那一版的，已经失效，没有执行。以最新的一条消息为准。"
+
+
+def ticket_ref(number: int, rev: Optional[int]) -> str:
+    """How a text command names one version of a ticket: "12-2" (#99)."""
+    return f"{int(number)}-{int(rev or 0)}"
+
+
+def format_stale_text(number: int) -> str:
+    return f"这是工单 {number} 之前那一版，已经失效，没有执行。以最新的一条消息为准。"
+
+
+def format_needs_version(word: str, number: int, rev: int) -> str:
+    """A bare 发送 N / 不发 N / 撤回 N on a ticket that has been redrafted (#99)."""
+    return (f"工单 {number} 改过稿，现在是第 {rev} 版。请回复「{word} {ticket_ref(number, rev)}」，"
+            f"或者点最新那条消息下面的按钮。")
 
 
 def quoted_text(d: Any) -> str:
@@ -1844,13 +1868,14 @@ def sensitive_reasons(*texts: Any) -> list:
 
 
 def format_ticket_draft(number: int, entry: dict, group_label: str, draft: str, why: str) -> str:
+    ref = ticket_ref(number, entry.get("rev"))
     return "\n".join([
         f"工单 {number} 的回答还没发（{why}），确认后发到「{group_label}」，会引用 {who(entry)} 的提问并 @ 他：",
         "",
         escape_markup(draft),
         "",
         f"点「✅ 发送」发出去，点「❌ 不发」作废；要改说法，引用这条消息再回一句。"
-        f"没有按钮时回复：发送 {number} / 不发 {number}。",
+        f"没有按钮时回复：发送 {ref} / 不发 {ref}。",
     ])
 
 
@@ -1858,7 +1883,7 @@ def format_ticket_sent(number: int, entry: dict, group_label: str, draft: str, a
     return "\n".join([
         f"{actor}：工单 {number} 已发到「{group_label}」，回复 {who(entry)}：",
         escape_markup(draft),
-        f"发错了 2 分钟内点「↩️ 撤回」（或回复：撤回 {number}）。",
+        f"发错了 2 分钟内点「↩️ 撤回」（或回复：撤回 {ticket_ref(number, entry.get('sent_rev'))}）。",
     ])
 
 
@@ -1873,14 +1898,18 @@ def format_ticket_expired(number: int, entry: dict, group_label: str) -> str:
 
 
 TICKET_REWRITE_FAILED = "没改写成功，请稍后再试，或者直接到群里回复。"
-ROLE_MEMORY_SECONDS = 3600  # a role seen in someone's message stands in for a click's missing one
+# A role seen in someone's own message stands in for a click's missing one. Kept short (#99): a manager
+# who was demoted and has not spoken since keeps button rights at most this long. Every message they
+# send replaces it with their current role, and leaving the admin group drops it.
+ROLE_MEMORY_SECONDS = 600
 
 
 def format_click_role_unknown(command: TicketCommand) -> str:
     """A click from someone whose role the bot has not seen lately (a click carries none and the
     member API is closed to the bot). A text command carries the role."""
     word = {"send": "发送", "drop": "不发", "recall": "撤回", "unlearn": "删知识"}.get(command.op, "发送")
-    target = command.number  # unlearn: the learned number the button was made for (#86 review)
+    # unlearn: the learned number the button was made for (#86 review); the rest name their version (#99)
+    target = command.number if command.op == "unlearn" else ticket_ref(command.number, command.rev)
     return (f"按钮里没有你在负责人群的身份，这次没有执行（{TICKET_SEND_WHAT}只有负责人群的群主和管理员能用）。"
             f"请 @我 发：{word} {target}")
 
@@ -2008,7 +2037,76 @@ def format_candidate(candidate_no: int, ticket: int, rev: int, qa: dict) -> str:
 
 CANDIDATE_WRONG_SESSION = "这张卡片不是在当前会话发出的，不能在这里处理。"
 CANDIDATE_NO_KB = "没有配置知识库（LMU_KB_*），不能入库。"
-CANDIDATE_UNKNOWN_ROLE = "按钮里没有你在负责人群的身份，这次没有执行。请群主或管理员先在本群 @我 发「入库 {0}」，再点按钮。"
+CANDIDATE_UNKNOWN_ROLE = "按钮里没有你在负责人群的身份，这次没有执行。请 @我 发「确认入库 {0}」或「不入库 {0}」。"
+# 确认入库 C / 不入库 C (#99): the text form of the card's buttons. A text message carries the sender's
+# current role, so it works when a click's role is unknown. Never written as "入库 N" (that only re-sends).
+_CANDIDATE_WORD_RE = re.compile(r"^\s*(确认入库|不入库)\s*候?选?\s*([1-9][0-9]{0,18})\s*$")
+
+
+def parse_candidate_command(text: str) -> Optional[tuple]:
+    """``("ok" | "no", candidate number)`` for 确认入库 C / 不入库 C, else None."""
+    match = _CANDIDATE_WORD_RE.match(unicodedata.normalize("NFKC", str(text or "")))
+    if not match:
+        return None
+    return ("ok" if match.group(1) == "确认入库" else "no", int(match.group(2)))
+
+
+# ── Deterministic privacy check of a candidate (#99) ──
+#
+# The model is asked to strip personal details, but a prompt is not a guarantee: before a candidate is
+# saved, shown or written, its question, answer and scope must pass these rules. Anything that matches
+# is not stored at all. A name cannot be recognised by a rule; the asker's and the replier's own
+# nicknames are checked, the rest is up to the manager who reads the card.
+
+_PRIVACY_RULES = (
+    ("邮箱", re.compile(r"[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}")),
+    ("电话号码", re.compile(r"(?<![0-9])1[3-9][0-9]{9}(?![0-9])"
+                         r"|\+\s?[0-9][0-9\s().-]{6,}[0-9]"
+                         r"|(?:电话|手机|座机|tel|phone)\s*[:：]?\s*[0-9][0-9\s().-]{5,}", re.I)),
+    ("QQ 号或微信号", re.compile(r"(?<![A-Za-z])(?:QQ|qq|扣扣|微信|vx|VX|wx|WX)\s*(?:号)?\s*[:：]?\s*[A-Za-z0-9_-]{5,}")),
+    ("长串数字（订单号、账号等）", re.compile(r"(?<![0-9.])[0-9](?:[\s-]?[0-9]){6,}(?![0-9.])")),
+    # an openid, a user ID or a key: one run of 20+ letters and digits that has both
+    ("账号 ID 或密钥", re.compile(r"(?<![A-Za-z0-9])(?=[A-Za-z0-9]*[0-9])(?=[A-Za-z0-9]*[A-Za-z])[A-Za-z0-9]{20,}"
+                              r"(?![A-Za-z0-9])")),
+)
+_OFFICIAL_EMAIL_RE = re.compile(r"support@mail\.lmuai\.ai", re.I)
+# Dates are not personal: "2026-12-18", "2026/12/18", "2026年12月18日" would otherwise be a long number
+_DATE_RE = re.compile(r"(?<![0-9])20[0-9]{2}\s*[-/.年]\s*[01]?[0-9]\s*[-/.月]\s*[0-3]?[0-9]\s*日?(?![0-9])")
+
+
+def candidate_privacy_problems(qa: dict, known_names=()) -> list:
+    """Why this Q&A cannot be stored as a candidate (labels), or [] when it is safe."""
+    text = unicodedata.normalize("NFKC", "\n".join(str(qa.get(k) or "") for k in ("question", "answer", "scope")))
+    text = _DATE_RE.sub("（日期）", text)
+    problems = []
+    for label, pattern in _PRIVACY_RULES:
+        found = [m.group(0) for m in pattern.finditer(text)]
+        if label == "邮箱":
+            found = [m for m in found if not _OFFICIAL_EMAIL_RE.fullmatch(m)]
+        if found:
+            problems.append(label)
+    if has_offsite_link(text):
+        problems.append("不是官方网址的链接")
+    folded = text.lower()
+    for name in known_names:
+        name = unicodedata.normalize("NFKC", str(name or "")).strip().lower()
+        if len(name) >= 2 and name in folded:
+            problems.append("提问人或回答人的昵称")
+            break
+    return problems
+
+
+def format_candidate_unsafe(ticket: int, problems: list) -> str:
+    return (f"工单 {ticket} 整理出来的问答里有{'、'.join(problems)}，没法可靠脱敏，不入库。"
+            f"已经发给客户的回复不受影响。")
+
+
+def clean_group_label(name: Any, limit: int = 40) -> str:
+    """A customer group's name as notices show it (#99): one line, markup escaped, at most *limit* chars."""
+    text = " ".join(str(name or "").split())
+    if len(text) > limit:
+        text = text[:limit - 1] + "…"
+    return escape_markup(text)
 
 
 def format_candidate_rejected(number: int) -> str:
@@ -2084,6 +2182,7 @@ def is_admin_group_command(text: str) -> bool:
     other review and blacklist commands / 公告 / 自检 / 群统计 / 黑名单 / 最近退群 / 使用说明."""
     text = str(text or "")
     return bool(parse_unlearn_command(text) is not None or is_learned_list_command(text)
+                or parse_candidate_command(text) is not None
                 or parse_owner_command(text) is not None or parse_broadcast_command(text) is not None
                 or is_self_check_command(text) or is_spam_stats_command(text) or is_blacklist_command(text)
                 or is_leaves_command(text) or is_guide_command(text))
@@ -2688,11 +2787,13 @@ ADMIN_GROUP_GUIDE = "\n".join([
     "要回答：引用这条工单回一句，说清楚要告诉客户什么（例：让他用国际站，再重新建一个 key）。"
     "我会改写成对客户说的话，直接到原群引用他的提问、@他发出去，这里回一条「已发到…」。"
     "消息范围不是「获取群内全部消息」时，引用的同时要 @我；也可以发：回复 N 要告诉客户的话。",
-    "- 涉及退款、金额、价格、到账时间、承诺、微信号手机号、非官方链接的，先发草稿，点「✅ 发送」才发。",
+    "- 涉及退款、金额、价格、到账时间、承诺、微信号手机号、非官方链接的，先发草稿，点「✅ 发送」才发。"
+    "没有按钮时按草稿上写的回：发送 N-R（R 是草稿版本，旧版本的不算）。",
     "- 发错了：2 分钟内点「↩️ 撤回」或发：撤回 N（写进知识库的也一起删掉）。",
     "- 只是讨论、不像给客户的答案的话，我不会发。",
     "- 客户提问超过 1 小时就不能回复这条提问了（QQ 的限制），要直接到群里回复。",
     "配了知识库时，发出去以后我会整理通用问答，发「待确认入库」卡片。只有群主或管理员点「✅ 确认入库」才写入，点「❌ 不入库」或 24 小时不处理都不会写入。"
+    "按钮没反应时发：确认入库 C / 不入库 C（C 是卡片上的候选号）。整理出来带邮箱、电话、长数字、外链或昵称的不入库。"
     "只适用于这个人的（比如「已经给你退款了」）不入库。写错了点「🗑 删掉」或发：删知识 N。"
     f"{LEARNED_LIST_COMMAND}：看写进去的内容；每周一上午我会把上周入库的发一份清单。",
     "",
