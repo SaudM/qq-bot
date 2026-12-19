@@ -32,6 +32,12 @@ MODE_SEARCH_TEST = "search_test"
 MODE_HYBRID = "hybrid"
 MODES = (MODE_SEARCH_TEST, MODE_HYBRID)
 SEARCH_TEST_PATH = "/api/openapi/kb/searchTest"
+PUSH_DATA_PATH = "/api/openapi/kb/pushData"  # issue #25: answers the team confirmed
+DEL_DATA_PATH = "/api/openapi/kb/delDataById"
+WRITE_TIMEOUT = 15.0
+LEARNED_SOURCE_LINE = "来源：无（团队客服整理的回答，没有链接，回答末尾不要附来源）"
+LEARNED_SOURCE_PREFIX = "qq-bot工单"  # source of a taught answer: "qq-bot工单 12", to find them in LMU's console
+FIND_ATTEMPTS, FIND_GAP = 5, 2.0  # pushData returns no id; the row is searchable ~3 s later (12-16 probe)
 HYBRID_PATH = "/api/openapi/kb/hybridSearch"
 KB_ID_RE = re.compile(r"^[a-f0-9]{24}$")
 
@@ -201,7 +207,10 @@ def _entry(index: int, hit: dict) -> str:
     answer, source = _clean(hit.get("answer")), _clean(hit.get("source"))
     if answer:
         lines.append(f"答：{answer}")
-    if source:
+    if source.startswith(LEARNED_SOURCE_PREFIX):
+        # a taught answer has no link; told nothing, the model invents one to follow persona rule 11 (12-16)
+        lines.append(LEARNED_SOURCE_LINE)
+    elif source:
         lines.append(f"来源：{source}")
     return "\n".join(lines)
 
@@ -263,6 +272,11 @@ class KbError(RuntimeError):
     pass
 
 
+class KbWriteUnknown(KbError):
+    """A write whose answer never came back (timeout, dropped connection): LMU may have taken it.
+    Not to be retried blindly (#86 review: a retry would write it twice)."""
+
+
 class LmuKbRetriever:
     """See the module docstring. *client* is anything with an httpx-style async ``post``; by
     default one ``httpx.AsyncClient`` is created on first use and reused (connection pool)."""
@@ -286,11 +300,15 @@ class LmuKbRetriever:
             self._client = httpx.AsyncClient()
         return self._client
 
-    async def _post(self, path: str, body: dict) -> Any:
+    async def _post(self, path: str, body: dict, timeout: Optional[float] = None) -> Any:
         """``data`` of a ``code == 200`` answer; KbError otherwise (the message has no key)."""
         resp = await self._http().post(f"{self.cfg.api_url}{path}", json=body,
                                        headers={"apikey": self.cfg.api_key, "Content-Type": "application/json"},
-                                       timeout=self.cfg.timeout_ms / 1000)
+                                       timeout=timeout or self.cfg.timeout_ms / 1000)
+        return self._data(resp)
+
+    @staticmethod
+    def _data(resp) -> Any:
         try:
             payload = resp.json()
         except Exception as exc:
@@ -349,3 +367,53 @@ class LmuKbRetriever:
         logger.info("[KB] mode=%s hits=%d top_score=%.3f latency_ms=%d", self.cfg.mode, len(hits),
                     hits[0]["score"] if hits else 0.0, 1000 * (self._clock() - started))
         return format_kb_context(hits, self.cfg.max_chars)
+
+    # ── Writing what the team taught (issue #25) ──
+
+    @property
+    def learn_kb_id(self) -> str:
+        """Where taught answers go: the first configured knowledge base."""
+        return self.cfg.kb_ids[0] if self.cfg.kb_ids else ""
+
+    async def push_qa(self, question: str, answer: str, source: str) -> Optional[str]:
+        """Write one Q&A into ``learn_kb_id``; return its row id (found by searching for it), or None
+        when it was written but not found in time. Raises KbError when LMU did not take it (also
+        when it already has exactly this Q&A: ``insertLen`` 0), KbWriteUnknown when the request went
+        out but no answer came back. Once LMU has said it took the row, nothing raises: a lookup that
+        fails or times out only means "written, id not known yet" (None)."""
+        try:
+            data = await self._post(PUSH_DATA_PATH, {"kbId": self.learn_kb_id, "mode": "index",
+                                                     "data": [{"q": question, "a": answer, "source": source}]},
+                                    timeout=WRITE_TIMEOUT)
+        except KbError:
+            raise
+        except Exception as exc:  # timeout or dropped connection after sending: the write may have happened
+            raise KbWriteUnknown(f"pushData: no answer ({type(exc).__name__})") from exc
+        if not isinstance(data, dict) or int(data.get("insertLen") or 0) < 1:
+            raise KbError("pushData inserted nothing (already in the knowledge base?)")
+        want_q, want_a = _lmu_text(question), _lmu_text(answer)
+        for attempt in range(FIND_ATTEMPTS):
+            await asyncio.sleep(FIND_GAP)
+            try:
+                hits = await self._post(SEARCH_TEST_PATH, {"kbId": self.learn_kb_id, "text": want_q},
+                                        timeout=WRITE_TIMEOUT)
+            except Exception as exc:  # the row is in: a failed lookup never turns into "not written"
+                logger.info("[KB] Looking up the written row failed (%s); trying again", type(exc).__name__)
+                continue
+            for hit in hits if isinstance(hits, list) else []:
+                if isinstance(hit, dict) and _lmu_text(hit.get("question") or hit.get("q")) == want_q \
+                        and _lmu_text(hit.get("answer") or hit.get("a")) == want_a and hit.get("id") is not None:
+                    return str(hit["id"])
+        return None
+
+    async def delete_row(self, row_id: str) -> None:
+        """Delete one row by id; KbError when LMU refuses."""
+        resp = await self._http().request("DELETE", f"{self.cfg.api_url}{DEL_DATA_PATH}",
+                                          params={"dataId": str(row_id)},
+                                          headers={"apikey": self.cfg.api_key}, timeout=WRITE_TIMEOUT)
+        self._data(resp)
+
+
+def _lmu_text(text: Any) -> str:
+    """Text as LMU stores it (pushData: literal "\\n" becomes a newline, ' becomes ", trimmed)."""
+    return str(text or "").replace("\\n", "\n").strip().replace("'", '"')

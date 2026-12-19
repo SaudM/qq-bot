@@ -40,6 +40,7 @@ if _PKG not in sys.modules:
 plugin = sys.modules[_PKG]
 ga = sys.modules[f"{_PKG}.group_admin"]
 gaa = sys.modules[f"{_PKG}.group_admin_adapter"]
+kb = sys.modules[f"{_PKG}.kb_retriever"]
 
 from gateway.config import PlatformConfig  # noqa: E402
 from gateway.platforms.base import SendResult  # noqa: E402
@@ -1251,7 +1252,7 @@ def test_escalation_sends_one_ticket_and_replies_in_group():
         assert when in {ga.beijing_time(time.time() - d) for d in (0, 60)}, ticket
         [(path, body)] = env.posts
         assert path == f"/v2/groups/{GROUP}/messages" and body["event_id"].startswith("INTERACTION_CREATE:")
-        assert ga.ESCALATED_REPLY in body["markdown"]["content"]
+        assert body["markdown"]["content"].startswith(ga.ESCALATED_REPLY)
         _click(env, f"qa:human:{qa_id}", operator=MEMBER, scene_code=1)  # repeat
         _click(env, f"qa:ok:{qa_id}", operator=OWNER, scene_code=1)  # the other button afterwards
         assert len(env.c2c) == 1 and [r["status"] for r in _feedback_rows(env)] == ["escalated"]
@@ -4164,3 +4165,767 @@ def test_ordinary_answers_are_untouched():
         env = _buttons_env(t)
         _final_event(env, "怎么开通", "⚠️ 注意：先注册账号。")
         assert env.group_sends[-1][1] == "⚠️ 注意：先注册账号。" and env.c2c == []
+
+
+# ── Team replies to tickets in the admin group (issues #83, #85) ──
+
+DRAFT = "你好，请到国际站重新建一个 key，Base URL 不要带 /v1。"
+LEARNED_QA = {"question": "国内站选不了 Claude 分组怎么办？", "answer": "Claude 要到国际站用，在国际站重新建 key。"}
+
+
+class FakeKbWriter:
+    enabled = True
+
+    def __init__(self, row_id="10269", push_error=None, delete_error=None):
+        self.row_id, self.push_error, self.delete_error = row_id, push_error, delete_error
+        self.pushed, self.deleted, self.attempts = [], [], 0
+
+    async def push_qa(self, question, answer, source):
+        self.attempts += 1
+        if self.push_error is not None:
+            raise self.push_error
+        self.pushed.append((question, answer, source))
+        return self.row_id
+
+    async def delete_row(self, row_id):
+        if self.delete_error is not None:
+            raise self.delete_error
+        self.deleted.append(row_id)
+
+
+def _ticket_env(t, *, admin=True, roles=None, rewrite=None, distilled=LEARNED_QA, kb_writer=True, **kb_kwargs):
+    """Env with a fake rewrite and distill (both record their input), member roles for click lookups
+    and, unless *kb_writer* is False, a fake knowledge base."""
+    env = _admin_env(t) if admin else Env(Path(t), prefix="nomatch_")
+    env.rewrites, env.distilled = [], []
+    roles = {TEAM_A: "admin", TEAM_B: "member", TEAM_C: "member"} if roles is None else roles
+    rewrite = {"reply": DRAFT} if rewrite is None else rewrite
+
+    async def fake_rewrite(messages):
+        env.rewrites.append(messages)
+        if isinstance(rewrite, Exception):
+            raise rewrite
+        return dict(rewrite)
+
+    async def fake_distill(entry):
+        env.distilled.append(dict(entry))
+        if isinstance(distilled, Exception):
+            raise distilled
+        return dict(distilled)
+
+    api = env.adapter._api_request
+
+    async def api_request(method, path, body=None, timeout=None):
+        member = path.rsplit("/", 1)[-1]
+        if "/members/" in path and member in roles:
+            return {"member_role": roles[member]}
+        return await api(method, path, body, timeout)
+
+    env.adapter._ga_rewrite = fake_rewrite
+    env.adapter._ga_distill = fake_distill
+    env.adapter._api_request = api_request
+    env.kb = FakeKbWriter(**kb_kwargs) if kb_writer else None
+    if env.kb is not None:
+        env.adapter._kb = env.kb
+    return env
+
+
+TEAM_C = "TEAMMEMBERC000000000000000000003"
+
+
+def _open_ticket(env, *, asked_ago=60, msg_id="QMSG1", question="新建密钥选不了 claude 分组，提示地区不可用"):
+    """A group answer whose asker clicks "没解决，转人工"; returns (ticket number, ticket text)."""
+    qa = env.adapter._ga_support.add(GROUP, MEMBER, "小红", question, "检查密钥。", time.time() - asked_ago,
+                                     msg_id=msg_id)
+    d = {"id": f"itx-{time.monotonic_ns()}", "chat_type": 1, "group_openid": GROUP, "group_member_openid": MEMBER,
+         "data": {"type": 11, "resolved": {"button_data": ga.feedback_data("human", qa), "button_id": "x"}}}
+    d["_ga_event_id"] = f"INTERACTION_CREATE:{d['id']}"
+    asyncio.run(env.adapter._on_interaction(d))
+    sent = [text for _, text, _ in env.group_sends + env.c2c if "转人工工单" in text]
+    number = int(sent[-1].split("转人工工单 ", 1)[1].split()[0])
+    return number, sent[-1]
+
+
+def _quote(env, content, quoted, *, member=TEAM_A, role="admin", name="小李"):
+    """An @-message in the admin group quoting *quoted*."""
+    msg_id = f"gmsg-{time.monotonic_ns()}"
+    d = {"id": msg_id, "group_openid": ADMIN, "message_type": 103, "msg_elements": [{"content": quoted}]}
+    author = {"member_openid": member, "member_nickname": name, "member_role": role}
+    asyncio.run(env.adapter._handle_group_message(d, msg_id, content, author, ""))
+
+
+def _quote_full(env, content, quoted, *, member=TEAM_A, role="admin", name="小李"):
+    """A message in the admin group in "获取群内全部消息" mode, quoting *quoted*, without @ing the bot."""
+    env.bot_states[ADMIN] = {**GOOD_BOT_STATE, "member_openid": "ADMINBOT"}
+    d = {"id": f"m-{time.monotonic_ns()}", "group_openid": ADMIN, "content": content, "timestamp": "",
+         "message_type": 103, "msg_elements": [{"content": quoted}], "mentions": [],
+         "author": {"member_openid": member, "member_nickname": name, "member_role": role}}
+    asyncio.run(env.adapter._ga_on_full_group_message(d))
+
+
+def _to_customers(env):
+    return [(g, text, reply_to) for g, text, reply_to in env.group_sends if g == GROUP]
+
+
+def _admin_texts(env):
+    return [t for g, t, _ in env.group_sends if g == ADMIN] + [b["markdown"]["content"] for _, b in env.posts]
+
+
+def _datas(keyboard):
+    return [b["action"]["data"] for row in (keyboard or {}).get("content", {}).get("rows", []) for b in row["buttons"]]
+
+
+def test_ticket_command_parsing():
+    assert ga.parse_ticket_command("回复 12：先充值") == ga.TicketCommand("reply", 12, "先充值")
+    assert ga.parse_ticket_command("回复12 先充值\n再重建") == ga.TicketCommand("reply", 12, "先充值\n再重建")
+    for word, op in (("发送", "send"), ("不发", "drop"), ("撤回", "recall"), ("入库", "learn")):
+        assert ga.parse_ticket_command(f"{word} 3") == ga.TicketCommand(op, 3), word
+    ticket = "🙋 转人工工单 7\n群：测试群"
+    assert ga.parse_ticket_command("让他用国际站", ticket) == ga.TicketCommand("reply", 7, "让他用国际站", quoted=True)
+    assert ga.parse_ticket_command("短一点", "工单 7 的回答还没发（涉及…）").number == 7
+    assert ga.parse_ticket_command("好的", "小李：工单 7 已发到「测试群」").number == 7  # with an @: any message about it
+    for quoted in ("小李：工单 7 已发到「测试群」", "上次工单 7 我看过", "别的消息"):
+        assert ga.parse_ticket_command("好的", quoted, strict=True) is None, quoted  # without an @: only these two
+    assert ga.parse_ticket_command("让他用国际站", ticket, strict=True).number == 7
+    for text, quoted in (("回复 3", ""), ("先充值", ""), ("", ticket), ("通过 3", ""), ("重说 3", "")):
+        assert ga.parse_ticket_command(text, quoted) is None, (text, quoted)
+    for op in ("send", "drop", "recall"):
+        assert ga.parse_ticket_data(ga.ticket_data(op, 4, 2)) == ga.TicketCommand(op, 4, rev=2)
+    assert ga.parse_ticket_data(ga.ticket_data("unlearn", 9)) == ga.TicketCommand("unlearn", 9)
+    for bad in ("tk:redo:1:1", "tk:learn:1:1", "ga:approve:1", "tk:send:1x:1", "tk:send:1", "tk:forget:1",
+                "tk:unlearn:1:2"):
+        assert ga.parse_ticket_data(bad) is None, bad
+    assert ga.quoted_text({"message_type": 103, "msg_elements": [{"content": " a "}, {"content": "b"}, "x"]}) == "a b"
+    assert ga.quoted_text({"message_type": 0, "msg_elements": [{"content": "a"}]}) == ""
+
+
+def test_rewrite_parsing_and_prompt():
+    assert ga.parse_rewrite('<think>想</think>{"answer": true, "reply": "「你好，用国际站。」"}') == {"reply": "你好，用国际站。"}
+    assert ga.parse_rewrite('结果 {"answer": false, "why": "在讨论"}') == {"not_answer": "在讨论"}
+    assert ga.parse_rewrite(f'{{"answer": true, "reply": "key {KEY} <qqbot-at-everyone /> 好"}}') == {"reply": "key sk-***  好"}
+    for bad in ("没有 JSON", '{"answer": true, "reply": ""}', "[1]"):
+        with pytest.raises(ValueError):
+            ga.parse_rewrite(bad)
+    system, user = ga.rewrite_messages({"question": f"我的 {KEY} 报 401", "answer": "检查密钥。"}, "让他用国际站")
+    assert "不是答案" in system["content"] and "只用这句话里的内容" in system["content"]
+    assert "团队里的人回的话：让他用国际站" in user["content"] and KEY not in user["content"]
+
+
+def test_sensitive_replies_need_a_second_look():
+    assert ga.sensitive_reasons("先充值 100 元，明天到账") == ["金额或价格", "承诺或到账时间"]
+    assert ga.sensitive_reasons("已经给你退款了") == ["退款或补偿"]
+    assert ga.sensitive_reasons("加我微信") == ["联系方式"]
+    assert ga.sensitive_reasons("去 example.com 下载") == ["不是官方网址的链接"]
+    assert ga.sensitive_reasons("https://github.com/x/y") == ["不是官方网址的链接"]
+    for fine in (DRAFT, "看 https://docs.lmuai.ai/cn/docs/guide/faq", "改 settings.json 的 model 字段",
+                 "邮件发到 support@mail.lmuai.ai", "source ~/.zshrc 后重启"):
+        assert ga.sensitive_reasons(fine) == [], fine
+
+
+def test_ticket_is_numbered_saved_and_tells_how_to_answer():
+    with tmpdir() as t:
+        env = _ticket_env(t)
+        number, text = _open_ticket(env)
+        assert number == 1 and "引用这条工单回一句" in text and f"回复 {number} 内容" in text
+        assert ga.ADMIN_GROUP_AT_HINT not in text  # the text already says when to @ me
+        assert oct((env.pending_path.parent / ga.TICKETS_FILENAME).stat().st_mode & 0o777) == "0o600"
+        entry = env.make_adapter()._ga_tickets.get(number)  # survives a restart
+        assert entry["msg_id"] == "QMSG1" and entry["member_openid"] == MEMBER and entry["status"] == "open"
+
+
+def _confirm(env, *, operator=TEAM_A):
+    ok, no = _datas(env.group_keyboards[-1])
+    assert ok.startswith("kc:ok:") and no == ok.replace(":ok:", ":no:")
+    _admin_click(env, ok, operator=operator)
+
+
+def test_manager_quote_is_sent_straight_away_then_previewed(caplog):
+    with tmpdir() as t:
+        env = _ticket_env(t)
+        number, ticket = _open_ticket(env)
+        with caplog.at_level(logging.INFO):
+            _quote(env, "让他用国际站，重新建个 key", ticket)
+        assert "团队里的人回的话：让他用国际站，重新建个 key" in env.rewrites[0][1]["content"]
+        [(_, text, reply_to)] = _to_customers(env)
+        assert text.endswith(DRAFT) and reply_to == "QMSG1"  # quotes the question, @s the asker
+        entry = env.adapter._ga_tickets.get(number)
+        assert entry["status"] == "sent" and entry["sent_msg_id"] == "sent-2" and entry["sent_by"] == "小李"
+        receipt = [t for g, t, _ in env.group_sends if g == ADMIN and "已发到「测试群」" in t]
+        assert receipt and DRAFT in receipt[0] and receipt[0].startswith("小李：")
+        assert ga.ticket_data("recall", number, 1) in _datas(env.group_keyboards[-2])
+        assert env.kb.attempts == 0 and "尚未写入" in env.group_sends[-1][1]
+        with caplog.at_level(logging.INFO):
+            _confirm(env)
+        assert env.distilled[0]["draft"] == DRAFT
+        assert env.kb.pushed == [(LEARNED_QA["question"], LEARNED_QA["answer"], f"qq-bot工单 {number}")]
+        assert "已入库（知识 1）" in env.group_sends[-1][1]
+        assert _datas(env.group_keyboards[-1]) == [ga.ticket_data("unlearn", 1)]
+        assert "Ticket 1 reply (rev 1) sent" in caplog.text and "learned 1 (row 10269)" in caplog.text
+        assert "国际站" not in caplog.text and "地区不可用" not in caplog.text
+        _quote(env, "再补一句", ticket)  # sent once only
+        assert len(_to_customers(env)) == 1 and "已经由 小李 回复过了" in env.group_sends[-1][1]
+
+
+def test_quote_without_at_in_full_message_mode():
+    with tmpdir() as t:
+        env = _ticket_env(t)
+        number, ticket = _open_ticket(env)
+        _quote_full(env, "这个谁知道？", "小王：上次那个问题")  # quoting a colleague: chat, ignored
+        _quote_full(env, "好的", f"小李：工单 {number} 已发到「测试群」")  # quoting a receipt: chat
+        assert env.rewrites == [] and len(env.group_sends) == 1
+        _quote_full(env, "让他用国际站", ticket)
+        assert len(_to_customers(env)) == 1
+
+
+def test_discussion_is_not_sent():
+    with tmpdir() as t:
+        env = _ticket_env(t, rewrite={"not_answer": "像是在问同事"})
+        number, ticket = _open_ticket(env)
+        _quote(env, "这个我也不清楚，问下老王", ticket)
+        assert _to_customers(env) == [] and env.kb.pushed == []
+        assert "不像给客户的答案（像是在问同事），没发" in env.group_sends[-1][1]
+        assert env.adapter._ga_tickets.get(number)["status"] == "open"
+
+
+def test_sensitive_words_skip_the_answer_check_and_go_to_a_draft():
+    """12-16 local test: "跟他说已经退款 100 元" on a ticket about something else was judged "not an
+    answer" and dropped. Sensitive words go to a draft a person confirms, so no check is made."""
+    with tmpdir() as t:
+        env = _ticket_env(t, rewrite={"not_answer": "和提问无关"})
+        number, ticket = _open_ticket(env)
+        _quote(env, "跟他说已经退款 100 元", ticket)
+        assert "不用判断是不是答案" in env.rewrites[0][1]["content"]
+        assert _to_customers(env) == [] and "还没发（涉及退款或补偿、金额或价格）" in env.group_sends[-1][1]
+        assert "跟他说已经退款 100 元" in env.group_sends[-1][1]  # the model refused: the words as given
+        _admin_say(env, f"发送 {number}", role="admin")
+        assert len(_to_customers(env)) == 1
+
+
+def test_plain_members_do_not_answer_tickets():
+    with tmpdir() as t:
+        env = _ticket_env(t)
+        number, ticket = _open_ticket(env)
+        _quote_full(env, "这个谁知道？", ticket, member=TEAM_B, role="member", name="小王")  # quoting to talk: chat
+        assert env.rewrites == [] and len(env.group_sends) == 1
+        _quote(env, "让他用国际站", ticket, member=TEAM_B, role="member", name="小王")  # @ing the bot: told why not
+        assert env.rewrites == [] and _to_customers(env) == []
+        assert "回答工单、撤回和删知识只有负责人群的群主和管理员能用（你现在是普通成员）" in env.group_sends[-1][1]
+        _quote(env, "让他用国际站", ticket)
+        _admin_say(env, f"撤回 {number}", member=TEAM_B, role="member")
+        _admin_say(env, "删知识 1", member=TEAM_B, role="member")
+        _admin_say(env, ga.SELF_CHECK_COMMAND, member=TEAM_B, role="member")
+        _admin_click(env, ga.ticket_data("recall", number, 1), operator=TEAM_B)
+        assert env.kb.deleted == [] and env.adapter._ga_tickets.get(number)["status"] == "sent"
+        assert sum("只有负责人群的群主和管理员能用" in t for t in _admin_texts(env)) >= 3
+
+
+def test_drop_a_draft_and_redraft_by_quoting_it():
+    with tmpdir() as t:
+        env = _ticket_env(t, rewrite={"reply": "已经给你退款了。"})
+        number, ticket = _open_ticket(env)
+        _quote(env, "跟他说退款了", ticket)
+        draft = env.group_sends[-1][1]
+        assert "还没发（涉及退款或补偿）" in draft
+        assert _datas(env.group_keyboards[-1]) == [ga.ticket_data("send", number, 1), ga.ticket_data("drop", number, 1)]
+        _admin_say(env, f"不发 {number}", role="admin")
+        assert "草稿不发了" in env.group_sends[-1][1] and env.adapter._ga_tickets.get(number)["status"] == "open"
+        env.adapter._ga_rewrite = _fixed_rewrite(env, DRAFT)
+        _quote(env, "让他用国际站", draft)  # quoting the draft: a new answer
+        assert len(_to_customers(env)) == 1
+
+
+def _fixed_rewrite(env, reply):
+    async def rewrite(messages):
+        env.rewrites.append(messages)
+        return {"reply": reply}
+    return rewrite
+
+
+def test_click_without_a_known_role_asks_for_the_text_command():
+    with tmpdir() as t:
+        env = _ticket_env(t, roles={}, rewrite={"reply": "已经给你退款了。"})
+        api = env.adapter._api_request
+
+        async def api_request(method, path, body=None, timeout=None):
+            if "/members/" in path:
+                raise RuntimeError("QQ Bot API error [400] 应用无接口访问权限")
+            return await api(method, path, body, timeout)
+
+        env.adapter._api_request = api_request
+        number, ticket = _open_ticket(env)
+        _quote(env, "跟他说退款了", ticket)  # a draft
+        env.adapter._ga_roles.clear()
+        _admin_click(env, ga.ticket_data("send", number, 1), operator=TEAM_A)
+        assert _to_customers(env) == [] and any(f"请 @我 发：发送 {number}" in t for t in _admin_texts(env))
+        _admin_say(env, f"发送 {number}", role="admin")
+        assert len(_to_customers(env)) == 1
+
+
+def test_sensitive_replies_are_drafted_even_for_managers():
+    with tmpdir() as t:
+        env = _ticket_env(t, rewrite={"reply": "已经给你退款了，明天到账。"})
+        number, ticket = _open_ticket(env)
+        _quote(env, "跟他说退款了，明天到账", ticket)
+        assert _to_customers(env) == []
+        assert "还没发（涉及退款或补偿、承诺或到账时间）" in env.group_sends[-1][1]
+        _admin_say(env, f"发送 {number}", role="admin")
+        assert len(_to_customers(env)) == 1
+
+
+def test_recall_takes_the_learned_answer_out_too():
+    with tmpdir() as t:
+        env = _ticket_env(t)
+        number, ticket = _open_ticket(env)
+        _quote(env, "让他用国际站", ticket)
+        _confirm(env)
+        _admin_click(env, ga.ticket_data("recall", number, 1), operator=TEAM_A)
+        [url] = [c["url"] for c in env.http.calls if c.get("method") == "DELETE"]
+        assert url.endswith(f"/v2/groups/{GROUP}/messages/sent-2")
+        assert env.kb.deleted == ["10269"] and env.adapter._ga_learned.get(1) is None
+        texts = _admin_texts(env)
+        assert any("回答已撤回" in t and "知识 1 已从知识库删掉" in t for t in texts)
+        assert env.adapter._ga_tickets.get(number)["status"] == "recalled"
+
+
+def test_recall_too_late_says_to_correct_by_hand():
+    with tmpdir() as t:
+        env = _ticket_env(t)
+        number, ticket = _open_ticket(env)
+        _quote(env, "让他用国际站", ticket)
+        env.adapter._ga_tickets.update(number, sent_at=time.time() - ga.TICKET_RECALL_SECONDS - 5)
+        env.http.status_code = 403
+        _admin_say(env, f"撤回 {number}", role="admin")
+        assert "没撤回（已经超过 2 分钟）" in env.group_sends[-1][1] and "发一条更正" in env.group_sends[-1][1]
+        assert env.kb.deleted == [] and env.adapter._ga_tickets.get(number)["status"] == "sent"
+
+
+def test_learning_skips_personal_answers_and_retries_failures():
+    with tmpdir() as t:
+        env = _ticket_env(t, distilled={"skip": "只适用于这位用户"})
+        number, ticket = _open_ticket(env)
+        _quote(env, "让他用国际站", ticket)
+        assert env.kb.pushed == [] and "只适用于这位用户（只适用于这位用户），没入库" in env.group_sends[-1][1]
+    with tmpdir() as t:
+        env = _ticket_env(t, push_error=kb.KbError("HTTP 200, code=500 无权限"))
+        number, ticket = _open_ticket(env)
+        _quote(env, "让他用国际站", ticket)
+        _confirm(env)
+        assert _said(env, f"可以发「入库 {number}」重新确认")
+        env.kb.push_error = None
+        _admin_say(env, f"入库 {number}", role="admin")
+        assert env.kb.attempts == 1 and _datas(env.group_keyboards[-1])[0] == "kc:ok:1:1:1"
+        _confirm(env)
+        assert len(env.kb.pushed) == 1 and "已入库（知识 1）" in env.group_sends[-1][1]
+        _admin_say(env, f"入库 {number}", role="admin")
+        assert len(env.kb.pushed) == 1 and "已经入库了（知识 1）" in env.group_sends[-1][1]
+    with tmpdir() as t:
+        env = _ticket_env(t, kb_writer=False)  # no knowledge base: sent, nothing learned
+        number, ticket = _open_ticket(env)
+        _quote(env, "让他用国际站", ticket)
+        assert len(_to_customers(env)) == 1 and env.distilled == [] and "已发到「测试群」" in env.group_sends[-1][1]
+
+
+def test_forget_button_and_learned_list():
+    with tmpdir() as t:
+        env = _ticket_env(t)
+        _admin_say(env, ga.LEARNED_LIST_COMMAND, role="admin")
+        assert env.group_sends[-1][1] == "还没有通过工单写进知识库的内容。"
+        number, ticket = _open_ticket(env)
+        _quote(env, "让他用国际站", ticket)
+        _confirm(env)
+        _admin_say(env, ga.LEARNED_LIST_COMMAND, member=TEAM_B, role="member")  # listing is open
+        assert "国内站选不了 Claude 分组" in env.group_sends[-1][1]
+        _admin_click(env, ga.ticket_data("unlearn", 1), operator=TEAM_A)
+        assert env.kb.deleted == ["10269"] and any("知识 1 已从知识库删掉" in t for t in _admin_texts(env))
+        _admin_say(env, "删知识 1", role="admin")
+        assert env.group_sends[-1][1].startswith("没有编号 1 的知识")
+    with tmpdir() as t:
+        env = _ticket_env(t, row_id=None)  # written, but its id was not found
+        number, ticket = _open_ticket(env)
+        _quote(env, "让他用国际站", ticket)
+        _confirm(env)
+        assert _said(env, "待核对") and _said(env, "到 LMU 后台按来源")
+        assert env.adapter._ga_candidates.get(1)["state"] == "unverified"
+        _admin_say(env, "删知识 1", role="admin")
+        assert env.kb.deleted == [] and f"来源是「qq-bot工单 {number}」" in env.group_sends[-1][1]
+
+
+def test_tickets_older_than_an_hour_are_left_to_the_team():
+    with tmpdir() as t:
+        env = _ticket_env(t)
+        number, ticket = _open_ticket(env, asked_ago=ga.TICKET_REPLY_SECONDS - 60)
+        env.adapter._ga_tickets.update(number, asked_at=time.time() - ga.TICKET_REPLY_SECONDS - 10)
+        _quote(env, "让他用国际站", ticket)
+        assert env.rewrites == [] and "已经超过 1 小时" in env.group_sends[-1][1]
+        assert "请直接到「测试群」回复 小红" in env.group_sends[-1][1]
+
+
+def test_rewrite_and_send_failures_are_reported_not_sent():
+    with tmpdir() as t:
+        env = _ticket_env(t, rewrite=asyncio.TimeoutError())
+        number, ticket = _open_ticket(env)
+        _quote(env, "让他用国际站", ticket)
+        assert env.group_sends[-1][1].startswith(ga.TICKET_REWRITE_FAILED)
+        assert env.adapter._ga_tickets.get(number)["status"] == "open"
+    with tmpdir() as t:
+        env = _ticket_env(t)
+        number, ticket = _open_ticket(env)
+        send_group = env.adapter._send_group_text
+
+        async def failing(group_openid, content, reply_to=None, keyboard=None):
+            if group_openid == GROUP:
+                raise RuntimeError("QQ Bot API error [400] 被动回复超时")
+            return await send_group(group_openid, content, reply_to, keyboard)
+
+        env.adapter._send_group_text = failing
+        _quote(env, "让他用国际站", ticket)
+        assert "没发出去" in env.group_sends[-1][1] and "请直接到「测试群」回复 小红" in env.group_sends[-1][1]
+        assert env.adapter._ga_tickets.get(number)["status"] != "sent" and env.kb.pushed == []
+
+
+def test_owner_answers_tickets_in_a_private_chat_without_an_admin_group():
+    with tmpdir() as t:
+        env = _ticket_env(t, admin=False)
+        number, text = _open_ticket(env)
+        assert env.c2c[-1][0] == OWNER
+        env.c2c_message(f"回复 {number} 让他用国际站")
+        [(_, sent, reply_to)] = _to_customers(env)
+        assert sent.endswith(DRAFT) and reply_to == "QMSG1" and env.ingested == []
+        assert "尚未写入" in env.c2c[-1][1] and env.kb.attempts == 0
+        ok, _ = _datas(env.keyboards[-1].to_dict())
+        _click(env, ok, operator=MEMBER)
+        assert env.kb.attempts == 0 and env.acks[-1][1] == 4
+        _click(env, ok)
+        assert any("已发到「测试群」" in t for _, t, _ in env.c2c) and "已入库（知识 1）" in env.c2c[-1][1]
+        env.c2c_message(ga.LEARNED_LIST_COMMAND)
+        assert "国内站选不了 Claude 分组" in env.c2c[-1][1]
+        env.c2c_message("删知识 1")
+        assert env.kb.deleted == ["10269"]
+        env.c2c_message(f"回复 {number} 再说一遍", user=MEMBER)  # not the owner: an ordinary message
+        assert len(env.rewrites) == 1
+
+
+def test_weekly_digest_goes_out_once_on_monday():
+    monday_1030 = 1797820200  # 2026-12-21 10:30 Beijing (Monday)
+    assert ga.digest_week(monday_1030) == "2026-12-21"
+    assert ga.digest_week(monday_1030 - 3600) is None  # 09:30
+    assert ga.digest_week(monday_1030 + 2 * 86400) == "2026-12-21"  # Wednesday: still that week
+    start, end = ga.digest_window("2026-12-21")
+    assert end - start == 7 * 86400 and end == monday_1030 - 1800
+    with tmpdir() as t:
+        env = _ticket_env(t)
+        env.adapter._ga_learned.add("上周的问题", "上周的回答", "1", 1, "小李", start + 3600)
+        env.adapter._ga_learned.add("这周的问题", "这周的回答", "2", 2, "小李", end + 60)
+        asyncio.run(env.adapter._ga_digest_tick(monday_1030 - 3600))  # too early
+        assert env.group_sends == []
+        asyncio.run(env.adapter._ga_digest_tick(monday_1030))
+        [(to, text, _)] = env.group_sends
+        assert to == ADMIN and "上周写进知识库的内容（1 条）" in text and "上周的问题" in text and "这周的" not in text
+        asyncio.run(env.adapter._ga_digest_tick(monday_1030 + 600))  # once a week, also after a restart
+        asyncio.run(env.make_adapter()._ga_digest_tick(monday_1030 + 600))
+        assert len(env.group_sends) == 1
+
+
+def test_guide_only_in_the_admin_group():
+    with tmpdir() as t:
+        env = _admin_env(t)
+        for word in ga.GUIDE_COMMANDS:
+            msg_id = _admin_say(env, word, member=TEAM_B, role="member")  # every member may read it
+            assert env.group_sends[-1] == (ADMIN, ga.ADMIN_GROUP_GUIDE, msg_id)
+        assert ga.ADMIN_GROUP_AT_HINT not in env.group_sends[-1][1]  # the guide already says to @ me
+        for needed in ("引用这条工单回一句", "撤回 N", "删知识 N", "通过 N / 拒绝 N", "踢出 N",
+                       ga.LEARNED_LIST_COMMAND, "公告全体 正文", ga.SPAM_STATS_COMMAND, ga.SELF_CHECK_COMMAND, "1 小时"):
+            assert needed in ga.ADMIN_GROUP_GUIDE, needed
+        assert "发「使用说明」" in ga.ADMIN_GROUP_HELP and "设为客服" not in ga.ADMIN_GROUP_GUIDE
+        env.c2c_message("使用说明")  # the owner's DM: not a command, the agent answers it
+        assert env.c2c == [] and env.ingested[-1][1] == "使用说明"
+
+
+def test_distilled_answer_parsing_masks_private_details():
+    text = '<think>想</think>结果：{"question": "401 怎么办", "answer": "订单 sub2_20261201aB3kX9mQ 先看余额 ' + KEY + '"}'
+    qa = ga.parse_distilled(text, "sub2_")
+    assert qa == {"question": "401 怎么办", "answer": "订单 （订单号） 先看余额 sk-***", "scope": ""}
+    assert ga.parse_distilled('{"skip": "只适用于他"}') == {"skip": "只适用于他"}
+    assert ga.parse_distilled('{"question": "怎么办？", "answer": "先充值，再重建。"}')["question"] == "怎么办？"
+    for bad in ("没有 JSON", '{"question": "", "answer": "a"}', "[1, 2]"):
+        with pytest.raises(ValueError):
+            ga.parse_distilled(bad)
+    system, user = ga.distill_messages({"question": "401 怎么办", "draft": "先充值"})
+    assert "只适用于这个用户" in system["content"] and "前提条件" in system["content"]
+    assert "团队给的回答：先充值" in user["content"]
+
+
+def test_escalation_reply_only_claims_success_when_the_ticket_got_through():
+    with tmpdir() as t:
+        env = _admin_env(t)
+        send_group, send_c2c = env.adapter._send_group_text, env.adapter._send_c2c_text
+
+        async def down(*args, **kwargs):
+            raise RuntimeError("QQ Bot API error [500]")
+
+        env.adapter._send_group_text, env.adapter._send_c2c_text = down, down
+        qa = env.adapter._ga_support.add(GROUP, MEMBER, "小红", "怎么开通", "先注册", time.time(), msg_id="Q1")
+        d = {"id": f"itx-{time.monotonic_ns()}", "chat_type": 1, "group_openid": GROUP, "group_member_openid": MEMBER,
+             "data": {"type": 11, "resolved": {"button_data": ga.feedback_data("human", qa), "button_id": "x"}}}
+        d["_ga_event_id"] = f"INTERACTION_CREATE:{d['id']}"
+        asyncio.run(env.adapter._on_interaction(d))
+        [(_, body)] = env.posts
+        assert body["markdown"]["content"].startswith(ga.ESCALATE_FAILED_REPLY)
+
+
+# ── #86 review: versions, concurrency, numbering, roles, uncertain writes ──
+
+def _said(env, words):
+    return any(words in x for x in _admin_texts(env))
+
+
+def _click_coro(env, data, *, operator=TEAM_A):
+    d = {"id": f"itx-{time.monotonic_ns()}", "chat_type": 1, "group_openid": ADMIN, "group_member_openid": operator,
+         "data": {"type": 11, "resolved": {"button_data": data, "button_id": "x"}}}
+    d["_ga_event_id"] = f"INTERACTION_CREATE:{d['id']}"
+    return env.adapter._on_interaction(d)
+
+
+def _quote_coro(env, content, quoted, *, member=TEAM_A, role="admin"):
+    msg_id = f"gmsg-{time.monotonic_ns()}"
+    d = {"id": msg_id, "group_openid": ADMIN, "message_type": 103, "msg_elements": [{"content": quoted}]}
+    author = {"member_openid": member, "member_nickname": "小李", "member_role": role}
+    return env.adapter._handle_group_message(d, msg_id, content, author, "")
+
+
+async def _until(check, rounds=200):
+    for _ in range(rounds):
+        if check():
+            return
+        await asyncio.sleep(0)
+    raise AssertionError("condition never came true")
+
+
+def test_a_button_of_an_older_draft_does_nothing():
+    with tmpdir() as t:
+        env = _ticket_env(t)
+        number, ticket = _open_ticket(env)
+        env.adapter._ga_rewrite = _fixed_rewrite(env, "已经给你退款了。")
+        _quote(env, "跟他说退款了", ticket)
+        first = env.group_sends[-1][1]
+        env.adapter._ga_rewrite = _fixed_rewrite(env, "退款 100 元已经原路退回。")
+        _quote(env, "改成说退了 100 元", first)  # a second draft: rev 2
+        assert _datas(env.group_keyboards[-1]) == [ga.ticket_data("send", number, 2), ga.ticket_data("drop", number, 2)]
+        _admin_click(env, ga.ticket_data("send", number, 1))  # the first draft's button
+        assert _to_customers(env) == [] and _said(env, ga.format_stale_button(number))
+        _admin_click(env, ga.ticket_data("drop", number, 1))
+        assert env.adapter._ga_tickets.get(number)["status"] == "drafted"  # the new draft is still there
+        _admin_click(env, ga.ticket_data("send", number, 2))
+        [(_, text, _)] = _to_customers(env)
+        assert "退款 100 元已经原路退回" in text and env.adapter._ga_tickets.get(number)["sent_rev"] == 2
+        _admin_click(env, ga.ticket_data("recall", number, 1))  # no reply of rev 1 was ever sent
+        assert env.adapter._ga_tickets.get(number)["status"] == "sent"
+
+
+def test_drop_while_sending_waits_and_then_says_it_was_sent():
+    with tmpdir() as t:
+        env = _ticket_env(t)
+        number, ticket = _open_ticket(env)
+        env.adapter._ga_rewrite = _fixed_rewrite(env, "已经给你退款了。")
+        _quote(env, "跟他说退款了", ticket)
+        gate, sending = asyncio.Event(), []
+        send_group = env.adapter._send_group_text
+
+        async def slow_send(group_openid, content, reply_to=None, keyboard=None):
+            if group_openid == GROUP:
+                sending.append(content)
+                await gate.wait()
+            return await send_group(group_openid, content, reply_to=reply_to, keyboard=keyboard)
+
+        env.adapter._send_group_text = slow_send
+
+        async def run():
+            send = asyncio.create_task(_click_coro(env, ga.ticket_data("send", number, 1)))
+            await _until(lambda: sending)
+            drop = asyncio.create_task(_click_coro(env, ga.ticket_data("drop", number, 1)))
+            for _ in range(20):
+                await asyncio.sleep(0)
+            assert not drop.done()  # waits for the send instead of "cancelling" it
+            gate.set()
+            await asyncio.gather(send, drop)
+
+        asyncio.run(asyncio.wait_for(run(), 5))  # a broken lock must fail, not hang
+        assert len(_to_customers(env)) == 1 and env.adapter._ga_tickets.get(number)["status"] == "sent"
+        texts = _admin_texts(env)
+        assert not any("草稿不发了" in x for x in texts) and _said(env, ga.format_stale_button(number))
+
+
+def test_recall_while_learning_takes_the_new_row_out_again():
+    with tmpdir() as t:
+        env = _ticket_env(t)
+        number, ticket = _open_ticket(env)
+        gate, writing = asyncio.Event(), []
+        push = env.kb.push_qa
+
+        async def slow_push(question, answer, source):
+            writing.append(source)
+            await gate.wait()
+            return await push(question, answer, source)
+
+        env.kb.push_qa = slow_push
+
+        async def run():
+            await _quote_coro(env, "让他用国际站", ticket)
+            assert env.kb.attempts == 0
+            reply = asyncio.create_task(_click_coro(env, _datas(env.group_keyboards[-1])[0]))
+            await _until(lambda: writing)  # sent, and now being written
+            await asyncio.wait_for(_click_coro(env, ga.ticket_data("recall", number, 1)), 1)  # does not wait
+            assert env.adapter._ga_tickets.get(number)["status"] == "recalled"
+            assert _said(env, "写完会马上删掉")
+            gate.set()
+            await reply
+
+        asyncio.run(asyncio.wait_for(run(), 5))  # a broken lock must fail, not hang
+        assert env.kb.pushed and env.kb.deleted == ["10269"]
+        assert env.adapter._ga_learned.recent() == [] and _said(env, "刚写进知识库的那条也删掉了")
+        assert env.adapter._ga_tickets.get(number)["learn_status"] == "undone"
+
+
+def test_manual_learn_while_learning_and_after_writes_once():
+    with tmpdir() as t:
+        env = _ticket_env(t)
+        number, ticket = _open_ticket(env)
+        gate, writing = asyncio.Event(), []
+        push = env.kb.push_qa
+
+        async def slow_push(question, answer, source):
+            writing.append(source)
+            await gate.wait()
+            return await push(question, answer, source)
+
+        env.kb.push_qa = slow_push
+
+        async def run():
+            await _quote_coro(env, "让他用国际站", ticket)
+            assert env.kb.attempts == 0
+            reply = asyncio.create_task(_click_coro(env, _datas(env.group_keyboards[-1])[0]))
+            await _until(lambda: writing)
+            msg_id = "gmsg-retry"
+            await env.adapter._handle_group_message({"id": msg_id, "group_openid": ADMIN}, msg_id, f"入库 {number}",
+                                                    {"member_openid": TEAM_A, "member_role": "admin"}, "")
+            assert _said(env, "候选 1 正在处理")
+            gate.set()
+            await reply
+
+        asyncio.run(asyncio.wait_for(run(), 5))  # a broken lock must fail, not hang
+        _admin_say(env, f"入库 {number}", role="admin")
+        assert len(env.kb.pushed) == 1 and "已经入库了（知识 1）" in env.group_sends[-1][1]
+
+
+def test_unlearn_buttons_and_commands_use_the_learned_number():
+    with tmpdir() as t:
+        env = _ticket_env(t)
+        first, ticket_1 = _open_ticket(env, msg_id="Q1")
+        async def skip(entry):
+            return {"skip": "只适用于这位用户"}
+
+        env.adapter._ga_distill = skip
+        _quote(env, "让他用国际站", ticket_1)
+        second, ticket_2 = _open_ticket(env, msg_id="Q2")
+
+        async def distill(entry):
+            return dict(LEARNED_QA)
+
+        env.adapter._ga_distill = distill
+        _quote(env, "让他用国际站", ticket_2)
+        _confirm(env)
+        assert (first, second) == (1, 2) and env.adapter._ga_tickets.get(2)["learned_number"] == 1
+        notice = next(x for x in _admin_texts(env) if "工单 2 的回答已入库" in x)
+        assert "工单 2 的回答已入库（知识 1）" in notice and _datas(env.group_keyboards[-1]) == [ga.ticket_data("unlearn", 1)]
+        rewrites = len(env.rewrites)
+        _quote(env, "删知识 1", notice)  # quoting the notice (it names ticket 2): still the command
+        assert env.kb.deleted == ["10269"] and len(env.rewrites) == rewrites and len(_to_customers(env)) == 2
+        assert ga.format_click_role_unknown(ga.TicketCommand("unlearn", 1)).endswith("删知识 1")
+
+
+def test_quoted_unlearn_in_the_owner_dm_is_the_command_too():
+    with tmpdir() as t:
+        env = _ticket_env(t, admin=False)
+        number, ticket = _open_ticket(env)
+        d = {"id": "dm1", "message_type": 103, "msg_elements": [{"content": ticket}]}
+        asyncio.run(env.adapter._handle_c2c_message(d, "dm1", "让他用国际站", {"user_openid": OWNER}, ""))
+        _click(env, _datas(env.keyboards[-1].to_dict())[0])
+        notice = env.c2c[-1][1]
+        assert "已入库（知识 1）" in notice
+        d = {"id": "dm2", "message_type": 103, "msg_elements": [{"content": notice}]}
+        asyncio.run(env.adapter._handle_c2c_message(d, "dm2", "删知识 1", {"user_openid": OWNER}, ""))
+        assert env.kb.deleted == ["10269"] and "知识 1 已从知识库删掉" in env.c2c[-1][1]
+
+
+def test_commands_check_the_role_now_not_a_remembered_one():
+    with tmpdir() as t:
+        env = _ticket_env(t, roles={})
+        api = env.adapter._api_request
+
+        async def api_request(method, path, body=None, timeout=None):
+            if "/members/" in path:
+                raise RuntimeError("QQ Bot API error [400] 应用无接口访问权限")
+            return await api(method, path, body, timeout)
+
+        env.adapter._api_request = api_request
+        _admin_say(env, "群统计", role="admin")  # remembered as admin for ticket buttons
+        _admin_say(env, "公告 测试")  # no member_role on this message, none from the API
+        assert "公告只有负责人群的群主和管理员能用" in env.group_sends[-1][1]
+        _admin_say(env, "移出黑名单 1")
+        assert "移出黑名单只有负责人群的群主和管理员能用" in env.group_sends[-1][1]
+        number, ticket = _open_ticket(env)
+        env.adapter._ga_rewrite = _fixed_rewrite(env, "已经给你退款了。")
+        _quote(env, "跟他说退款了", ticket)
+        _admin_click(env, ga.ticket_data("send", number, 1))  # a click carries no role: the remembered one stands
+        assert len(_to_customers(env)) == 1
+
+
+def test_links_that_are_not_clearly_official_need_a_look():
+    for text in ("打开 http://1.2.3.4:8080/x", "地址 10.0.0.8", "https://lmuai.ai.evil.example/x", "ftp://files.example/a",
+                 "www.example.top", "https://[2001:db8::1]/x", "https://例子.测试/x", "https://api.lmuai.com.cn/v1",
+                 "ｈｔｔｐｓ：／／evil.example"):
+        assert "不是官方网址的链接" in ga.sensitive_reasons(text), text
+    for text in ("用 https://api.lmuai.ai/v1", "看 docs.lmuai.com", "https://api.lmuai.com:443/v1", "改 settings.json",
+                 "Base URL 不要带 /v1"):
+        assert "不是官方网址的链接" not in ga.sensitive_reasons(text), text
+
+
+def test_an_unconfirmed_write_counts_as_written_and_is_not_offered_again():
+    with tmpdir() as t:
+        env = _ticket_env(t, push_error=kb.KbWriteUnknown("pushData: no answer (ReadTimeout)"))
+        number, ticket = _open_ticket(env)
+        _quote(env, "让他用国际站", ticket)
+        _confirm(env)
+        notice = _admin_texts(env)[-1]
+        assert "不确定写进去没有（记为知识 1，待核对）" in notice and f"不要再发「入库 {number}」" in notice
+        assert env.adapter._ga_tickets.get(number)["learn_status"] == "unverified"
+        _admin_say(env, f"入库 {number}", role="admin")
+        assert "待核对" in env.group_sends[-1][1]
+        _admin_click(env, "kc:ok:1:1:1")
+        assert env.kb.attempts == 1
+    with tmpdir() as t:
+        env = _ticket_env(t, push_error=kb.KbError("pushData inserted nothing"))  # surely not written: retry offered
+        number, ticket = _open_ticket(env)
+        _quote(env, "让他用国际站", ticket)
+        _confirm(env)
+        assert _said(env, f"可以发「入库 {number}」重新确认") and env.adapter._ga_learned.recent() == []
+
+
+def test_a_digest_that_did_not_go_out_is_tried_again():
+    monday_1030 = 1797820200
+    start, _ = ga.digest_window("2026-12-21")
+    with tmpdir() as t:
+        env = _ticket_env(t)
+        env.adapter._ga_learned.add("上周的问题", "上周的回答", "1", 1, "小李", start + 3600)
+        sent = []
+
+        async def notify(text, keyboard=None, *, what):
+            sent.append(text)
+            return len(sent) > 1  # the first attempt reaches nobody
+
+        env.adapter._ga_notify = notify
+        asyncio.run(env.adapter._ga_digest_tick(monday_1030))
+        assert env.adapter._ga_digest.last() == ""
+        asyncio.run(env.adapter._ga_digest_tick(monday_1030 + 60))
+        asyncio.run(env.adapter._ga_digest_tick(monday_1030 + 120))
+        assert len(sent) == 2 and env.adapter._ga_digest.last() == "2026-12-21"
