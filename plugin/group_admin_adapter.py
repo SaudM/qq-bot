@@ -1982,7 +1982,7 @@ class GroupAdminQQAdapter(QQAdapter):
             return
         problems = self._ga_candidate_privacy(entry, qa)
         if problems:  # #99: never stored, shown or written; the log names the kinds, never the text
-            self._ga_tickets.update(number, learn_status="unsafe")
+            self._ga_tickets.update(number, learn_status="unsafe", learn_rev=rev)
             logger.info("Ticket %d not written into the knowledge base: unsafe (%s)", number, ",".join(problems))
             await respond(ga.format_candidate_unsafe(number, problems))
             return
@@ -2043,6 +2043,8 @@ class GroupAdminQQAdapter(QQAdapter):
                 ticket=ticket, state="unverified", learned=entry.get("learned_number"))))
         elif entry.get("learn_status") == "deleted" and entry.get("learn_rev") == rev:
             await respond(f"工单 {ticket} 这一版的知识已删除，不会再写入。")
+        elif entry.get("learn_status") == "unsafe" and entry.get("learn_rev") == rev:
+            await respond(ga.format_candidate_already(number, dict(ticket=ticket, state="unsafe")))
         elif not still_sent and row and row["state"] not in ("pending", "failed"):
             await respond(ga.format_candidate_already(number, row, manual=True))
         elif not still_sent and entry.get("status") == "recalled":
@@ -2094,7 +2096,7 @@ class GroupAdminQQAdapter(QQAdapter):
             if role not in ga.ADMIN_GROUP_MANAGER_ROLES:
                 logger.info("Candidate button click refused: role=%s operator=%s", role or "unknown", operator[:8])
                 await respond(ga.format_manager_only("处理入库候选", role) if role else
-                              ga.CANDIDATE_UNKNOWN_ROLE.format(command.ticket))
+                              ga.CANDIDATE_UNKNOWN_ROLE.format(command.number))
                 return
             actor = await self._ga_actor(group, operator)
         await self._ga_candidate_decide(command.op, command.number, (command.ticket, command.rev), session, actor,
@@ -2153,7 +2155,7 @@ class GroupAdminQQAdapter(QQAdapter):
         problems = self._ga_candidate_privacy(self._ga_tickets.get(ticket) or {}, row)
         if problems:  # a candidate saved before #99, or one the rules have since learned to catch
             store.update(number, state="unsafe")
-            self._ga_tickets.update(ticket, learn_status="unsafe")
+            self._ga_tickets.update(ticket, learn_status="unsafe", learn_rev=rev)
             logger.warning("Candidate %d not written: unsafe (%s)", number, ",".join(problems))
             return ga.format_candidate_unsafe(ticket, problems), None
         try:
