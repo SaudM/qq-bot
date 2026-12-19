@@ -174,8 +174,12 @@ def test_lookup_failure_before_confirm_fails_cleanly(tmp_path):
 
 def test_lookup_failure_at_preview_still_previews_as_new(tmp_path):
     env = _env(tmp_path, find_error=kb.KbError("fake"))
-    card = _card(env)
+    card = _card(env, rows=())
     assert "修改知识库已有条目" not in card and "没查到知识库里是否已有同样的问题" in card
+    _confirm(env)  # still failing at confirm: never added blindly, can be confirmed again
+    assert env.kb.attempts == 0 and env.adapter._ga_candidates.get(1)["state"] == "failed"
+    env.kb.find_error = None
+    _admin_say(env, "入库 1", role="admin")
     _confirm(env)
     assert len(env.kb.pushed) == 1 and env.kb.updated == []
 
@@ -195,9 +199,9 @@ def test_write_dropped_by_lmu_is_reported_as_skipped(tmp_path):
     _card(env, rows=())
     _confirm(env)
     assert env.adapter._ga_candidates.get(1)["state"] == "skipped"
-    assert env.adapter._ga_learned.recent() == [] and _said(env, "LMU 认为知识库里已经有差不多的问答")
+    assert env.adapter._ga_learned.recent() == [] and _said(env, "LMU 收下后没有留下这条")
     _admin_say(env, "入库 1", role="admin")
-    assert env.kb.attempts == 1 and _said(env, "没有收这条")
+    assert env.kb.attempts == 1 and _said(env, "没有留下这条")
 
 
 def _lmu(monkeypatch, searches, queue):
@@ -262,3 +266,68 @@ def test_persona_rule_puts_the_team_first():
     candidates = [persona, pathlib.Path("/opt/lingmou-qqbot/templates/config.yaml")]
     text = next(p.read_text(encoding="utf-8") for p in candidates if p.is_file())
     assert "团队确认过的回答" in text and "以团队确认过的回答为准" in text
+
+
+# ── Review follow-ups ──
+
+def test_two_replacements_then_undo_the_first_keeps_the_second(tmp_path):
+    env = _env(tmp_path)
+    _card(env)
+    _confirm(env)  # ticket 1 replaces 1074 (learned 1)
+    _, ticket = _open_ticket(env, msg_id="Q2")
+    env.adapter._ga_rewrite = None
+    from test_group_admin import _fixed_rewrite
+    env.adapter._ga_rewrite = _fixed_rewrite(env, "第二版答案。")
+    env.adapter._ga_distill = _distill_to(env, "第二版答案。")
+    _quote(env, "第二版答案", ticket)
+    assert "原来的答：" in [t for t in _admin_texts(env) if "待确认入库" in t][-1]
+    _confirm(env)  # ticket 2 replaces it again (learned 2)
+    assert env.kb.rows["1074"]["answer"] == "第二版答案。"
+    assert env.adapter._ga_learned.get(2)["replaced"]["answer"] == "旧的文档答案。"  # the docs, not ticket 1
+    _admin_say(env, "删知识 1", role="admin")
+    assert env.kb.rows["1074"]["answer"] == "第二版答案。" and _said(env, "没有改回去")
+    _admin_say(env, "删知识 2", role="admin")
+    assert env.kb.rows["1074"]["answer"] == "旧的文档答案。"
+
+
+def _distill_to(env, answer):
+    async def distill(entry):
+        env.distilled.append(dict(entry))
+        return {"question": OLD["question"], "answer": answer, "scope": ""}
+    return distill
+
+
+def test_confirm_looks_again_when_the_preview_lookup_failed(tmp_path):
+    env = _env(tmp_path, find_error=kb.KbError("fake"))
+    _card(env)
+    env.kb.find_error = None
+    _confirm(env)
+    assert env.kb.pushed == [] and env.kb.updated[0][0] == "1074"
+    assert env.adapter._ga_learned.get(1)["replaced"]["answer"] == "旧的文档答案。"
+
+
+def test_candidate_from_before_102_is_replaced_not_added(tmp_path):
+    env = _env(tmp_path)
+    env.kb.rows = {}
+    _, ticket = _open_ticket(env)
+    _quote(env, "让他用国际站", ticket)
+    store = env.adapter._ga_candidates
+    rows = store._load()[store.KEY]
+    rows["1"].pop("replaces", None)  # as saved by the previous version
+    store._save()
+    env.kb.rows = {"1074": dict(OLD)}
+    _confirm(env)
+    assert env.kb.pushed == [] and env.kb.updated[0][0] == "1074"
+
+
+def test_recall_after_another_replacement_leaves_the_row(tmp_path):
+    env = _env(tmp_path)
+    _card(env)
+    _confirm(env)
+    env.kb.rows["1074"]["answer"] = "后来别人改的。"
+    _admin_click(env, "tk:recall:1:1")
+    assert env.kb.rows["1074"]["answer"] == "后来别人改的。"
+
+
+def test_skipped_message_names_other_causes(tmp_path):
+    assert "余额不足" in ga.format_learn_skipped_by_lmu(3) and "qq-bot工单 3" in ga.format_learn_skipped_by_lmu(3)

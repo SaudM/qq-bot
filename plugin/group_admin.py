@@ -2279,8 +2279,9 @@ def format_learned_replaced(number: int, learned: int, qa: dict) -> str:
 
 def format_learn_skipped_by_lmu(number: int) -> str:
     """#102: pushData took it, LMU dropped it as a near duplicate (its queue is empty, the row is not there)."""
-    return (f"工单 {number} 的回答没写进知识库：LMU 认为知识库里已经有差不多的问答，没有收这条。"
-            f"如果是要改那条，请到 LMU 后台直接改；也可以换个问法改稿重发。")
+    return (f"工单 {number} 的回答没写进知识库：LMU 收下后没有留下这条。多半是知识库里已经有差不多的问答"
+            f"（被当成重复），也可能是 LMU 生成向量失败或余额不足。请到 LMU 后台按来源「qq-bot工单 {number}」"
+            f"确认，要改原来那条就在后台直接改。")
 
 
 def format_learn_skipped_by_model(number: int, reason: str) -> str:

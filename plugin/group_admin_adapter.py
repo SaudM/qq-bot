@@ -2181,7 +2181,7 @@ class GroupAdminQQAdapter(QQAdapter):
         except kb.KbWriteUnknown:
             row_id = None
         except kb.KbWriteSkipped:
-            logger.warning("Candidate %d not kept by LMU: dropped as a duplicate", number)
+            logger.warning("Candidate %d not kept by LMU (duplicate, or its embedding failed)", number)
             store.update(number, state="skipped")
             self._ga_tickets.update(ticket, learn_status="skipped", learn_rev=rev)
             return ga.format_learn_skipped_by_lmu(ticket), None
@@ -2193,7 +2193,7 @@ class GroupAdminQQAdapter(QQAdapter):
             store.update(number, state="failed")
             return ga.format_candidate_already(number, row), None
         if not self._ga_still_sent(ticket, rev):
-            removed, text = await self._ga_undo_write(ticket, rev, row_id, replaced)
+            removed, text = await self._ga_undo_write(ticket, rev, row_id, replaced, row["answer"])
             store.update(number, state="withdrawn" if removed else "unverified", row_id=row_id or "")
             if not removed:  # #99: the ticket remembers it too, should the candidate be trimmed
                 self._ga_tickets.update(ticket, learn_status="unverified", learn_rev=rev)
@@ -2216,31 +2216,55 @@ class GroupAdminQQAdapter(QQAdapter):
         is written as a new row). Raises KbError when LMU cannot say (the write then fails cleanly)."""
         planned = row.get("replaces")
         if not isinstance(planned, dict) or not planned.get("id"):
-            return None
+            # no row seen at preview (lookup failed, or a candidate from before #102): look once more, or
+            # pushData may fold this into an existing row that 删知识 would then delete
+            same = await self._kb.find_same(row["question"])
+            if not same:
+                return None
+            planned = {k: same.get(k) or "" for k in ("id", "question", "answer", "source")}
         current = await self._kb.get_row(planned["id"])
         if current is None or kb._lmu_text(current["question"]) != kb._lmu_text(planned.get("question")):
             logger.info("Row %s changed since the preview; writing as a new row", planned["id"])
             return None
+        return self._ga_original_of(current)
+
+    def _ga_original_of(self, current: dict) -> dict:
+        """What 删知识 should restore when *current* is overwritten: if *current* is itself one of our
+        replacements, the content it replaced (so undoing any of them never brings back an answer
+        the team already replaced); otherwise *current* as it is."""
+        for _, entry in self._ga_learned.recent(ga.LEARNED_MAX_ENTRIES):
+            replaced = entry.get("replaced")
+            if (isinstance(replaced, dict) and str(entry.get("row_id")) == str(current["id"])
+                    and kb._lmu_text(entry.get("answer")) == kb._lmu_text(current["answer"])):
+                return dict(replaced, id=current["id"])
         return current
 
-    async def _ga_remove_row(self, row_id: str, replaced: Optional[dict]) -> None:
-        """Take a learned row out again: a replaced row gets its old content back, a new one is deleted."""
-        if replaced:
-            await self._kb.update_row(row_id, replaced["question"], replaced["answer"], replaced.get("source") or "")
-        else:
+    async def _ga_remove_row(self, row_id: str, replaced: Optional[dict], answer: str = "") -> bool:
+        """Take a learned row out again: a replaced row gets its old content back, a new one is
+        deleted. A replaced row that no longer holds *answer* (a later ticket replaced it again) is
+        left as it is: False. Raises KbError when LMU refuses or cannot say."""
+        if not replaced:
             await self._kb.delete_row(row_id)
+            return True
+        current = await self._kb.get_row(row_id)
+        if current is None or kb._lmu_text(current["answer"]) != kb._lmu_text(answer):
+            logger.info("Row %s no longer holds this answer; not restored", row_id)
+            return False
+        await self._kb.update_row(row_id, replaced["question"], replaced["answer"], replaced.get("source") or "")
+        return True
 
     def _ga_still_sent(self, number: int, rev: int) -> bool:
         entry = self._ga_tickets.get(number) or {}
         return entry.get("status") == "sent" and int(entry.get("sent_rev") or 0) == rev
 
     async def _ga_undo_write(self, number: int, rev: int, row_id: Optional[str],
-                             replaced: Optional[dict] = None) -> tuple:
+                             replaced: Optional[dict] = None, answer: str = "") -> tuple:
         """Compensate only the interrupted write. A newer reply may already have its own row. A row
         that was changed in place (#102) gets its old content back."""
         if row_id:
             try:
-                await self._ga_remove_row(row_id, replaced)
+                if not await self._ga_remove_row(row_id, replaced, answer):
+                    raise kb.KbError("row replaced again since")
             except Exception as exc:
                 logger.warning("Ticket %d: could not delete recalled row (%s)", number, type(exc).__name__)
             else:
@@ -2264,7 +2288,7 @@ class GroupAdminQQAdapter(QQAdapter):
             return f"知识 {learned} 写入时没查到它在知识库里的编号，请到 LMU 后台删（来源是「{kb.LEARNED_SOURCE_PREFIX} {entry.get('ticket')}」）。"
         replaced = entry.get("replaced") if isinstance(entry.get("replaced"), dict) else None
         try:
-            await self._ga_remove_row(entry["row_id"], replaced)
+            restored = await self._ga_remove_row(entry["row_id"], replaced, entry.get("answer") or "")
         except Exception as exc:
             logger.warning("Learned %d %s failed (%s)", learned, "restore" if replaced else "delete",
                            type(exc).__name__)
@@ -2279,6 +2303,8 @@ class GroupAdminQQAdapter(QQAdapter):
         logger.info("[%s] Learned %d %s by %s", self._log_tag, learned,
                     "restored to the row it replaced" if replaced else "deleted from the knowledge base",
                     "owner" if by == "群主" else "admin group")
+        if replaced and not restored:
+            return f"知识 {learned} 已撤销。知识库里那条后来又被别的工单改过，保留现在的内容，没有改回去。"
         return f"知识 {learned} 已撤销，知识库里那条恢复成原来的了。" if replaced else f"知识 {learned} 已从知识库删掉。"
 
     async def _ga_digest_tick(self, now: float) -> None:
