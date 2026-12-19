@@ -48,9 +48,17 @@ def test_privacy_rules_catch_each_kind(label, answer):
     "2026-12-18 起国际站支持 Claude，2026年12月1日之前建的 key 要重建。",
     "用 Claude 3.5 Sonnet 或 gpt-4o-mini 模型，按 sk-*** 格式填。",
     "box 和 wxpay 都不是联系方式。",
+    "在群里 @机器人 提问，或者 @ 群主。",
+    "还不行就联系群主或管理员。",
 ])
 def test_privacy_rules_keep_ordinary_answers(answer):
-    assert ga.candidate_privacy_problems(_qa(answer)) == []
+    assert ga.candidate_privacy_problems(_qa(answer), ["群主", "管理员"]) == []
+
+
+def test_privacy_rules_still_catch_links_and_mails_next_to_mentions():
+    assert "邮箱" in ga.candidate_privacy_problems(_qa("@机器人 或发到 a.b@example.invalid"))
+    assert "不是官方网址的链接" in ga.candidate_privacy_problems(_qa("@机器人 https://x.example/a"))
+    assert "不是官方网址的链接" in ga.candidate_privacy_problems(_qa("看 user@x.example 的说明"))
 
 
 def test_privacy_rules_catch_known_names():

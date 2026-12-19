@@ -2070,6 +2070,8 @@ _PRIVACY_RULES = (
                               r"(?![A-Za-z0-9])")),
 )
 _OFFICIAL_EMAIL_RE = re.compile(r"support@mail\.lmuai\.ai", re.I)
+# What the bot calls someone without a nickname ("群主" replies from the owner's DM): not a name
+_ROLE_WORDS = frozenset({"群主", "管理员", "客服", "人工客服", "机器人"})
 # Dates are not personal: "2026-12-18", "2026/12/18", "2026年12月18日" would otherwise be a long number
 _DATE_RE = re.compile(r"(?<![0-9])20[0-9]{2}\s*[-/.年]\s*[01]?[0-9]\s*[-/.月]\s*[0-3]?[0-9]\s*日?(?![0-9])")
 
@@ -2085,12 +2087,13 @@ def candidate_privacy_problems(qa: dict, known_names=()) -> list:
             found = [m for m in found if not _OFFICIAL_EMAIL_RE.fullmatch(m)]
         if found:
             problems.append(label)
-    if has_offsite_link(text):
+    # "@机器人" / "@ 群主" in an answer is a mention, not part of a link (an e-mail is caught above)
+    if has_offsite_link(re.sub(r"@(?=[\s㐀-鿿])", " ", text)):
         problems.append("不是官方网址的链接")
     folded = text.lower()
     for name in known_names:
         name = unicodedata.normalize("NFKC", str(name or "")).strip().lower()
-        if len(name) >= 2 and name in folded:
+        if len(name) >= 2 and name not in _ROLE_WORDS and name in folded:
             problems.append("提问人或回答人的昵称")
             break
     return problems
