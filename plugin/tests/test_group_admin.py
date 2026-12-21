@@ -311,11 +311,18 @@ def test_flow_c_keyword_hit_calls_approve_api_and_does_not_notify():
         assert env.c2c == []
 
 
-def test_flow_c_failed_approval_falls_back_to_owner():
+def test_flow_c_failed_approval_falls_back_to_owner(caplog):
+    caplog.set_level(logging.INFO)
     with tmpdir() as t:
         env = Env(Path(t), http_status=500)
         env.event("GROUP_JOIN_REQUEST", join_request())
         assert len(env.http.calls) == 1 and len(env.c2c) == 1 and "编号：1" in env.c2c[0][1]
+        # Issue #105: the order number was fine, QQ's API failed. Say that, in the notice and the log.
+        lines = env.c2c[0][1].splitlines()
+        assert lines[-2].startswith("订单号有效，自动通过时 QQ 接口报错（HTTP 500") and "请回复 通过 1" in lines[-2]
+        assert "QQ 客户端的加群申请里直接同意" in lines[-2] and lines[-1] == "回复：通过 1 / 拒绝 1"
+        assert "Join request #1 (auto approval failed: HTTP 500" in caplog.text
+        assert "no recent order number" not in caplog.text
 
 
 def test_flow_d_notice_content_and_pending_survives_restart():
@@ -552,6 +559,16 @@ def test_flow_open_group_failed_approval_falls_back_to_owner():
         env = Env(Path(t), http_status=500, open_groups=(GROUP,))
         env.event("GROUP_JOIN_REQUEST", join_request(verify_info=NO_KEYWORD))
         assert len(env.http.calls) == 1 and len(env.c2c) == 1 and "编号：1" in env.c2c[0][1]
+        assert "开放审批的群，自动通过时 QQ 接口报错" in env.c2c[0][1]
+
+
+def test_flow_d_without_order_number_still_says_no_recent_order(caplog):
+    caplog.set_level(logging.INFO)
+    with tmpdir() as t:
+        env = Env(Path(t))
+        env.event("GROUP_JOIN_REQUEST", join_request(verify_info=NO_KEYWORD))
+        assert env.http.calls == [] and "QQ 接口报错" not in env.c2c[0][1]
+        assert "Join request #1 (no recent order number, new)" in caplog.text
 
 
 def test_open_group_not_in_groups_is_ignored_and_config_logs_count(caplog):

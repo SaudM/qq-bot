@@ -823,11 +823,16 @@ class GroupAdminQQAdapter(QQAdapter):
             except Exception as exc:
                 logger.warning("[%s] Auto approval failed for member_openid=%s (%s); forwarding to owner",
                                self._log_tag, member_openid, exc)
-            else:
-                logger.info("[%s] Join request approved by %s: group_openid=%s member_openid=%s",
-                            self._log_tag, "open group" if open_group else "recent order", group_openid, member_openid)
-                self._ga_pending.discard_member(group_openid, member_openid)
+                # Issue #105: the rule said yes, QQ said no. Say so, not "no recent order number".
+                error = str(exc)[:80]
+                passed = "开放审批的群" if open_group else "订单号有效"
+                await self._ga_forward_to_owner(cfg, d, f"auto approval failed: {error}",
+                                                note_for=lambda n: ga.format_auto_approve_failed_note(n, passed, error))
                 return
+            logger.info("[%s] Join request approved by %s: group_openid=%s member_openid=%s",
+                        self._log_tag, "open group" if open_group else "recent order", group_openid, member_openid)
+            self._ga_pending.discard_member(group_openid, member_openid)
+            return
         reason = "risk_tips" if str(d.get("risk_tips") or "").strip() else "no recent order number"
         await self._ga_forward_to_owner(cfg, d, reason)
 

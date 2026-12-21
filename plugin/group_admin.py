@@ -1117,6 +1117,12 @@ def format_owner_notice(number: int, entry: dict, group_label: str, note: str = 
     return "\n".join(lines)
 
 
+def format_auto_approve_failed_note(number: int, passed: str, error: str) -> str:
+    """Issue #105: the rule approved request N but QQ's approval API failed (e.g. HTTP 500 系统繁忙)."""
+    return (f"{passed}，自动通过时 QQ 接口报错（{escape_markup(error)}），请回复 通过 {number}。"
+            "手动也失败时，可以在 QQ 客户端的加群申请里直接同意，或请申请人过几分钟重新申请。")
+
+
 def request_key(event: dict) -> str:
     """Identity of one application across the live event and join_request_list (join_request_id
     changes per fetch). Empty when apply_at is missing, i.e. not identifiable."""
