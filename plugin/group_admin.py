@@ -942,10 +942,19 @@ _BILLING_LABEL_RE = re.compile(
 _BALANCE_WORDS = ("insufficient", "balance", "quota", "billing", "credit", "余额", "欠费")
 
 
+# The bot runs with no tools; a model that still "calls" one writes the call as text. DeepSeek's form
+# (seen 12-19, a private chat got it verbatim): <｜DSML｜ calls> <｜DSML｜ invoke name="..."> ...
+# Full-width "｜" or ASCII "|" around DSML, any spacing. Such a reply is answered like a failed turn.
+_TOOL_MARKUP_RE = re.compile(r"<\s*/?\s*[｜|]\s*DSML\s*[｜|]")
+TOOL_MARKUP_DETAIL = "模型没有回答，输出了原始的工具调用标记"
+
+
 def failure_detail(text: Any) -> Optional[str]:
     """None when *text* is an ordinary answer; for a Hermes failure reply, the provider's detail
     ("" when the reply carries none)."""
     body = str(text or "").strip()
+    if _TOOL_MARKUP_RE.search(body):
+        return TOOL_MARKUP_DETAIL
     match = _FAILURE_DETAIL_RE.search(body) or _BILLING_LABEL_RE.match(body)
     if match:
         return match.group(1).strip()
@@ -962,6 +971,8 @@ def failure_reply(*, group: bool, image: bool) -> str:
 
 def failure_kind(detail: str, failure_text: str, image: bool) -> str:
     """A short label for the owner's notice, also the key its 30-minute throttle uses."""
+    if detail == TOOL_MARKUP_DETAIL:
+        return "模型输出了工具调用标记"
     text = f"{detail}\n{failure_text}".lower()
     if any(w in text for w in _BALANCE_WORDS):
         return "余额或额度不足"
