@@ -570,6 +570,16 @@ class GroupAdminQQAdapter(QQAdapter):
             return
         if await self._ga_wakeup_intake(cfg, user_openid, content, msg_id):
             return
+        if user_openid and self._is_dm_intake_allowed(user_openid) \
+                and ga.nothing_to_read(content, bool(d.get("attachments"))):
+            # Issue #87, private chats too: only a face / emoji / 「暂不能查看该消息内容」 -> ask again, no model call
+            logger.info("[%s] Private message with nothing to read not answered: user=%s", self._log_tag,
+                        user_openid[:8])
+            try:
+                await self._send_c2c_text(user_openid, ga.NOTHING_TO_READ_REPLY, reply_to=msg_id)
+            except Exception as exc:
+                logger.warning("[%s] Could not ask for the private message again: %s", self._log_tag, exc)
+            return
         if content and not content.lstrip().startswith("/") and self._kb.enabled \
                 and user_openid and self._is_dm_intake_allowed(user_openid):
             content = await self._ga_with_kb(content, content)
