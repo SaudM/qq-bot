@@ -826,6 +826,8 @@ _SECRET_RE = re.compile(r"sk-[A-Za-z0-9_\-]{16,}")
 ESCALATED_REPLY = "收到，已转给人工客服，会在这里回复你。"
 ESCALATE_FAILED_REPLY = "转人工没成功，请直接 @群主 或 @管理员。"
 EXPIRED_REPLY = "该对话已过期，请直接 @管理员。"
+DM_ESCALATE_FAILED_REPLY = "转人工没成功，请到群里 @群主 或 @管理员。"
+DM_EXPIRED_REPLY = "该对话已过期，请到群里 @群主 或 @管理员。"
 
 
 def redact_secrets(text: Any) -> str:
@@ -872,16 +874,17 @@ def parse_feedback_data(data: str) -> Optional[tuple]:
     return (match.group(1), match.group(2)) if match else None
 
 
-def feedback_row(qa_id: str, allowed_openids) -> dict:
-    """One keyboard row: [👍 已解决] [🙋 转人工], callback buttons only *allowed_openids* may click."""
+def feedback_row(qa_id: str, allowed_openids, *, private: bool = False) -> dict:
+    """QQ rejects specified users in C2C (#31). The click handler checks the operator in both scenes."""
     who = [o for o in dict.fromkeys(allowed_openids) if o]
+    permission = {"type": 2} if private else {"type": 0, "specify_user_ids": who}
+    tips = "没解决的话请到群里 @群主 或 @管理员" if private else "没解决的话请直接 @管理员"
 
     def button(kind: str, label: str, visited: str, style: int) -> dict:
         return {"id": f"qa-{kind}", "group_id": f"qa-{qa_id}",
                 "render_data": {"label": label, "visited_label": visited, "style": style},
                 "action": {"type": 1, "data": feedback_data(kind, qa_id), "click_limit": 1,
-                           "permission": {"type": 0, "specify_user_ids": who},
-                           "unsupport_tips": "没解决的话请直接 @管理员"}}
+                           "permission": permission, "unsupport_tips": tips}}
     return {"buttons": [button("ok", "👍 已解决", "已解决", 1), button("human", "🙋 转人工", "已转人工", 0)]}
 
 
@@ -895,14 +898,15 @@ class SupportStore:
         self._records: dict = {}
 
     def add(self, group_openid: str, member_openid: str, name: str, question: str, answer: str,
-            now: float, msg_id: str = "") -> str:
+            now: float, msg_id: str = "", scene: str = "group") -> str:
         """*msg_id*: the question's message, which a team reply quotes (issue #83)."""
         import secrets
         qa_id = secrets.token_hex(4)
         while qa_id in self._records:
             qa_id = secrets.token_hex(4)
         self._records[qa_id] = {
-            "qa_id": qa_id, "group_openid": group_openid, "member_openid": member_openid, "username": name,
+            "qa_id": qa_id, "scene": scene, "group_openid": group_openid,
+            "member_openid": member_openid, "username": name,
             "question": excerpt(question), "question_len": len(str(question or "")),
             "answer": excerpt(answer), "created_at": now, "resolved": False, "escalated": False,
             "msg_id": str(msg_id or "")}
@@ -920,21 +924,22 @@ class SupportStore:
 
 def format_ticket(record: dict, group_label: str, when: str, number: int = 0) -> str:
     """Ticket N after "转人工", to the admin group or the owner's DM. With a number, it says how
-    to have the bot answer in the group (issue #83)."""
+    to have the bot answer in the original conversation."""
+    private = record.get("scene") == "c2c"
     lines = [
         f"🙋 转人工工单 {number}" if number else "🙋 转人工工单",
-        f"群：{group_label}",
-        f"提问人：{who(record)}",
+        f"私聊：{who(record)}" if private else f"群：{group_label}\n提问人：{who(record)}",
         f"时间：{when}",
         f"问题：{escape_markup(record.get('question')) or '（无）'}",
         f"机器人的回答：{escape_markup(record.get('answer')) or '（无）'}",
     ]
     if number:
-        lines.append(f"要我去群里回答：引用这条工单回一句要告诉提问人的话（消息范围不是全部消息时要同时 @我；"
+        where = "私聊" if private else "去群里"
+        lines.append(f"要我{where}回答：引用这条工单回一句要告诉提问人的话（消息范围不是全部消息时要同时 @我；"
                      f"也可以发：回复 {number} 内容）。我润色后直接发给他。只有群主和管理员能回答工单。"
                      "工单保留 30 天，期间都能代答。")
     else:
-        lines.append("请到群里跟进。")
+        lines.append("请私聊提问人跟进。" if private else "请到群里跟进。")
     return "\n".join(lines)
 
 
@@ -1567,9 +1572,8 @@ def format_auto_approved_banned_notice(entry: dict, ban_number: int, group_label
 # for the asker. Only the admin group's owner and admins answer (the owner in a DM without an admin
 # group); plain members of the admin group are not part of it. When nothing in the answer needs a
 # second look (money, promises, contact details, links off the official domains), the bot posts it
-# right away in the customer group, quoting the question and @ing the asker, and offers [↩️ 撤回].
-# Otherwise it posts a draft with [✅ 发送 / ❌ 不发]. QQ takes a reply to the question only within 60 minutes (passive reply);
-# after that the team is told to answer by hand.
+# in the original group or DM (mentioning the asker only in groups), and offers [↩️ 撤回].
+# Otherwise it posts a draft with [✅ 发送 / ❌ 不发]. At 58 minutes switch to an active message.
 
 TICKETS_FILENAME = "qq_support_tickets.json"
 TICKET_KEEP_SECONDS = 30 * 86400
@@ -1694,11 +1698,18 @@ class TicketStore(_NumberedStore):
     KEY = "tickets"
     LABEL = "tickets"
 
+    def get(self, number: int) -> Optional[dict]:
+        entry = super().get(number)
+        if entry is not None:
+            entry.setdefault("scene", "group")  # tickets predating #114
+        return entry
+
     def add(self, record: dict, now: float) -> int:
         """Ticket for a SupportStore *record* (see ``SupportStore.add``)."""
         data = self._load()
         number = self._new_number()
         data[self.KEY][str(number)] = {
+            "scene": record.get("scene", "group"),
             "group_openid": record.get("group_openid", ""), "member_openid": record.get("member_openid", ""),
             "username": record.get("username", ""), "question": record.get("question", ""),
             "answer": record.get("answer", ""), "msg_id": record.get("msg_id", ""),
@@ -1920,8 +1931,10 @@ def sensitive_reasons(*texts: Any) -> list:
 
 def format_ticket_draft(number: int, entry: dict, group_label: str, draft: str, why: str) -> str:
     ref = ticket_ref(number, entry.get("rev"))
+    target = (f"私聊回复 {who(entry)}" if entry.get("scene") == "c2c" else
+              f"发到「{group_label}」，会引用 {who(entry)} 的提问并 @ 他")
     return "\n".join([
-        f"工单 {number} 的回答还没发（{why}），确认后发到「{group_label}」，会引用 {who(entry)} 的提问并 @ 他：",
+        f"工单 {number} 的回答还没发（{why}），确认后{target}：",
         "",
         escape_markup(draft),
         "",
@@ -1932,8 +1945,9 @@ def format_ticket_draft(number: int, entry: dict, group_label: str, draft: str, 
 
 def format_ticket_sent(number: int, entry: dict, group_label: str, draft: str, actor: str,
                        *, active_age: Optional[float] = None) -> str:
+    target = (f"「{who(entry)}」的私聊" if entry.get("scene") == "c2c" else f"「{group_label}」，回复 {who(entry)}")
     lines = [
-        f"{actor}：工单 {number} 已发到「{group_label}」，回复 {who(entry)}：",
+        f"{actor}：工单 {number} 已发到{target}：",
         escape_markup(draft),
         f"发错了 2 分钟内点「↩️ 撤回」（或回复：撤回 {ticket_ref(number, entry.get('sent_rev'))}）。",
     ]
@@ -1949,11 +1963,13 @@ def format_not_answer(number: int, why: str) -> str:
 
 
 def format_ticket_missing_id(number: int, entry: dict, group_label: str) -> str:
-    return (f"工单 {number} 缺少原提问的消息 ID，无法代答，请直接到「{group_label}」"
+    target = "私聊" if entry.get("scene") == "c2c" else f"到「{group_label}」"
+    return (f"工单 {number} 缺少原提问的消息 ID，无法代答，请直接{target}"
             f"回复 {who(entry)}。问题：{escape_markup(entry.get('question')) or '（无）'}")
 
 
 TICKET_REWRITE_FAILED = "没改写成功，请稍后再试，或者直接到群里回复。"
+DM_TICKET_REWRITE_FAILED = "没改写成功，请稍后再试，或者直接私聊回复提问人。"
 # A role seen in someone's own message stands in for a click's missing one. Kept short (#99): a manager
 # who was demoted and has not spoken since keeps button rights at most this long. Every message they
 # send replaces it with their current role, and leaving the admin group drops it.
@@ -2909,16 +2925,16 @@ ADMIN_GROUP_GUIDE = "\n".join([
     "点「✅ 通过 / ❌ 拒绝」，或者 @我 发：通过 N / 拒绝 N。",
     "",
     "2. 转人工工单（群主和管理员）",
-    "客户点了「🙋 转人工」，这里会收到「🙋 转人工工单 N」，写着问题和我原来的回答。",
+    "客户在群里或私聊点了「🙋 转人工」，这里会收到「🙋 转人工工单 N」，写着问题和我原来的回答。",
     "要回答：引用这条工单回一句，说清楚要告诉客户什么（例：让他用国际站，再重新建一个 key）。"
-    "我会改写成对客户说的话，直接到原群引用他的提问、@他发出去，这里回一条「已发到…」。"
+    "我会改写成对客户说的话。群里提问的，回原群引用提问并 @他；私聊提问的，只发回他的私聊。这里回一条「已发到…」。"
     "消息范围不是「获取群内全部消息」时，引用的同时要 @我；也可以发：回复 N 要告诉客户的话。",
     "- 涉及退款、金额、价格、到账时间、承诺、微信号手机号、非官方链接的，先发草稿，点「✅ 发送」才发。"
     "没有按钮时按草稿上写的回：发送 N-R（R 是草稿版本，旧版本的不算）。",
     "- 发错了：2 分钟内点「↩️ 撤回」或发：撤回 N（写进知识库的也一起删掉）。",
     "- 只是讨论、不像给客户的答案的话，我不会发。",
-    "- 工单保留 30 天，提问超过 1 小时也能代答。提问满 58 分钟后，我会用主动消息引用原提问并 @ 提问人。"
-    "如果 QQ 拒绝引用，我会去掉引用再发一次，仍会 @ 提问人。",
+    "- 工单保留 30 天。提问满 58 分钟后，我会用主动消息引用原提问，群里仍会 @ 提问人。"
+    "如果 QQ 拒绝引用，我会去掉引用再发一次。超过 1 小时也会尝试发送，私聊发送失败时请直接私聊回复提问人。",
     "配了知识库时，发出去以后我会整理通用问答，发「待确认入库」卡片。只有群主或管理员点「✅ 确认入库」才写入，点「❌ 不入库」或 24 小时不处理都不会写入。"
     "按钮没反应时发：确认入库 C / 不入库 C（C 是卡片上的候选号）。整理出来带邮箱、电话、长数字、外链或昵称的不入库。"
     "只适用于这个人的（比如「已经给你退款了」）不入库。写错了点「🗑 删掉」或发：删知识 N。"

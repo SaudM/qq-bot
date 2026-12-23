@@ -92,7 +92,7 @@ def test_final_questions_masks_and_exclusions(tmp_path, caplog):
     assert group["refused"] and group["kb"] and not group["resolved"] and not group["human"]
     assert len(group["q"]) == 300 and "（订单号）" in group["q"] and "（已打码）" in group["q"]
     assert "support@mail.lmuai.ai" in group["q"] and "2026-12-18" in group["q"] and "private" not in group["q"]
-    assert dm["chat"] == "c2c" and dm["group"] == dm["qa_id"] == "" and not dm["kb"] and not dm["refused"]
+    assert dm["chat"] == "c2c" and dm["group"] == "" and len(dm["qa_id"]) == 8 and not dm["kb"] and not dm["refused"]
 
 
 def test_off_and_logging_failure(tmp_path, caplog):
