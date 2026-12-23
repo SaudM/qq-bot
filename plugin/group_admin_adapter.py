@@ -575,6 +575,28 @@ class GroupAdminQQAdapter(QQAdapter):
             content = await self._ga_with_kb(content, content)
         await super()._handle_c2c_message(d, msg_id, content, author, timestamp)
 
+    # ── No server files in replies ──
+    # Hermes uploads any server file a reply names (a bare absolute path, or a MEDIA:<path> tag) as an
+    # attachment, unless it is on a short system/credential denylist. The plugin's own data files
+    # (tickets, join requests, reject list) are not on that list, and this bot never needs to send a
+    # local file (guide cards use URLs). So a reply never carries one: the path or tag is taken out of
+    # the text and nothing is uploaded. Seen 12-19: the model wrote a user's cached screenshot path in
+    # raw tool-call markup and the screenshot went back to the user.
+
+    @staticmethod
+    def extract_media(content: str) -> tuple[list, str]:
+        found, cleaned = QQAdapter.extract_media(content)
+        if found:
+            logger.warning("Reply named %d MEDIA file(s); not delivered", len(found))
+        return [], cleaned
+
+    @staticmethod
+    def extract_local_files(content: str) -> tuple[list, str]:
+        found, cleaned = QQAdapter.extract_local_files(content)
+        if found:
+            logger.warning("Reply named %d local file(s); not delivered", len(found))
+        return [], cleaned
+
     _GA_FOLLOWUPS_KEY = "_ga_followups"
     _GA_FEEDBACK_KEY = "_ga_feedback"
 

@@ -4160,6 +4160,62 @@ def test_failure_notice_goes_to_the_admin_group_when_configured():
         assert env.c2c == []
 
 
+DSML_REPLY = ('<｜DSML｜ calls>\n<｜DSML｜ invoke name="vision_analyze">\n'
+              '<｜DSML｜ parameter name="image_url" string="true">{path}</｜DSML｜ parameter>\n'
+              '</｜DSML｜ invoke>\n</｜DSML｜ calls>')
+
+
+def test_raw_tool_call_markup_gets_the_failure_reply_in_a_private_chat(caplog):
+    with tmpdir() as t:
+        env = _buttons_env(t)
+        with caplog.at_level(logging.WARNING):
+            _final_event(env, "看下这个", DSML_REPLY.format(path="/tmp/x.jpg"), chat=MEMBER, chat_type="c2c")
+        assert env.c2c[0] == (MEMBER, ga.FAILURE_REPLY_C2C, "m1")
+        assert "DSML" not in env.c2c[0][1] and "模型输出了工具调用标记" in env.c2c[1][1]
+        assert "Model failure reply replaced for c2c" in caplog.text
+
+
+def test_tool_call_markup_detection():
+    for text in (DSML_REPLY.format(path="/x.png"), "前面\n< | DSML | calls>", "</｜DSML｜ invoke>"):
+        assert ga.failure_detail(text) == ga.TOOL_MARKUP_DETAIL, text
+    for text in ("DSML 是什么？", "用 <think> 标签", "｜DSML｜", "a | b"):
+        assert ga.failure_detail(text) is None, text
+
+
+def test_replies_never_deliver_server_files(tmp_path, caplog):
+    secret = tmp_path / "qq_support_tickets.json"
+    secret.write_text("{}")
+    shot = tmp_path / "shot.png"
+    shot.write_bytes(b"png")
+    with caplog.at_level(logging.WARNING):
+        for text in (f"看这里 {secret} 和 {shot}", f"MEDIA:{secret}\n结果", f"MEDIA:{shot}"):
+            files, cleaned = gaa.GroupAdminQQAdapter.extract_local_files(text)
+            assert files == [] and str(secret) not in cleaned and str(shot) not in cleaned or "MEDIA:" in text
+            media, cleaned = gaa.GroupAdminQQAdapter.extract_media(text)
+            assert media == []
+            if "MEDIA:" in text:
+                assert "MEDIA:" not in cleaned
+    # the bundled adapter would have picked them up: this is what the override stops
+    assert gaa.QQAdapter.extract_local_files(f"看这里 {secret}")[0] == [str(secret)]
+    assert "local file(s); not delivered" in caplog.text and "MEDIA file(s); not delivered" in caplog.text
+    assert str(secret) not in caplog.text
+
+
+def test_hermes_response_extraction_attaches_nothing(tmp_path):
+    """The 12-19 case through Hermes' own split of a reply into text and attachments."""
+    shot = tmp_path / "doc_shot.jpg"
+    shot.write_bytes(b"jpg")
+    with tmpdir() as t:
+        env = _buttons_env(t)
+        from gateway.platforms.base import MessageEvent
+        event = MessageEvent(text="看图", source=MEMBER)
+        out = asyncio.run(env.adapter._extract_response_content(
+            DSML_REPLY.format(path=shot) + f"\nMEDIA:{shot}", event, "sk", is_ephemeral_response=False))
+        assert out.images == [] and out.media_files == [] and out.local_files == []
+        assert str(shot) not in out.text_content and "MEDIA:" not in out.text_content
+        assert ga.failure_detail(out.text_content) == ga.TOOL_MARKUP_DETAIL  # then the fallback reply
+
+
 def test_ordinary_answers_are_untouched():
     with tmpdir() as t:
         env = _buttons_env(t)
