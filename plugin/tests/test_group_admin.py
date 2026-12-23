@@ -22,6 +22,9 @@ import time
 import types
 from pathlib import Path
 
+import httpx
+import pytest
+
 _TEST_HOME = tempfile.mkdtemp(prefix="qq_group_admin_test_home_")
 atexit.register(shutil.rmtree, _TEST_HOME, True)
 os.environ["HERMES_HOME"] = _TEST_HOME  # before any Hermes import
@@ -102,10 +105,16 @@ class FakeHttpClient:
     def __init__(self, status_code=200, payload=None):
         self.calls = []
         self.status_code, self.payload = status_code, payload
+        self.post_results = []  # queued FakeResponse or Exception before the suffix/default rules
         self.by_suffix = {}  # URL suffix -> (status_code, payload), checked before the default
 
     async def post(self, url, headers=None, json=None, timeout=None):
         self.calls.append({"url": url, "json": json})
+        if self.post_results:
+            result = self.post_results.pop(0)
+            if isinstance(result, Exception):
+                raise result
+            return result
         for suffix, (status, payload) in self.by_suffix.items():
             if url.endswith(suffix):
                 return FakeResponse(status, payload)
@@ -132,6 +141,7 @@ class Env:
         self.adapter._http_client = self.http
         self.c2c, self.group_sends, self.ingested = [], [], []
         a = self.adapter
+        a._GA_AUTO_APPROVE_RETRY_DELAY = 0
 
         async def auth_headers():
             return {"Authorization": "QQBot test"}
@@ -315,14 +325,58 @@ def test_flow_c_failed_approval_falls_back_to_owner(caplog):
     caplog.set_level(logging.INFO)
     with tmpdir() as t:
         env = Env(Path(t), http_status=500)
+        env.http.post_results = [FakeResponse(500, {"message": "首次失败"})]
+        env.http.payload = {"message": "系统繁忙"}
         env.event("GROUP_JOIN_REQUEST", join_request())
-        assert len(env.http.calls) == 1 and len(env.c2c) == 1 and "编号：1" in env.c2c[0][1]
+        assert len(env.http.calls) == 2 and len(env.c2c) == 1 and "编号：1" in env.c2c[0][1]
         # Issue #105: the order number was fine, QQ's API failed. Say that, in the notice and the log.
         lines = env.c2c[0][1].splitlines()
         assert lines[-2].startswith("订单号有效，自动通过时 QQ 接口报错（HTTP 500") and "请回复 通过 1" in lines[-2]
         assert "QQ 客户端的加群申请里直接同意" in lines[-2] and lines[-1] == "回复：通过 1 / 拒绝 1"
         assert "Join request #1 (auto approval failed: HTTP 500" in caplog.text
+        assert "HTTP 500: 系统繁忙 (retried once)" in caplog.text
+        assert "HTTP 500: 系统繁忙" in lines[-2] and "首次失败" not in lines[-2]
+        assert RECENT_ORDER not in caplog.text
         assert "no recent order number" not in caplog.text
+
+
+@pytest.mark.parametrize("first", [
+    FakeResponse(500), FakeResponse(599), httpx.ConnectError("offline"), httpx.ReadTimeout("timeout"),
+])
+def test_auto_approval_retry_succeeds_without_notice(first, caplog):
+    caplog.set_level(logging.INFO)
+    with tmpdir() as t:
+        env = Env(Path(t))
+        env.adapter._ga_pending.upsert(ga.entry_from_event(join_request(join_request_id="OLD")))
+        env.http.post_results = [first, FakeResponse(200)]
+        env.event("GROUP_JOIN_REQUEST", join_request())
+        initial, retry = env.http.calls
+        assert retry == initial and retry["json"] == {"op": "approve", "join_request_id": "JRID-1"}
+        assert env.adapter._ga_pending.numbers() == []
+        assert env.c2c == [] and env.group_sends == []
+        assert "after 1 retry" in caplog.text and RECENT_ORDER not in caplog.text
+
+
+@pytest.mark.parametrize("status", [400, 403, 499])
+def test_auto_approval_client_error_forwards_without_retry(status, caplog):
+    with tmpdir() as t:
+        env = Env(Path(t), http_status=status)
+        env.event("GROUP_JOIN_REQUEST", join_request())
+        assert len(env.http.calls) == 1
+        [(to, text, _)] = env.c2c
+        assert to == OWNER and f"订单号有效，自动通过时 QQ 接口报错（HTTP {status}" in text
+        assert "retried once" not in caplog.text
+
+
+def test_auto_approval_retry_reports_final_timeout(caplog):
+    with tmpdir() as t:
+        env = Env(Path(t))
+        env.http.post_results = [FakeResponse(503), httpx.ReadTimeout("")]
+        env.event("GROUP_JOIN_REQUEST", join_request())
+        assert len(env.http.calls) == 2
+        [(to, text, _)] = env.c2c
+        assert to == OWNER and "自动通过时 QQ 接口报错（ReadTimeout）" in text
+        assert "ReadTimeout" in caplog.text and "retried once" in caplog.text
 
 
 def test_flow_d_notice_content_and_pending_survives_restart():
@@ -558,7 +612,7 @@ def test_flow_open_group_failed_approval_falls_back_to_owner():
     with tmpdir() as t:
         env = Env(Path(t), http_status=500, open_groups=(GROUP,))
         env.event("GROUP_JOIN_REQUEST", join_request(verify_info=NO_KEYWORD))
-        assert len(env.http.calls) == 1 and len(env.c2c) == 1 and "编号：1" in env.c2c[0][1]
+        assert len(env.http.calls) == 2 and len(env.c2c) == 1 and "编号：1" in env.c2c[0][1]
         assert "开放审批的群，自动通过时 QQ 接口报错" in env.c2c[0][1]
 
 
@@ -643,6 +697,14 @@ def test_owner_api_failure_reported_and_kept_pending():
         env.c2c_message("通过 1")
         assert env.c2c[0][1].startswith("通过 1 失败：HTTP 400")
         assert env.adapter._ga_pending.get(1) is not None and env.ingested == []
+
+
+def test_owner_manual_approval_does_not_retry_server_error():
+    with tmpdir() as t:
+        env = _env_with_pending(t, http_status=500)
+        env.c2c_message("通过 1")
+        assert len(env.http.calls) == 1 and env.adapter._ga_pending.numbers() == [1]
+        assert env.c2c[0][1].startswith("通过 1 失败：HTTP 500")
 
 
 def test_non_owner_command_goes_to_agent():
@@ -2408,8 +2470,6 @@ def test_same_member_keeps_one_number():
 # ── Owner broadcast (issue #13) ──
 
 import dataclasses  # noqa: E402
-
-import pytest  # noqa: E402
 
 
 @pytest.fixture()
