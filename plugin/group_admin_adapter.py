@@ -29,6 +29,7 @@ import logging
 import os
 import re
 import time
+from datetime import timedelta
 from pathlib import Path
 from typing import Any, Optional
 from urllib.parse import quote
@@ -41,6 +42,7 @@ from plugins.platforms.qqbot.constants import DEFAULT_API_TIMEOUT
 from plugins.platforms.qqbot.keyboards import parse_interaction_event
 
 from . import group_admin as ga
+from . import question_digest as qd
 from . import kb_retriever as kb
 
 logger = logging.getLogger(__name__)
@@ -166,6 +168,14 @@ class GroupAdminQQAdapter(QQAdapter):
         self._ga_ticket_locks: dict = {}  # ticket number -> asyncio.Lock
         self._ga_candidates = ga.CandidateStore(self._ga_tickets.path.parent / ga.CANDIDATES_FILENAME)
         self._ga_interrupted = self._ga_candidates.recover()
+        directory = self._ga_tickets.path.parent
+        self._ga_question_log = qd.QuestionLog(directory / qd.LOG)
+        self._ga_question_digest = qd.DigestState(directory / qd.STATE)
+        self._ga_topics = qd.TopicStore(directory / qd.TOPICS)
+        self._ga_question_cache = None
+        self._ga_question_lock = asyncio.Lock()
+        if self._ga_topics.path.exists():
+            self._ga_refresh_topics(time.time(), startup=True)
         self._ga_distilling: set = set()  # (ticket, sent rev), independent of recall and newer versions
         self._ga_candidate_locks = WeakValueDictionary()  # candidate number -> asyncio.Lock
         # (admin group, member) -> (member_role, monotonic time) from their last message: a button click
@@ -558,6 +568,11 @@ class GroupAdminQQAdapter(QQAdapter):
             await self._ga_candidate_text(decision[0], decision[1], f"owner_dm:{user_openid}", "群主", user_openid,
                                           self._ga_message_responder(("c2c", user_openid), msg_id))
             return
+        question = qd.command(content) if is_owner else None
+        if question:
+            await self._ga_question_command(question, "群主", self._ga_message_responder(("c2c", user_openid), msg_id),
+                                            None if cfg.admin_group else msg_id)
+            return
         ticket = ga.parse_ticket_command(content, ga.quoted_text(d)) if is_owner else None
         if ticket is not None:
             logger.info("[%s] Owner ticket command (not sent to agent): %s %d", self._log_tag, ticket.op,
@@ -649,6 +664,7 @@ class GroupAdminQQAdapter(QQAdapter):
                 metadata = {**(metadata or {}), self._GA_FOLLOWUPS_KEY: prompts}
         except Exception:
             logger.exception("[%s] Follow-up suggestions failed; sending the answer without them", self._log_tag)
+        feedback = None
         try:
             feedback = self._ga_feedback_for(event, text_content, is_ephemeral_response)
             if feedback:
@@ -658,6 +674,14 @@ class GroupAdminQQAdapter(QQAdapter):
         result = await super().send_final_ledgered(event, session_key, text_content, metadata, reply_to=reply_to,
                                                    is_ephemeral_response=is_ephemeral_response)
         if not is_ephemeral_response and result[0].success:
+            try:
+                cfg = self._ga_config()
+                if cfg.question_digest and text_content:
+                    text = getattr(event, "text", "") or ""
+                    self._ga_question_log.append(cfg, source, self._ga_question(text), text_content,
+                                                 "<kb_context>" in text, feedback[0] if feedback else "", time.time())
+            except Exception as exc:
+                logger.warning("Question log: append failed (%s)", type(exc).__name__)
             await self._ga_send_guide_card(event, text_content, reply_to)
         return result
 
@@ -1257,6 +1281,11 @@ class GroupAdminQQAdapter(QQAdapter):
         by = f"admin group member={member[:8]}"
         # #86 review: an explicit command (删知识 N, 通过 N, 公告 …) is that command even when it quotes a
         # message about a ticket; only other words in a quote count as the reply to the ticket
+        question = qd.command(text)
+        if question:
+            if not quote_only and await self._ga_manager_ok(group_openid, member, author, question[0], target, msg_id):
+                await self._ga_question_command(question, actor, self._ga_message_responder(target, msg_id), msg_id)
+            return
         explicit = ga.is_admin_group_command(text)
         ticket = ga.parse_ticket_command(text, quoted, strict=quote_only)
         if explicit and ticket is not None and ticket.quoted:
@@ -1686,6 +1715,11 @@ class GroupAdminQQAdapter(QQAdapter):
             logger.info("[%s] Feedback %s on answer %s ignored (already %s)", self._log_tag, kind, qa_id,
                         "escalated" if record["escalated"] else "resolved")
             return
+        if cfg.question_digest:
+            try:
+                self._ga_question_log.feedback(qa_id, kind)
+            except Exception as exc:
+                logger.warning("Question log: feedback failed (%s)", type(exc).__name__)
         stamp = time.strftime("%Y-%m-%dT%H:%M:%S%z", time.localtime(now))
         row = {"ts": stamp, "group_openid": record["group_openid"], "qa_id": qa_id,
                "question_len": record["question_len"]}
@@ -2060,7 +2094,11 @@ class GroupAdminQQAdapter(QQAdapter):
     async def _ga_report_interrupted(self, interrupted: list) -> None:
         """The admin group, or the owner's DM without one (#99): wherever the candidates are handled."""
         for candidate, ticket in interrupted:
-            if not await self._ga_notify(ga.format_candidate_restart(candidate, ticket),
+            row = self._ga_candidates.get(candidate) or {}
+            notice = ga.format_candidate_restart(candidate, ticket)
+            if row.get("origin") == "topic":
+                notice = notice.replace("工单", "补答")
+            if not await self._ga_notify(notice,
                                          what=f"candidate {candidate} restart notice"):
                 logger.warning("Candidate %d restart notice failed", candidate)
 
@@ -2101,35 +2139,55 @@ class GroupAdminQQAdapter(QQAdapter):
         if not self._ga_still_sent(number, rev):
             logger.info("Ticket %d rev %d withdrawn during distillation", number, rev)
             return
+        await self._ga_prepare_candidate(number, rev, actor, respond, entry, qa, reply_to)
+
+    def _ga_candidate_valid(self, origin, number, rev):
+        if origin == "topic":
+            return self._ga_topics.eligible(number, rev)
+        return origin == "ticket" and self._ga_still_sent(number, rev)
+
+    async def _ga_prepare_candidate(self, number, rev, actor, respond, entry, qa, reply_to, *, origin="ticket"):
+        topic = origin == "topic"
+        label = "Topic" if topic else "Ticket"
         if "skip" in qa:
-            self._ga_tickets.update(number, learn_status="not_general")
-            logger.info("Ticket %d not written into the knowledge base: not general", number)
-            await respond(ga.format_learn_skipped_by_model(number, qa["skip"]))
+            if topic:
+                await respond(f"问题 {number} 的回答不适合作为通用问答，没入库，可以重新补答。")
+            else:
+                self._ga_tickets.update(number, learn_status="not_general")
+                logger.info("Ticket %d not written into the knowledge base: not general", number)
+                await respond(ga.format_learn_skipped_by_model(number, qa["skip"]))
             return
         problems = self._ga_candidate_privacy(entry, qa)
-        if problems:  # #99: never stored, shown or written; the log names the kinds, never the text
-            self._ga_tickets.update(number, learn_status="unsafe", learn_rev=rev)
-            logger.info("Ticket %d not written into the knowledge base: unsafe (%s)", number, ",".join(problems))
-            await respond(ga.format_candidate_unsafe(number, problems))
+        if problems:
+            logger.info("%s %d not written into the knowledge base: unsafe (%s)", label, number, ",".join(problems))
+            if topic:
+                await respond(f"问题 {number} 的问答里有{'、'.join(problems)}，没法可靠脱敏，不入库，请重新补答。")
+            else:
+                self._ga_tickets.update(number, learn_status="unsafe", learn_rev=rev)
+                await respond(ga.format_candidate_unsafe(number, problems))
             return
         qa = dict(qa)
         try:  # #102: a question LMU already has would be dropped as a duplicate; change that row instead
             same = await self._kb.find_same(qa["question"])
         except Exception as exc:
-            logger.info("Ticket %d: same-question lookup failed (%s); previewing as new", number, type(exc).__name__)
+            logger.info("%s %d: same-question lookup failed (%s); previewing as new", label, number, type(exc).__name__)
             same, qa["same_unknown"] = None, True
         if same:
             qa["replaces"] = {k: same.get(k) or "" for k in ("id", "question", "answer", "source")}
-            logger.info("Ticket %d: knowledge base already has this question (row %s, score %.3f)", number,
+            logger.info("%s %d: knowledge base already has this question (row %s, score %.3f)", label, number,
                         same["id"], same.get("score") or 0)
         session = self._ga_candidate_session()
-        if not self._kb.enabled or not self._ga_still_sent(number, rev):
-            logger.info("Ticket %d rev %d no longer eligible for preview", number, rev)
+        if not self._kb.enabled or not self._ga_candidate_valid(origin, number, rev):
+            logger.info("%s %d rev %d no longer eligible for preview", label, number, rev)
             return
-        candidate = self._ga_candidates.add(number, rev, qa, entry.get("sent_by") or actor, session, time.time())
-        # Keep a marker even after trimming the candidate: never reopen a closed decision.
-        self._ga_tickets.update(number, candidate_rev=rev)
-        logger.info("Candidate %d created for ticket %d rev %d", candidate, number, rev)
+        candidate = self._ga_candidates.add(number, rev, qa, entry.get("sent_by") or actor, session, time.time(),
+                                            origin=origin)
+        if topic:
+            self._ga_topics.update(number, candidate=candidate)
+        else:
+            # Keep a marker even after trimming the candidate: never reopen a closed decision.
+            self._ga_tickets.update(number, candidate_rev=rev)
+        logger.info("Candidate %d created for %s %d rev %d", candidate, origin, number, rev)
         await self._ga_candidate_preview(candidate, reply_to)
 
     async def _ga_candidate_preview(self, number: int, reply_to=None) -> None:
@@ -2139,9 +2197,10 @@ class GroupAdminQQAdapter(QQAdapter):
             return
         kind, target = row["session"].split(":", 1)
         ticket, rev = row["ticket"], row["rev"]
+        ref = f"q{ticket}" if row.get("origin") == "topic" else str(ticket)
         buttons = [{"id": f"kc-{op}", "group_id": f"kc-{number}",
                     "render_data": {"label": label, "visited_label": "已点击", "style": style},
-                    "action": {"type": 1, "data": f"kc:{op}:{number}:{ticket}:{rev}", "click_limit": 1,
+                    "action": {"type": 1, "data": f"kc:{op}:{number}:{ref}:{rev}", "click_limit": 1,
                                "permission": {"type": 2}, "unsupport_tips": "请使用支持按钮的 QQ 客户端"}}
                    for op, label, style in (("ok", "✅ 确认入库", 1), ("no", "❌ 不入库", 0))]
         keyboard = _Keyboard({"content": {"rows": [{"buttons": buttons}]}})
@@ -2235,15 +2294,15 @@ class GroupAdminQQAdapter(QQAdapter):
                               ga.CANDIDATE_UNKNOWN_ROLE.format(command.number))
                 return
             actor = await self._ga_actor(group, operator)
-        await self._ga_candidate_decide(command.op, command.number, (command.ticket, command.rev), session, actor,
-                                        operator, respond)
+        bound = command.origin, command.ticket, command.rev
+        await self._ga_candidate_decide(command.op, command.number, bound, session, actor, operator, respond)
 
     async def _ga_candidate_text(self, op: str, number: int, session: str, actor: str, operator: str,
                                  respond) -> None:
         """确认入库 C / 不入库 C (#99), from someone already checked to be a manager right now (the role
         in their message). Same checks as the card's buttons, bound to the candidate's own version."""
         row = self._ga_candidates.get(number)
-        bound = (row["ticket"], row["rev"]) if row else None
+        bound = (row.get("origin", "ticket"), row["ticket"], row["rev"]) if row else None
         await self._ga_candidate_decide(op, number, bound, session, actor, operator, respond)
 
     async def _ga_candidate_decide(self, op: str, number: int, bound: Optional[tuple], session: str, actor: str,
@@ -2251,28 +2310,38 @@ class GroupAdminQQAdapter(QQAdapter):
         if not bound or not self._ga_candidates.get(number):
             await respond(f"候选 {number} 不存在或已失效。")
             return
-        ticket, rev = bound
+        origin, ticket, rev = bound
+        topic = origin == "topic"
+        stale = f"补答 {ticket} 的候选已失效。" if topic else ga.format_stale_button(ticket)
         keyboard = None
         lock = self._ga_candidate_locks.setdefault(number, asyncio.Lock())
         async with lock:
             row = self._ga_candidates.current(number)
-            if not row or (row["ticket"], row["rev"]) != (ticket, rev):
+            if not row or (row.get("origin", "ticket"), row["ticket"], row["rev"]) != bound:
                 logger.warning("Candidate button click refused: mismatched candidate %d", number)
-                text = ga.format_stale_button(ticket)
+                text = stale
             elif row["session"] != session or self._ga_candidate_session() != session:
                 logger.warning("Candidate button click refused: wrong session for candidate %d", number)
                 text = ga.CANDIDATE_WRONG_SESSION
             elif row["state"] == "written" and not self._ga_learned.get(row["learned"]):
                 text = f"候选 {number} 已处理，知识 {row['learned']} 已删除或不在本地记录中，不会再写入。"
             elif row["state"] != "pending":
+                if (topic and row["state"] == "expired" and self._ga_topics.eligible(ticket, rev)
+                        and self._ga_topics.get(ticket).get("candidate") == number):
+                    self._ga_topics.update(ticket, state="open")
                 text = ga.format_candidate_already(number, row)
-            elif not self._ga_still_sent(ticket, rev):
+            elif (not self._ga_candidate_valid(origin, ticket, rev)
+                  or topic and self._ga_topics.get(ticket).get("candidate") != number):
                 self._ga_candidates.update(number, state="withdrawn")
-                text = ga.format_stale_button(ticket)
+                text = stale
             elif op == "no":
                 self._ga_candidates.update(number, state="rejected", decided_by=actor, decided_at=time.time())
                 logger.info("Candidate %d rejected by %s", number, operator[:8])
-                text = ga.format_candidate_rejected(number)
+                if topic:
+                    self._ga_topics.update(ticket, state="open")
+                    text = f"候选 {number} 不入库。问题 {ticket} 可以重新补答。"
+                else:
+                    text = ga.format_candidate_rejected(number)
             elif not self._kb.enabled:
                 text = ga.CANDIDATE_NO_KB
             else:
@@ -2285,16 +2354,21 @@ class GroupAdminQQAdapter(QQAdapter):
         """Only called by a confirmed click under the candidate lock, after persisting writing."""
         ticket, rev = row["ticket"], row["rev"]
         store = self._ga_candidates
-        if not self._ga_still_sent(ticket, rev):
+        origin = row.get("origin", "ticket")
+        topic = origin == "topic"
+        if not self._ga_candidate_valid(origin, ticket, rev):
             store.update(number, state="withdrawn")
             return ga.format_stale_button(ticket), None
-        problems = self._ga_candidate_privacy(self._ga_tickets.get(ticket) or {}, row)
+        problems = self._ga_candidate_privacy({} if topic else self._ga_tickets.get(ticket) or {}, row)
         if problems:  # a candidate saved before #99, or one the rules have since learned to catch
             store.update(number, state="unsafe")
+            if topic:
+                self._ga_topics.update(ticket, state="open")
+                return f"补答 {ticket} 没法可靠脱敏，不入库，请重新补答。", None
             self._ga_tickets.update(ticket, learn_status="unsafe", learn_rev=rev)
             logger.warning("Candidate %d not written: unsafe (%s)", number, ",".join(problems))
             return ga.format_candidate_unsafe(ticket, problems), None
-        source = f"{kb.LEARNED_SOURCE_PREFIX} {ticket}"
+        source = f"{kb.TOPIC_SOURCE_PREFIX if topic else kb.LEARNED_SOURCE_PREFIX} {ticket}"
         replaced = None
         try:
             replaced = await self._ga_replace_target(row)
@@ -2310,32 +2384,46 @@ class GroupAdminQQAdapter(QQAdapter):
         except kb.KbWriteSkipped:
             logger.warning("Candidate %d not kept by LMU (duplicate, or its embedding failed)", number)
             store.update(number, state="skipped")
+            if topic:
+                self._ga_topics.update(ticket, state="open")
+                return ga.format_learn_skipped_by_lmu(ticket).replace("工单", "补答"), None
             self._ga_tickets.update(ticket, learn_status="skipped", learn_rev=rev)
             return ga.format_learn_skipped_by_lmu(ticket), None
         except Exception as exc:
             logger.warning("Candidate %d write failed (%s)", number, type(exc).__name__)
+            if topic:
+                # QQ limits each button to one click. Reissue the same candidate with the original TTL.
+                store.update(number, state="pending", decided_by="", decided_at=None, message_id="")
+                await self._ga_candidate_preview(number)
+                return f"补答 {ticket} 没写进知识库，请再点一次确认入库。", None
             if not self._ga_still_sent(ticket, rev):
                 store.update(number, state="withdrawn")
                 return ga.format_stale_button(ticket), None
             store.update(number, state="failed")
             return ga.format_candidate_already(number, row), None
-        if not self._ga_still_sent(ticket, rev):
+        if not topic and not self._ga_still_sent(ticket, rev):
             removed, text = await self._ga_undo_write(ticket, rev, row_id, replaced, row["answer"])
             store.update(number, state="withdrawn" if removed else "unverified", row_id=row_id or "")
             if not removed:  # #99: the ticket remembers it too, should the candidate be trimmed
                 self._ga_tickets.update(ticket, learn_status="unverified", learn_rev=rev)
             return text, None
-        learned = self._ga_learned.add(row["question"], row["answer"], row_id or "", ticket,
-                                       row["decided_by"], time.time(), replaced=replaced)
-        self._ga_tickets.update(ticket, learn_status="learned" if row_id else "unverified",
-                                learned_number=learned, learn_rev=rev)
+        learned = self._ga_learned.add(row["question"], row["answer"], row_id or "", 0 if topic else ticket,
+                                       row["decided_by"], time.time(), replaced=replaced, topic=ticket if topic else 0)
+        if topic:
+            self._ga_topics.update(ticket, state="answered", learned=learned, closed_at=time.time(),
+                                   unverified=not row_id)
+        else:
+            self._ga_tickets.update(ticket, learn_status="learned" if row_id else "unverified",
+                                    learned_number=learned, learn_rev=rev)
         store.update(number, state="written" if row_id else "unverified", learned=learned, row_id=row_id or "")
         if not row_id:
             logger.warning("Candidate %d write unconfirmed (learned %d)", number, learned)
+            if topic:
+                return ga.format_candidate_already(number, row), None
             return ga.format_learn_unknown(ticket, learned, row), None
         logger.info("Candidate %d written into the knowledge base as learned %d (row %s)", number, learned, row_id)
         text = ga.format_learned_replaced(ticket, learned, row) if replaced else ga.format_learned(ticket, learned, row, True)
-        return text, self._ga_forget_keyboard(learned)
+        return (text.replace("工单", "补答", 1) if topic else text), self._ga_forget_keyboard(learned)
 
     async def _ga_replace_target(self, row: dict) -> Optional[dict]:
         """The row this candidate changes in place (#102), read again just before writing: None when
@@ -2355,6 +2443,12 @@ class GroupAdminQQAdapter(QQAdapter):
             return None
         return self._ga_original_of(current)
 
+    @staticmethod
+    def _ga_learned_source(entry):
+        if entry.get("topic"):
+            return f"{kb.TOPIC_SOURCE_PREFIX} {entry['topic']}"
+        return f"{kb.LEARNED_SOURCE_PREFIX} {entry.get('ticket')}"
+
     def _ga_known_overwrite(self, row_id: Optional[str]) -> Optional[dict]:
         """pushData can land on an existing row: LMU itself rewrites a near-duplicate in place when the
         new text is 15% longer (generateVector). When that row is one of ours, keep what it held so
@@ -2366,7 +2460,7 @@ class GroupAdminQQAdapter(QQAdapter):
                 replaced = entry.get("replaced")
                 original = replaced if isinstance(replaced, dict) else {
                     "question": entry.get("question"), "answer": entry.get("answer"),
-                    "source": f"{kb.LEARNED_SOURCE_PREFIX} {entry.get('ticket')}"}
+                    "source": self._ga_learned_source(entry)}
                 logger.info("Row %s was an existing row LMU rewrote in place", row_id)
                 return dict(original, id=str(row_id))
         return None
@@ -2432,7 +2526,7 @@ class GroupAdminQQAdapter(QQAdapter):
         if entry is None:
             return f"没有编号 {learned} 的知识（发「{ga.LEARNED_LIST_COMMAND}」看编号）。"
         if not entry.get("row_id"):
-            return f"知识 {learned} 写入时没查到它在知识库里的编号，请到 LMU 后台删（来源是「{kb.LEARNED_SOURCE_PREFIX} {entry.get('ticket')}」）。"
+            return f"知识 {learned} 写入时没查到它在知识库里的编号，请到 LMU 后台删（来源是「{self._ga_learned_source(entry)}」）。"
         replaced = entry.get("replaced") if isinstance(entry.get("replaced"), dict) else None
         try:
             restored = await self._ga_remove_row(entry["row_id"], replaced, entry.get("answer") or "")
@@ -2440,8 +2534,9 @@ class GroupAdminQQAdapter(QQAdapter):
             logger.warning("Learned %d %s failed (%s)", learned, "restore" if replaced else "delete",
                            type(exc).__name__)
             if replaced:
-                return (f"知识 {learned} 没恢复成原来那条。请到 LMU 后台按来源「{kb.LEARNED_SOURCE_PREFIX} "
-                        f"{entry['ticket']}」找到它，改回原来的答案。")
+                return (f"知识 {learned} 没恢复成原来那条。请到 LMU 后台按来源「{self._ga_learned_source(entry)}」找到它，改回原来的答案。")
+            if entry.get("topic"):
+                return f"知识 {learned} 没删掉，请到 LMU 后台按来源「{self._ga_learned_source(entry)}」核对。"
             return f"知识 {learned} 没删掉。" + ga.format_recall_check(entry["ticket"])
         self._ga_learned.pop(learned)
         ticket = self._ga_tickets.get(int(entry.get("ticket") or 0)) if entry.get("ticket") else None
@@ -2453,6 +2548,147 @@ class GroupAdminQQAdapter(QQAdapter):
         if not restored:
             return f"知识 {learned} 已撤销。知识库里那条后来又被别的工单改过，保留现在的内容，没有{'改回去' if replaced else '删掉'}。"
         return f"知识 {learned} 已撤销，知识库里那条恢复成原来的了。" if replaced else f"知识 {learned} 已从知识库删掉。"
+
+    # ── Frequently asked questions (#89) ──
+
+    async def _ga_group_questions(self, rows, cfg):
+        raw = await self._ga_llm_text("qq_question_digest", qd.messages(rows), max_tokens=12000)
+        return qd.classify(raw, rows, cfg.order_prefix)
+
+    async def _ga_question_digest_tick(self, now):
+        cfg = self._ga_config()
+        rules = cfg.question_digest
+        if not rules:
+            return
+        self._ga_question_log.prune(now, rules.keep_days)
+        self._ga_refresh_topics(now)
+        week = ga.digest_week(now)
+        if not week:
+            return
+        state = self._ga_question_digest.load(week)
+        if state.get("week") == week or state["attempts"] >= 3 or now < state.get("retry_at", 0):
+            return
+        if "numbers" not in state:
+            monday, start, end = qd.week_window(now)
+            rows = self._ga_question_log.recent(start, end)
+            try:
+                groups = await self._ga_group_questions(rows, cfg) if rows else []
+            except Exception as exc:
+                state["attempts"] += 1
+                state["retry_at"] = now + 1800
+                self._ga_question_digest.pending(state)
+                logger.warning("Question digest: grouping failed (%s), attempt %d/3, %s", type(exc).__name__,
+                               state["attempts"], "giving up this week" if state["attempts"] == 3 else "retry in 30 min")
+                return
+            previous = (monday - timedelta(days=7)).isoformat()
+            state["numbers"] = self._ga_topics.select(groups, previous, now, rules)
+            self._ga_question_digest.pending(state)
+        report = self._ga_topics.report(state["numbers"], "上周")
+        if report:
+            if not await self._ga_notify(report, what="Weekly question digest"):
+                return
+            logger.info("Weekly question digest sent: %d topics", len(state["numbers"]))
+        self._ga_question_digest.save(week)
+
+    async def _ga_current_questions(self):
+        async with self._ga_question_lock:
+            cfg = self._ga_config()
+            rules = cfg.question_digest
+            if not rules:
+                return "高频问题周报没打开。"
+            now = time.time()
+            monday, _, start = qd.week_window(now)
+            cached = self._ga_question_cache
+            if cached and cached[0] == monday and 0 <= now - cached[1] < 600:
+                return cached[2]
+            self._ga_question_log.prune(now, rules.keep_days)
+            rows = self._ga_question_log.recent(start, now, inclusive=True)
+            if not rows:
+                report = "本周还没有问题记录。"
+            else:
+                try:
+                    groups = await self._ga_group_questions(rows, cfg)
+                except Exception as exc:
+                    logger.warning("Question digest: manual grouping failed (%s)", type(exc).__name__)
+                    report = "这次没能归类，请 10 分钟后再试。"
+                else:
+                    numbers = self._ga_topics.select(groups, monday.isoformat(), now, rules)
+                    report = self._ga_topics.report(numbers, "本周") or "本周还没有符合条件的高频问题。"
+            self._ga_question_cache = monday, time.time(), report
+            return report
+
+    def _ga_refresh_topics(self, now, *, startup=False):
+        """Repair an interrupted distillation on restart. Never reopen an uncertain LMU write."""
+        for n in self._ga_topics.numbers():
+            topic = self._ga_topics.get(n)
+            if topic["state"] != "answering":
+                continue
+            candidate = topic.get("candidate")
+            if not candidate and not startup:  # still distilling
+                continue
+            row = self._ga_candidates.current(candidate) if candidate else None
+            if row and (row.get("origin"), row["ticket"], row["rev"]) != ("topic", n, topic["rev"]):
+                row = None
+            if not row or row["state"] in ("expired", "rejected", "unsafe", "skipped", "withdrawn"):
+                self._ga_topics.update(n, state="open", candidate=None)
+            elif row["state"] in ("written", "unverified"):
+                self._ga_topics.update(n, state="answered", closed_at=now, learned=row.get("learned"),
+                                       unverified=row["state"] == "unverified")
+        rules = self._ga_config().question_digest
+        if rules:
+            self._ga_topics.prune(now, rules.keep_days)
+
+    async def _ga_question_command(self, command, actor, respond, reply_to):
+        op, n, draft = command
+        if op == "高频问题":
+            await respond(await self._ga_current_questions())
+            return
+        self._ga_refresh_topics(time.time())
+        topic = self._ga_topics.get(n)
+        if not topic:
+            await respond(f"没有编号 {n} 的高频问题。")
+        elif topic["state"] == "answered":
+            if topic.get("unverified"):
+                await respond(f"补答 {n} 写入结果待核对，请到 LMU 后台按来源「qq-bot补答 {n}」核对，不要重复入库。")
+            else:
+                await respond(f"问题 {n} 已经补答过了（知识 {topic['learned']}）。")
+        elif topic["state"] == "skipped":
+            await respond(f"问题 {n} 已跳过。")
+        elif op == "跳过":
+            candidate = topic.get("candidate") if topic["state"] == "answering" else None
+            row = self._ga_candidates.get(candidate) if candidate else None
+            if row and row["state"] == "writing":
+                await respond(f"问题 {n} 正在写入，不能跳过。")
+                return
+            self._ga_topics.update(n, state="skipped", closed_at=time.time())
+            if row and row["state"] in ("pending", "failed"):
+                self._ga_candidates.update(candidate, state="withdrawn")
+            await respond(f"问题 {n} 已跳过。")
+        elif topic["state"] == "answering":
+            await respond(f"问题 {n} 正在等确认入库。")
+            candidate = topic.get("candidate")
+            if candidate and not (self._ga_candidates.get(candidate) or {}).get("message_id"):
+                await self._ga_candidate_preview(candidate, reply_to)
+        elif not draft:
+            await respond(f"请发「补答 {n} 要告诉用户的话」。")
+        elif not self._kb.enabled:
+            await respond(ga.CANDIDATE_NO_KB)
+        else:
+            rev = topic["rev"] + 1
+            self._ga_topics.update(n, state="answering", rev=rev, candidate=None)
+            entry = dict(question="\n".join([topic["title"], *topic["samples"]]), draft=draft, drafted_by=actor)
+            try:
+                try:
+                    qa = await self._ga_distill(entry)
+                except Exception as exc:
+                    logger.warning("Topic %d distill failed (%s)", n, type(exc).__name__)
+                    await respond(f"问题 {n} 没整理成通用问答，没入库，请稍后重新补答。")
+                    return
+                if self._ga_topics.eligible(n, rev):
+                    await self._ga_prepare_candidate(n, rev, actor, respond, entry, qa, reply_to, origin="topic")
+            finally:
+                if self._ga_topics.eligible(n, rev) and not topic.get("candidate"):
+                    self._ga_topics.update(n, state="open")
 
     async def _ga_digest_tick(self, now: float) -> None:
         """Monday 10:00 (Beijing) or the first round after it: last week's learned Q&As to the admin
@@ -2648,6 +2884,10 @@ class GroupAdminQQAdapter(QQAdapter):
                 raise
             except Exception:
                 logger.exception("[%s] Weekly learned digest failed", self._log_tag)
+            try:
+                await self._ga_question_digest_tick(time.time())
+            except Exception as exc:
+                logger.warning("Weekly question digest failed (%s)", type(exc).__name__)
             try:
                 if self._ga_config().wakeup is None:  # off: no rounds, no file writes
                     continue

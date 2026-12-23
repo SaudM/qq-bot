@@ -91,6 +91,7 @@ class GroupAdminConfig:
     # issue #62: the team's group for notices and owner commands; "" = everything goes to the owner's DM
     admin_group: str = ""
     guide_cards: Optional["GuideCards"] = None  # issue #6: a tutorial card after answers citing a tutorial
+    question_digest: Optional["QuestionDigestRules"] = None
 
     @property
     def active(self) -> bool:
@@ -516,6 +517,37 @@ def is_closing(text: Any) -> bool:
     return True
 
 
+@dataclass(frozen=True)
+class QuestionDigestRules:
+    keep_days: int = 30
+    min_count: int = 3
+    max_topics: int = 10
+
+
+def parse_question_digest(raw: Any) -> Optional[QuestionDigestRules]:
+    if raw is None:
+        return None
+    if not isinstance(raw, dict):
+        logger.warning("QQ group admin: question_digest must be a mapping, disabled")
+        return None
+    if raw.get("enabled") is not True:
+        return None
+
+    def bounded(key, default, high):
+        try:
+            value = int(raw.get(key, default))
+        except (ValueError, TypeError, OverflowError):
+            logger.warning("QQ group admin: question_digest.%s invalid, using %d", key, default)
+            return default
+        result = max(1, min(value, high))
+        if value != result:
+            logger.warning("QQ group admin: question_digest.%s out of range, using %d", key, result)
+        return result
+
+    return QuestionDigestRules(bounded("keep_days", 30, 90), bounded("min_count", 3, 50),
+                               bounded("max_topics", 10, 20))
+
+
 def parse_config(data: Any) -> GroupAdminConfig:
     """Build a config from the parsed YAML mapping; raises ValueError on a wrong shape. A bad
     ``welcome_buttons`` only drops the buttons (logged), so review and welcome keep working."""
@@ -578,6 +610,7 @@ def parse_config(data: Any) -> GroupAdminConfig:
         order_prefix = DEFAULT_ORDER_PREFIX
     return GroupAdminConfig(
         wakeup=wakeup,
+        question_digest=parse_question_digest(data.get("question_digest")),
         welcome_buttons=welcome_buttons,
         followups=followups,
         guide_cards=guide_cards,
@@ -625,13 +658,14 @@ class ConfigFile:
                 self._config = parse_config(fast_safe_load(fh))
             logger.info(
                 "QQ group admin: config loaded from %s (active=%s, groups=%d, open_groups=%d, order_days=%d, rejects=%d, "
-                "welcome_button_rows=%d, followup_rules=%d, guide_cards=%d, spam_watch=%s, wakeup_followup=%s, admin_group=%s)",
+                "welcome_button_rows=%d, followup_rules=%d, guide_cards=%d, spam_watch=%s, wakeup_followup=%s, "
+                "admin_group=%s, question_digest=%s)",
                 self.path, self._config.active, len(self._config.groups), len(self._config.open_groups),
                 self._config.order_max_age_days,
                 len(self._config.reject_keywords), len(self._config.welcome_buttons), len(self._config.followups),
                 len(self._config.guide_cards.cards) if self._config.guide_cards else 0,
                 "on" if self._config.spam_watch else "off", "on" if self._config.wakeup else "off",
-                "on" if self._config.admin_group else "off")
+                "on" if self._config.admin_group else "off", "on" if self._config.question_digest else "off")
         except Exception as exc:
             logger.warning("QQ group admin: invalid config %s (%s); review/welcome inactive", self.path, exc)
             self._config = EMPTY_CONFIG
@@ -1374,6 +1408,7 @@ class _NumberedStore:
     and are never reused; records missing *key* fields are dropped on load."""
 
     KEY = "items"
+    EXTRA_MAPS = ()
     LABEL = "store"
     REQUIRED = "member_openid"  # records without this field are dropped on load
 
@@ -1389,6 +1424,9 @@ class _NumberedStore:
             with open(self.path, encoding="utf-8") as fh:
                 raw = json.load(fh)
             if isinstance(raw, dict) and isinstance(raw.get(self.KEY), dict):
+                for key in self.EXTRA_MAPS:
+                    if isinstance(raw.get(key), dict):
+                        data[key] = raw[key]
                 data[self.KEY] = {str(k): v for k, v in raw[self.KEY].items()
                                   if str(k).isdigit() and isinstance(v, dict) and v.get(self.REQUIRED)}
                 data["next_id"] = max(int(raw.get("next_id") or 1),
@@ -1956,7 +1994,7 @@ CANDIDATES_FILENAME = "qq_learn_candidates.json"
 CANDIDATE_TTL_SECONDS = 24 * 3600
 CANDIDATE_MAX_ENTRIES = 500
 CANDIDATE_PREFIX = "kc:"
-_CANDIDATE_DATA_RE = re.compile(r"kc:(ok|no):([1-9][0-9]{0,18}):([1-9][0-9]{0,18}):([0-9]{1,19})")
+_CANDIDATE_DATA_RE = re.compile(r"kc:(ok|no):([1-9][0-9]{0,18}):(q?)([1-9][0-9]{0,18}):([0-9]{1,19})")
 
 
 @dataclass(frozen=True)
@@ -1965,12 +2003,14 @@ class CandidateCommand:
     number: int
     ticket: int
     rev: int
+    origin: str = "ticket"
 
 
 def parse_candidate_data(data: str) -> Optional[CandidateCommand]:
     match = _CANDIDATE_DATA_RE.fullmatch(data or "")
     if match:
-        return CandidateCommand(match[1], int(match[2]), int(match[3]), int(match[4]))
+        return CandidateCommand(match[1], int(match[2]), int(match[4]), int(match[5]),
+                                "topic" if match[3] else "ticket")
     return None
 
 
@@ -1979,12 +2019,13 @@ class CandidateStore(_NumberedStore):
     LABEL = "learning candidates"
     REQUIRED = "ticket"
 
-    def add(self, ticket: int, rev: int, qa: dict, by: str, session: str, now: float) -> int:
+    def add(self, ticket: int, rev: int, qa: dict, by: str, session: str, now: float, *,
+            origin: str = "ticket") -> int:
         number = self._new_number()
         scope = qa.get("scope") or ""
         answer = qa["answer"] + (f"\n适用范围：{scope}" if scope else "")
         self._load()[self.KEY][str(number)] = {
-            "ticket": ticket, "rev": rev, "question": qa["question"], "answer": answer, "scope": scope,
+            "origin": origin, "ticket": ticket, "rev": rev, "question": qa["question"], "answer": answer, "scope": scope,
             "state": "pending", "created_at": now, "expires_at": now + CANDIDATE_TTL_SECONDS,
             "by": by, "message_id": "", "session": session, "decided_by": "", "decided_at": None,
             "learned": None, "row_id": "",
@@ -2026,7 +2067,8 @@ class CandidateStore(_NumberedStore):
         if row is not None:
             row.update(fields)
             if fields.get("state") == "withdrawn":
-                logger.info("Candidate %d withdrawn for ticket %d rev %d", number, row["ticket"], row["rev"])
+                logger.info("Candidate %d withdrawn for %s %d rev %d", number, row.get("origin", "ticket"),
+                            row["ticket"], row["rev"])
             self._save()
 
     def recover(self) -> list:
@@ -2048,13 +2090,14 @@ class CandidateStore(_NumberedStore):
 
     def for_ticket(self, ticket: int, rev: int) -> Optional[int]:
         return next((int(k) for k, row in self._load()[self.KEY].items()
-                     if row["ticket"] == ticket and row["rev"] == rev), None)
+                     if row.get("origin", "ticket") == "ticket" and row["ticket"] == ticket and row["rev"] == rev), None)
 
     def withdraw_pending(self, ticket: int) -> bool:
         changed = False
         for number in self.numbers():
             row = self.get(number)
-            if row["ticket"] == ticket and self.current(number)["state"] == "pending":
+            if (row.get("origin", "ticket") == "ticket" and row["ticket"] == ticket
+                    and self.current(number)["state"] == "pending"):
                 self.update(number, state="withdrawn")
                 changed = True
         return changed
@@ -2065,7 +2108,8 @@ def format_candidate(candidate_no: int, ticket: int, rev: int, qa: dict) -> str:
     answer = qa["answer"].removesuffix(f"\n适用范围：{scope}") if scope else qa["answer"]
     old = qa.get("replaces") if isinstance(qa.get("replaces"), dict) else None
     title = "📚 待确认入库 · 修改知识库已有条目" if old else "📚 待确认入库"
-    lines = [f"{title} · 工单 {ticket} · 第 {rev} 版（尚未写入）"]
+    label = "补答" if qa.get("origin") == "topic" else "工单"
+    lines = [f"{title} · {label} {ticket} · 第 {rev} 版（尚未写入）"]
     if old:  # #102: LMU would drop a second row with the same question; this one changes the first
         lines += [f"知识库里已经有这个问题，确认后替换原来那条：",
                   f"原来的答：{escape_markup(excerpt(old.get('answer'), 300))}", "新的："]
@@ -2186,6 +2230,14 @@ def format_candidate_restart(number: int, ticket: int) -> str:
 
 def format_candidate_already(number: int, row: dict, *, manual: bool = False) -> str:
     ticket, state, learned = row["ticket"], row["state"], row.get("learned")
+    if row.get("origin") == "topic":
+        if state == "written":
+            return f"问题 {ticket} 已经补答过了（知识 {learned}）。"
+        if state == "unverified":
+            ref = f"（知识 {learned}）" if learned else ""
+            return f"补答 {ticket} 写入结果待核对{ref}，请到 LMU 后台按来源「qq-bot补答 {ticket}」核对，不要重复入库。"
+        if state not in ("writing", "expired", "rejected"):
+            return f"补答 {ticket} 的候选已失效。"
     if state == "writing":
         return f"候选 {number} 正在处理，请稍等。"
     if state == "written":
@@ -2331,13 +2383,15 @@ class LearnedStore(_NumberedStore):
     REQUIRED = "question"
 
     def add(self, question: str, answer: str, row_id: str, ticket: int, by: str, now: float,
-            replaced: Optional[dict] = None) -> int:
+            replaced: Optional[dict] = None, *, topic: int = 0) -> int:
         """*replaced*: the row LMU had before this one overwrote it in place (#102), restored by
         删知识 N instead of deleting the row."""
         data = self._load()
         number = self._new_number()
         data[self.KEY][str(number)] = {"question": question, "answer": answer, "row_id": str(row_id or ""),
                                        "ticket": int(ticket), "by": by, "at": int(now)}
+        if topic:
+            data[self.KEY][str(number)]["topic"] = topic
         if replaced:
             data[self.KEY][str(number)]["replaced"] = {k: str(replaced.get(k) or "")
                                                       for k in ("question", "answer", "source")}
@@ -2358,7 +2412,8 @@ class LearnedStore(_NumberedStore):
 def format_learned_list(rows) -> str:
     if not rows:
         return "还没有通过工单写进知识库的内容。"
-    lines = [f"通过工单写进知识库的内容（最近 {len(rows)} 条，删掉一条回复：删知识 N）："]
+    source = "工单和补答" if any(e.get("topic") for _, e in rows) else "工单"
+    lines = [f"通过{source}写进知识库的内容（最近 {len(rows)} 条，删掉一条回复：删知识 N）："]
     for number, entry in rows:
         lines.append(f"{number}. {beijing_time(entry.get('at'))} {escape_markup(entry.get('by')) or ''}："
                      f"{escape_markup(excerpt(entry.get('question'), 40))}"
@@ -2854,6 +2909,7 @@ ADMIN_GROUP_HELP = "\n".join([
     f"- {SPAM_STATS_COMMAND} / {SELF_CHECK_COMMAND}",
     "- 引用转人工工单回一句（或：回复 N 内容）：我润色后发给提问人（只有本群群主和管理员能用）",
     "- 发送 N / 不发 N / 撤回 N：处理工单 N 的草稿、撤回发错的回答；入库 N：重新获取待确认入库卡片（只有本群群主和管理员能用）",
+    "- 高频问题 / 补答 N 内容 / 跳过 N：查看本周问题、提交待确认问答或跳过（本群群主和管理员）",
     f"- {LEARNED_LIST_COMMAND} / 删知识 N：看、删写进知识库的内容（删只有本群群主和管理员能用）",
     "发「使用说明」看每个功能怎么用。",
 ])
@@ -2883,6 +2939,10 @@ ADMIN_GROUP_GUIDE = "\n".join([
     "按钮没反应时发：确认入库 C / 不入库 C（C 是卡片上的候选号）。整理出来带邮箱、电话、长数字、外链或昵称的不入库。"
     "只适用于这个人的（比如「已经给你退款了」）不入库。写错了点「🗑 删掉」或发：删知识 N。"
     f"{LEARNED_LIST_COMMAND}：看写进去的内容；每周一上午我会把上周入库的发一份清单。",
+    "",
+    "高频问题（群主和管理员）",
+    "周一 10 点起发上周问得多又没答好的问题。发「高频问题」看本周，发「补答 N 内容」给出通用答案，"
+    "点待确认入库卡片上的「✅ 确认入库」才写入。发「跳过 N」略过这题。题号和工单号分开。",
     "",
     "3. 踢人和黑名单",
     "- 已经进群、但申请内容命中拒绝名单的人会发到这里：点「🚫 踢出 / ⛔ 踢出并拉黑 / 忽略」，或者 @我 发：踢出 N / 踢出拉黑 N / 忽略 N",
