@@ -570,10 +570,42 @@ class GroupAdminQQAdapter(QQAdapter):
             return
         if await self._ga_wakeup_intake(cfg, user_openid, content, msg_id):
             return
+        if user_openid and self._is_dm_intake_allowed(user_openid) \
+                and ga.nothing_to_read(content, bool(d.get("attachments"))):
+            # Issue #87, private chats too: only a face / emoji / 「暂不能查看该消息内容」 -> ask again, no model call
+            logger.info("[%s] Private message with nothing to read not answered: user=%s", self._log_tag,
+                        user_openid[:8])
+            try:
+                await self._send_c2c_text(user_openid, ga.NOTHING_TO_READ_REPLY, reply_to=msg_id)
+            except Exception as exc:
+                logger.warning("[%s] Could not ask for the private message again: %s", self._log_tag, exc)
+            return
         if content and not content.lstrip().startswith("/") and self._kb.enabled \
                 and user_openid and self._is_dm_intake_allowed(user_openid):
             content = await self._ga_with_kb(content, content)
         await super()._handle_c2c_message(d, msg_id, content, author, timestamp)
+
+    # ── No server files in replies ──
+    # Hermes uploads any server file a reply names (a bare absolute path, or a MEDIA:<path> tag) as an
+    # attachment, unless it is on a short system/credential denylist. The plugin's own data files
+    # (tickets, join requests, reject list) are not on that list, and this bot never needs to send a
+    # local file (guide cards use URLs). So a reply never carries one: the path or tag is taken out of
+    # the text and nothing is uploaded. Seen 12-19: the model wrote a user's cached screenshot path in
+    # raw tool-call markup and the screenshot went back to the user.
+
+    @staticmethod
+    def extract_media(content: str) -> tuple[list, str]:
+        found, cleaned = QQAdapter.extract_media(content)
+        if found:
+            logger.warning("Reply named %d MEDIA file(s); not delivered", len(found))
+        return [], cleaned
+
+    @staticmethod
+    def extract_local_files(content: str) -> tuple[list, str]:
+        found, cleaned = QQAdapter.extract_local_files(content)
+        if found:
+            logger.warning("Reply named %d local file(s); not delivered", len(found))
+        return [], cleaned
 
     _GA_FOLLOWUPS_KEY = "_ga_followups"
     _GA_FEEDBACK_KEY = "_ga_feedback"
@@ -1790,9 +1822,9 @@ class GroupAdminQQAdapter(QQAdapter):
                 await respond(f"工单 {number} 的草稿不发了。")
                 return
             label = await self._ga_group_label(entry.get("group_openid", ""))
-            if ga.ticket_expired(entry, time.time()):
-                logger.info("[%s] Ticket %d %s: past the reply window", self._log_tag, number, command.op)
-                await respond(ga.format_ticket_expired(number, entry, label))
+            if not entry.get("msg_id"):
+                logger.info("[%s] Ticket %d %s: missing question id", self._log_tag, number, command.op)
+                await respond(ga.format_ticket_missing_id(number, entry, label))
                 return
             if command.op == "send":
                 if entry.get("status") != "drafted" or not entry.get("draft"):
@@ -1872,6 +1904,20 @@ class GroupAdminQQAdapter(QQAdapter):
         """``{"reply": words for the asker}`` or ``{"not_answer": why}`` (see ``ga.parse_rewrite``)."""
         return ga.parse_rewrite(await self._ga_llm_text("qq_ticket_reply", messages))
 
+    async def _ga_send_group_quoted(self, group_openid: str, text: str, quote_id: str):
+        """Send an active group message and return (result, quoted). Never set passive msg_id."""
+        path = self._messages_path("group", group_openid)
+        body = self._build_text_body(text, None)
+        reference = {"message_id": quote_id, "ignore_get_message_error": True}
+        try:
+            return await self._post_message(path, {**body, "message_reference": reference}), True
+        except RuntimeError as exc:
+            if not str(exc).startswith("QQ Bot API error [400]"):
+                raise
+            logger.warning("[%s] QQ refused active quote for group=%s [400]; retrying without quote",
+                           self._log_tag, group_openid[:8])
+        return await self._post_message(path, body), False
+
     async def _ga_ticket_send(self, number: int, entry: dict, label: str, actor: str, respond) -> bool:
         """Post ticket N's current draft in the customer group (under the ticket's lock); True when it
         went out. Learning is the caller's next step, after the lock."""
@@ -1880,8 +1926,15 @@ class GroupAdminQQAdapter(QQAdapter):
         text = draft
         if self._markdown_support and _OPENID_RE.match(member):
             text = f'<qqbot-at-user id="{member}" /> {draft}'
+        age = time.time() - float(entry.get("asked_at") or 0)
+        active = age >= ga.TICKET_REPLY_SECONDS - ga.TICKET_REPLY_MARGIN_SECONDS
         try:
-            result = await self._send_group_text(group_openid, text, reply_to=entry.get("msg_id") or None)
+            if active:
+                result, quoted = await self._ga_send_group_quoted(group_openid, text, entry["msg_id"])
+                mode = "active, quoted" if quoted else "active, no quote"
+            else:
+                result = await self._send_group_text(group_openid, text, reply_to=entry["msg_id"])
+                mode = "passive"
             if getattr(result, "success", True) is False:
                 raise RuntimeError("QQ 未确认发送成功")
         except Exception as exc:
@@ -1894,8 +1947,9 @@ class GroupAdminQQAdapter(QQAdapter):
                                         sent_msg_id=sent_id, sent_rev=rev, learned_number=None,
                                         learn_status="", learn_rev=None) or entry
         self._ga_chat.record(group_openid, BOT_SPEAKER, kb.neutralize_tags(draft), time.time())
-        logger.info("[%s] Ticket %d reply (rev %d) sent to group=%s", self._log_tag, number, rev, group_openid[:8])
-        await respond(ga.format_ticket_sent(number, entry, label, draft, actor),
+        logger.info("[%s] Ticket %d reply (rev %d) sent to group=%s (%s)", self._log_tag, number, rev,
+                    group_openid[:8], mode)
+        await respond(ga.format_ticket_sent(number, entry, label, draft, actor, active_age=age if active else None),
                       keyboard=self._ga_recall_keyboard(number, rev) if sent_id else None)
         return True
 

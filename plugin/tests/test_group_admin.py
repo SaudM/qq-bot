@@ -3276,6 +3276,19 @@ def test_wakeup_store_opt_out_prune_and_failures():
         assert store.get(MEMBER) == {}
 
 
+def test_private_message_with_nothing_to_read_is_not_answered(caplog):
+    with tmpdir() as t, caplog.at_level(logging.INFO):
+        env = _wakeup_env(t)
+        msg = env.c2c_message('<faceType=1,faceId="15",ext="eA==">', user=MEMBER)
+        env.c2c_message("😂？", user=MEMBER)
+        assert env.ingested == [] and env.c2c[0] == (MEMBER, ga.NOTHING_TO_READ_REPLY, msg) and len(env.c2c) == 2
+        assert f"Private message with nothing to read not answered: user={MEMBER[:8]}" in caplog.text
+        env.c2c_message("报错 401 了怎么办", user=MEMBER)  # a real question still goes through
+        asyncio.run(env.adapter._handle_c2c_message(  # so does a file or image without text
+            {"id": "f1", "attachments": [{"content_type": "file", "url": "u"}]}, "f1", "", {"user_openid": MEMBER}, ""))
+        assert [m[1] for m in env.ingested] == ["报错 401 了怎么办", ""] and len(env.c2c) == 2
+
+
 def test_private_error_question_queues_a_follow_up_and_is_still_answered(caplog):
     with tmpdir() as t, caplog.at_level(logging.INFO):
         env = _wakeup_env(t)
@@ -4177,6 +4190,62 @@ def test_failure_notice_goes_to_the_admin_group_when_configured():
         assert env.c2c == []
 
 
+DSML_REPLY = ('<｜DSML｜ calls>\n<｜DSML｜ invoke name="vision_analyze">\n'
+              '<｜DSML｜ parameter name="image_url" string="true">{path}</｜DSML｜ parameter>\n'
+              '</｜DSML｜ invoke>\n</｜DSML｜ calls>')
+
+
+def test_raw_tool_call_markup_gets_the_failure_reply_in_a_private_chat(caplog):
+    with tmpdir() as t:
+        env = _buttons_env(t)
+        with caplog.at_level(logging.WARNING):
+            _final_event(env, "看下这个", DSML_REPLY.format(path="/tmp/x.jpg"), chat=MEMBER, chat_type="c2c")
+        assert env.c2c[0] == (MEMBER, ga.FAILURE_REPLY_C2C, "m1")
+        assert "DSML" not in env.c2c[0][1] and "模型输出了工具调用标记" in env.c2c[1][1]
+        assert "Model failure reply replaced for c2c" in caplog.text
+
+
+def test_tool_call_markup_detection():
+    for text in (DSML_REPLY.format(path="/x.png"), "前面\n< | DSML | calls>", "</｜DSML｜ invoke>"):
+        assert ga.failure_detail(text) == ga.TOOL_MARKUP_DETAIL, text
+    for text in ("DSML 是什么？", "用 <think> 标签", "｜DSML｜", "a | b"):
+        assert ga.failure_detail(text) is None, text
+
+
+def test_replies_never_deliver_server_files(tmp_path, caplog):
+    secret = tmp_path / "qq_support_tickets.json"
+    secret.write_text("{}")
+    shot = tmp_path / "shot.png"
+    shot.write_bytes(b"png")
+    with caplog.at_level(logging.WARNING):
+        for text in (f"看这里 {secret} 和 {shot}", f"MEDIA:{secret}\n结果", f"MEDIA:{shot}"):
+            files, cleaned = gaa.GroupAdminQQAdapter.extract_local_files(text)
+            assert files == [] and str(secret) not in cleaned and str(shot) not in cleaned or "MEDIA:" in text
+            media, cleaned = gaa.GroupAdminQQAdapter.extract_media(text)
+            assert media == []
+            if "MEDIA:" in text:
+                assert "MEDIA:" not in cleaned
+    # the bundled adapter would have picked them up: this is what the override stops
+    assert gaa.QQAdapter.extract_local_files(f"看这里 {secret}")[0] == [str(secret)]
+    assert "local file(s); not delivered" in caplog.text and "MEDIA file(s); not delivered" in caplog.text
+    assert str(secret) not in caplog.text
+
+
+def test_hermes_response_extraction_attaches_nothing(tmp_path):
+    """The 12-19 case through Hermes' own split of a reply into text and attachments."""
+    shot = tmp_path / "doc_shot.jpg"
+    shot.write_bytes(b"jpg")
+    with tmpdir() as t:
+        env = _buttons_env(t)
+        from gateway.platforms.base import MessageEvent
+        event = MessageEvent(text="看图", source=MEMBER)
+        out = asyncio.run(env.adapter._extract_response_content(
+            DSML_REPLY.format(path=shot) + f"\nMEDIA:{shot}", event, "sk", is_ephemeral_response=False))
+        assert out.images == [] and out.media_files == [] and out.local_files == []
+        assert str(shot) not in out.text_content and "MEDIA:" not in out.text_content
+        assert ga.failure_detail(out.text_content) == ga.TOOL_MARKUP_DETAIL  # then the fallback reply
+
+
 def test_ordinary_answers_are_untouched():
     with tmpdir() as t:
         env = _buttons_env(t)
@@ -4579,14 +4648,110 @@ def test_forget_button_and_learned_list():
         assert env.kb.deleted == [] and f"来源是「qq-bot工单 {number}」" in env.group_sends[-1][1]
 
 
-def test_tickets_older_than_an_hour_are_left_to_the_team():
+def _ticket_posts(env, *errors):
+    """Capture customer POSTs after opening the ticket, optionally refusing the first attempts."""
+    bodies = []
+
+    async def post(path, body):
+        assert path == f"/v2/groups/{GROUP}/messages"
+        bodies.append(body)
+        if len(bodies) <= len(errors):
+            raise RuntimeError(f"QQ Bot API error [{errors[len(bodies) - 1]}] {path}: refused")
+        return SendResult(success=True, message_id="customer-reply")
+
+    env.adapter._post_message = post
+    return bodies
+
+
+def test_ticket_before_margin_keeps_passive_msg_id_and_quote(caplog):
+    with tmpdir() as t:
+        env = _ticket_env(t, kb_writer=False)
+        _, ticket = _open_ticket(env, asked_ago=57 * 60)
+        del env.adapter._send_group_text  # exercise the bundled sender down to the fake POST
+        env.posts.clear()
+        with caplog.at_level(logging.INFO):
+            _quote(env, "让他用国际站", ticket)
+        [body] = [b for path, b in env.posts if path == f"/v2/groups/{GROUP}/messages"]
+        assert body["msg_id"] == "QMSG1"
+        assert body["message_reference"] == {"message_id": "QMSG1", "ignore_get_message_error": True}
+        assert "(passive)" in caplog.text
+
+
+@pytest.mark.parametrize("age,when", [(58 * 60, "已接近"), (5 * 86400, "已超过")])
+def test_old_ticket_sends_active_quote_and_keeps_recall_and_candidate(age, when, caplog):
     with tmpdir() as t:
         env = _ticket_env(t)
-        number, ticket = _open_ticket(env, asked_ago=ga.TICKET_REPLY_SECONDS - 60)
-        env.adapter._ga_tickets.update(number, asked_at=time.time() - ga.TICKET_REPLY_SECONDS - 10)
+        number, ticket = _open_ticket(env)
+        env.adapter._ga_tickets.update(number, asked_at=time.time() - age)
+        bodies = _ticket_posts(env)
+        with caplog.at_level(logging.INFO):
+            _quote(env, "让他用国际站", ticket)
+        [body] = bodies
+        assert "msg_id" not in body and _to_customers(env) == []
+        assert body["message_reference"] == {"message_id": "QMSG1", "ignore_get_message_error": True}
+        assert body["markdown"]["content"] == f'<qqbot-at-user id="{MEMBER}" /> {DRAFT}'
+        entry = env.adapter._ga_tickets.get(number)
+        assert entry["status"] == "sent" and entry["sent_msg_id"] == "customer-reply"
+        assert f"提问{when} 1 小时，用主动消息发出" in env.group_sends[-2][1]
+        assert ga.ticket_data("recall", number, 1) in _datas(env.group_keyboards[-2])
+        assert "尚未写入" in env.group_sends[-1][1]
+        assert f"group={GROUP[:8]} (active, quoted)" in caplog.text and DRAFT not in caplog.text
+
+
+def test_active_ticket_400_retries_once_without_quote(caplog):
+    with tmpdir() as t:
+        env = _ticket_env(t, kb_writer=False)
+        number, ticket = _open_ticket(env)
+        env.adapter._ga_tickets.update(number, asked_at=time.time() - 4000)
+        bodies = _ticket_posts(env, 400)
+        with caplog.at_level(logging.INFO):
+            _quote(env, "让他用国际站", ticket)
+        first, retry = bodies
+        assert first == {**retry, "message_reference": {"message_id": "QMSG1", "ignore_get_message_error": True}}
+        assert "msg_id" not in retry and "message_reference" not in retry
+        assert retry["markdown"]["content"].startswith(f'<qqbot-at-user id="{MEMBER}" /> ')
+        assert env.adapter._ga_tickets.get(number)["sent_msg_id"] == "customer-reply"
+        assert env.adapter._ga_quote_ok and "retrying without quote" in caplog.text
+        assert "(active, no quote)" in caplog.text and GROUP not in caplog.text
+
+
+@pytest.mark.parametrize("errors", [(503,), (400, 400)])
+def test_failed_active_ticket_reports_failure_without_extra_retries(errors):
+    with tmpdir() as t:
+        env = _ticket_env(t)
+        number, ticket = _open_ticket(env)
+        env.adapter._ga_tickets.update(number, asked_at=time.time() - 4000)
+        bodies = _ticket_posts(env, *errors)
         _quote(env, "让他用国际站", ticket)
-        assert env.rewrites == [] and "已经超过 1 小时" in env.group_sends[-1][1]
+        assert len(bodies) == len(errors) and _to_customers(env) == []
+        assert "没发出去" in env.group_sends[-1][1] and "请直接到「测试群」回复 小红" in env.group_sends[-1][1]
+        assert env.adapter._ga_tickets.get(number)["status"] != "sent" and env.distilled == []
+
+
+def test_ticket_draft_switches_to_active_at_confirmation():
+    with tmpdir() as t:
+        env = _ticket_env(t, rewrite={"reply": "已经给你退款了。"}, kb_writer=False)
+        number, ticket = _open_ticket(env)
+        bodies = _ticket_posts(env)
+        _quote(env, "跟他说退款了", ticket)
+        assert not bodies and env.adapter._ga_tickets.get(number)["status"] == "drafted"
+        env.adapter._ga_tickets.update(number, asked_at=time.time() - 4000)
+        _admin_click(env, ga.ticket_data("send", number, 1), operator=TEAM_A)
+        [body] = bodies
+        assert "msg_id" not in body and body["message_reference"]["message_id"] == "QMSG1"
+        assert env.adapter._ga_tickets.get(number)["status"] == "sent"
+
+
+def test_ticket_without_question_id_is_left_to_the_team():
+    with tmpdir() as t:
+        env = _ticket_env(t)
+        number, ticket = _open_ticket(env, msg_id="")
+        bodies = _ticket_posts(env)
+        _quote(env, "让他用国际站", ticket)
+        assert not env.rewrites and not bodies and not _to_customers(env)
+        assert "缺少原提问的消息 ID" in env.group_sends[-1][1] and "1 小时" not in env.group_sends[-1][1]
         assert "请直接到「测试群」回复 小红" in env.group_sends[-1][1]
+        assert env.adapter._ga_tickets.get(number)["status"] == "open"
 
 
 def test_rewrite_and_send_failures_are_reported_not_sent():
