@@ -898,7 +898,7 @@ def format_ticket(record: dict, group_label: str, when: str, number: int = 0) ->
     if number:
         lines.append(f"要我去群里回答：引用这条工单回一句要告诉提问人的话（消息范围不是全部消息时要同时 @我；"
                      f"也可以发：回复 {number} 内容）。我润色后直接发给他。只有群主和管理员能回答工单。"
-                     f"提问超过 1 小时就只能直接到群里跟进。")
+                     "工单保留 30 天，期间都能代答。")
     else:
         lines.append("请到群里跟进。")
     return "\n".join(lines)
@@ -1530,7 +1530,8 @@ def format_auto_approved_banned_notice(entry: dict, ban_number: int, group_label
 TICKETS_FILENAME = "qq_support_tickets.json"
 TICKET_KEEP_SECONDS = 30 * 86400
 TICKET_MAX_ENTRIES = 500
-TICKET_REPLY_SECONDS = 3600  # QQ: a passive reply to a group message within 60 minutes
+TICKET_REPLY_SECONDS = 3600  # QQ's passive reply window
+TICKET_REPLY_MARGIN_SECONDS = 120  # switch to an active message before the window closes
 TICKET_RECALL_SECONDS = 120  # QQ: a group message can be recalled within 2 minutes
 TICKET_INSTRUCTION_MAX = 1000
 TICKET_DRAFT_MAX = 800
@@ -1673,11 +1674,6 @@ class TicketStore(_NumberedStore):
         entry.update(fields)
         self._save()
         return entry
-
-
-def ticket_expired(entry: dict, now: float) -> bool:
-    """True when QQ no longer takes a reply to the question (or there is no question to reply to)."""
-    return not entry.get("msg_id") or now - float(entry.get("asked_at") or 0) >= TICKET_REPLY_SECONDS
 
 
 REWRITE_SYSTEM_PROMPT = "\n".join([
@@ -1890,12 +1886,17 @@ def format_ticket_draft(number: int, entry: dict, group_label: str, draft: str, 
     ])
 
 
-def format_ticket_sent(number: int, entry: dict, group_label: str, draft: str, actor: str) -> str:
-    return "\n".join([
+def format_ticket_sent(number: int, entry: dict, group_label: str, draft: str, actor: str,
+                       *, active_age: Optional[float] = None) -> str:
+    lines = [
         f"{actor}：工单 {number} 已发到「{group_label}」，回复 {who(entry)}：",
         escape_markup(draft),
         f"发错了 2 分钟内点「↩️ 撤回」（或回复：撤回 {ticket_ref(number, entry.get('sent_rev'))}）。",
-    ])
+    ]
+    if active_age is not None:
+        when = "已超过" if active_age >= TICKET_REPLY_SECONDS else "已接近"
+        lines.append(f"提问{when} 1 小时，用主动消息发出。")
+    return "\n".join(lines)
 
 
 def format_not_answer(number: int, why: str) -> str:
@@ -1903,8 +1904,8 @@ def format_not_answer(number: int, why: str) -> str:
             f"要发的话，引用工单把要告诉客户的话说清楚。")
 
 
-def format_ticket_expired(number: int, entry: dict, group_label: str) -> str:
-    return (f"工单 {number} 的提问已经超过 1 小时，QQ 不让我再回复这条提问了，请直接到「{group_label}」"
+def format_ticket_missing_id(number: int, entry: dict, group_label: str) -> str:
+    return (f"工单 {number} 缺少原提问的消息 ID，无法代答，请直接到「{group_label}」"
             f"回复 {who(entry)}。问题：{escape_markup(entry.get('question')) or '（无）'}")
 
 
@@ -2854,7 +2855,8 @@ ADMIN_GROUP_GUIDE = "\n".join([
     "没有按钮时按草稿上写的回：发送 N-R（R 是草稿版本，旧版本的不算）。",
     "- 发错了：2 分钟内点「↩️ 撤回」或发：撤回 N（写进知识库的也一起删掉）。",
     "- 只是讨论、不像给客户的答案的话，我不会发。",
-    "- 客户提问超过 1 小时就不能回复这条提问了（QQ 的限制），要直接到群里回复。",
+    "- 工单保留 30 天，提问超过 1 小时也能代答。提问满 58 分钟后，我会用主动消息引用原提问并 @ 提问人。"
+    "如果 QQ 拒绝引用，我会去掉引用再发一次，仍会 @ 提问人。",
     "配了知识库时，发出去以后我会整理通用问答，发「待确认入库」卡片。只有群主或管理员点「✅ 确认入库」才写入，点「❌ 不入库」或 24 小时不处理都不会写入。"
     "按钮没反应时发：确认入库 C / 不入库 C（C 是卡片上的候选号）。整理出来带邮箱、电话、长数字、外链或昵称的不入库。"
     "只适用于这个人的（比如「已经给你退款了」）不入库。写错了点「🗑 删掉」或发：删知识 N。"
