@@ -178,3 +178,10 @@ wakeup_followup:
   enabled: false
   delay_hours: 24
   keywords: ["报错", "错误", "401", "429", "503", "error", "断流"]
+
+# 高频问题周报（#89）：记录问过机器人的问题（打码后存 keep_days 天），每周一 10 点把问得多又没答好的发到负责人群
+question_digest:
+  enabled: true
+  keep_days: 30
+  min_count: 3
+  max_topics: 10
