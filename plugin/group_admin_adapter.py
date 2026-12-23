@@ -61,6 +61,15 @@ INTERACTION_OK, INTERACTION_NO_PERMISSION = 0, 4
 _OPENID_RE = re.compile(r"^[A-Za-z0-9_-]+$")
 
 
+def _short_ids(exc: Any, *openids: str) -> str:
+    """*exc* as text with each full openid cut to its first 8 characters (QQ errors carry the request path)."""
+    text = str(exc)
+    for openid in openids:
+        if openid and len(openid) > 8:
+            text = text.replace(openid, openid[:8] + "…")
+    return text
+
+
 class _ReviewHTTPError(RuntimeError):
     def __init__(self, status: int, detail: Any):
         super().__init__(f"HTTP {status}: {detail}")
@@ -718,21 +727,28 @@ class GroupAdminQQAdapter(QQAdapter):
         await self._ga_notify(ga.format_failure_notice(kind, where, detail), what="Model failure notice")
 
     def _ga_feedback_for(self, event, answer: str, ephemeral: bool) -> Optional[tuple]:
-        """``(qa_id, allowed openids)`` for a final answer to a group question (issue #5), else None.
+        """``(qa_id, allowed openids)`` for a final group or private answer (#5, #114), else None.
         Only the asker and the owner may click; slash commands and ephemeral replies get none."""
         source = getattr(event, "source", None)
         question = self._ga_question(getattr(event, "text", ""))
-        if (ephemeral or getattr(source, "chat_type", "") != "group" or not answer or not answer.strip()
+        chat_type = getattr(source, "chat_type", "")
+        if (ephemeral or chat_type not in ("group", "dm") or not answer or not answer.strip()
                 or not question.strip() or question.lstrip().startswith("/")):
             return None
-        group_openid, member = str(source.chat_id or ""), str(getattr(source, "user_id", "") or "")
-        if not group_openid or not member:
+        chat_id, member = str(source.chat_id or ""), str(getattr(source, "user_id", "") or "")
+        if not chat_id or not member:
+            return None
+        owner = self._ga_config().owner_openid
+        # Hermes uses "dm" for both C2C and guild DMs. Only C2C is addressed by user openid.
+        private = chat_type == "dm"
+        if private and (member == owner or chat_id != member or self._guess_chat_type(chat_id) != "c2c"):
             return None
         raw = getattr(event, "raw_message", None)
         name = ga.display_name(raw.get("author")) if isinstance(raw, dict) else ""
-        qa_id = self._ga_support.add(group_openid, member, name, question, answer, time.time(),
-                                     msg_id=str(getattr(event, "message_id", "") or ""))
-        return qa_id, [member, self._ga_config().owner_openid]
+        qa_id = self._ga_support.add("" if private else chat_id, member, name, question, answer, time.time(),
+                                     msg_id=str(getattr(event, "message_id", "") or ""),
+                                     scene="c2c" if private else "group")
+        return qa_id, [member, owner]
 
     def _ga_followup_prompts(self, question: str, answer: str, ephemeral: bool) -> list:
         if ephemeral or not answer or not answer.strip() or question.lstrip().startswith("/"):
@@ -745,11 +761,11 @@ class GroupAdminQQAdapter(QQAdapter):
         content = self._ga_mask_outgoing(chat_id, content)  # before chunking: a key on a chunk edge too
         meta = metadata if isinstance(metadata, dict) else {}
         prompts, feedback = meta.get(self._GA_FOLLOWUPS_KEY), meta.get(self._GA_FEEDBACK_KEY)
+        chat_type = self._guess_chat_type(chat_id)
         rows = (ga.followup_keyboard(prompts).get("content", {}).get("rows", []) if prompts else [])
         if feedback:
-            rows = rows + [ga.feedback_row(*feedback)]
+            rows = rows + [ga.feedback_row(*feedback, private=chat_type == "c2c")]
         keyboard = {"content": {"rows": rows}} if rows else {}
-        chat_type = self._guess_chat_type(chat_id)
         if not keyboard or chat_type not in ("group", "c2c") or not content or not content.strip():
             return await super().send(chat_id, content, reply_to=reply_to, metadata=metadata)
         if not await self._ensure_connected():
@@ -1636,7 +1652,7 @@ class GroupAdminQQAdapter(QQAdapter):
             logger.warning("[%s] Could not reply to click: %s", self._log_tag, exc)
 
     async def _ga_on_feedback_click(self, d: dict, event) -> None:
-        """[👍 已解决] / [🙋 转人工] under a group answer (issue #5). ACK first; only the
+        """[👍 已解决] / [🙋 转人工] under a group or private answer. ACK first; only the
         asker or the owner; one escalation per answer; expired answers get a short hint."""
         if not event.id or self._dedup.is_duplicate(f"group-admin-click:{event.id}"):
             return
@@ -1645,9 +1661,12 @@ class GroupAdminQQAdapter(QQAdapter):
         now = time.time()
         record = self._ga_support.get(parsed[1], now) if parsed else None
         operator = event.operator_openid
-        group_openid = str(event.group_openid or "")
-        allowed = (parsed is not None and event.scene == "group" and bool(operator)
-                   and (record is None or operator in (record["member_openid"], cfg.owner_openid)))
+        private = event.scene == "c2c"
+        target = operator if private else str(event.group_openid or "")
+        allowed = parsed is not None and event.scene in ("group", "c2c") and bool(operator)
+        if record is not None:
+            allowed = (allowed and record["scene"] == event.scene
+                       and operator in (record["member_openid"], cfg.owner_openid))
         try:
             await self._acknowledge_interaction(event.id, INTERACTION_OK if allowed else INTERACTION_NO_PERMISSION)
         except Exception as exc:
@@ -1660,7 +1679,8 @@ class GroupAdminQQAdapter(QQAdapter):
         kind, qa_id = parsed
         if record is None:
             logger.info("[%s] Feedback click on expired answer %s", self._log_tag, qa_id)
-            await self._ga_reply_to_click(group_openid, event_id, ga.EXPIRED_REPLY, chat_type="group")
+            await self._ga_reply_to_click(target, event_id, ga.DM_EXPIRED_REPLY if private else ga.EXPIRED_REPLY,
+                                          chat_type=event.scene)
             return
         if record["resolved"] or record["escalated"]:
             logger.info("[%s] Feedback %s on answer %s ignored (already %s)", self._log_tag, kind, qa_id,
@@ -1669,29 +1689,40 @@ class GroupAdminQQAdapter(QQAdapter):
         stamp = time.strftime("%Y-%m-%dT%H:%M:%S%z", time.localtime(now))
         row = {"ts": stamp, "group_openid": record["group_openid"], "qa_id": qa_id,
                "question_len": record["question_len"]}
+        if private:
+            row["scene"] = "c2c"
         if kind == "ok":
             record["resolved"] = True
             ga.append_feedback(self._ga_feedback_path, {**row, "status": "resolved"})
             logger.info("[%s] Answer %s marked resolved", self._log_tag, qa_id)
             return
         record["escalated"] = True
-        ga.append_feedback(self._ga_feedback_path, {**row, "status": "escalated", "question": record["question"]})
+        if private and not record["username"]:
+            record["username"] = ga.clean_name(await self._ga_user_name(record["member_openid"]))
+        if not private:
+            row["question"] = record["question"]  # keep private text out of feedback statistics
+        ga.append_feedback(self._ga_feedback_path, {**row, "status": "escalated"})
         try:
             number = self._ga_tickets.add(record, now)
             logger.info("[%s] Ticket %d opened for answer %s", self._log_tag, number, qa_id)
         except Exception as exc:  # the ticket still goes out, only without a number to answer it by
             number = 0
             logger.warning("[%s] Could not save the ticket for answer %s: %s", self._log_tag, qa_id, exc)
-        ticket = ga.format_ticket(record, await self._ga_group_label(record["group_openid"]),
+        ticket = ga.format_ticket(record, await self._ga_ticket_label(record),
                                   ga.beijing_time(now), number)  # Beijing time: the container runs in UTC
         reached = await self._ga_notify(ticket, what=f"Ticket for answer {qa_id}")
         if reached:
             logger.info("[%s] Answer %s escalated to the %s", self._log_tag, qa_id,
                         "admin group" if cfg.admin_group else "owner")
-        await self._ga_reply_to_click(group_openid, event_id,
-                                      ga.ESCALATED_REPLY if reached else ga.ESCALATE_FAILED_REPLY, chat_type="group")
+        failed = ga.DM_ESCALATE_FAILED_REPLY if private else ga.ESCALATE_FAILED_REPLY
+        await self._ga_reply_to_click(target, event_id, ga.ESCALATED_REPLY if reached else failed, chat_type=event.scene)
 
     # ── Team replies to tickets (issues #83, #85) ──
+
+    async def _ga_ticket_label(self, entry: dict) -> str:
+        if entry.get("scene") == "c2c":
+            return ga.who(entry)
+        return await self._ga_group_label(entry.get("group_openid", ""))
 
     def _ga_message_responder(self, target: tuple, msg_id: str):
         """How a ticket command answers a message: a passive reply in the admin group or the owner's DM."""
@@ -1842,7 +1873,7 @@ class GroupAdminQQAdapter(QQAdapter):
                 logger.info("[%s] Ticket %d draft dropped", self._log_tag, number)
                 await respond(f"工单 {number} 的草稿不发了。")
                 return
-            label = await self._ga_group_label(entry.get("group_openid", ""))
+            label = await self._ga_ticket_label(entry)
             if not entry.get("msg_id"):
                 logger.info("[%s] Ticket %d %s: missing question id", self._log_tag, number, command.op)
                 await respond(ga.format_ticket_missing_id(number, entry, label))
@@ -1893,7 +1924,7 @@ class GroupAdminQQAdapter(QQAdapter):
             result = await self._ga_rewrite(ga.rewrite_messages(entry, instruction, is_answer=sensitive))
         except Exception as exc:
             logger.warning("[%s] Ticket %d rewrite failed: %s", self._log_tag, number, type(exc).__name__)
-            await respond(ga.TICKET_REWRITE_FAILED)
+            await respond(ga.DM_TICKET_REWRITE_FAILED if entry.get("scene") == "c2c" else ga.TICKET_REWRITE_FAILED)
             return False
         if "not_answer" in result and not sensitive:
             logger.info("[%s] Ticket %d: reply is not an answer, not sent", self._log_tag, number)
@@ -1925,9 +1956,15 @@ class GroupAdminQQAdapter(QQAdapter):
         """``{"reply": words for the asker}`` or ``{"not_answer": why}`` (see ``ga.parse_rewrite``)."""
         return ga.parse_rewrite(await self._ga_llm_text("qq_ticket_reply", messages))
 
-    async def _ga_send_group_quoted(self, group_openid: str, text: str, quote_id: str):
-        """Send an active group message and return (result, quoted). Never set passive msg_id."""
-        path = self._messages_path("group", group_openid)
+    @staticmethod
+    def _ga_ticket_target(entry: dict) -> tuple[str, str]:
+        if entry.get("scene") == "c2c":
+            return "c2c", entry["member_openid"]
+        return "group", entry.get("group_openid", "")
+
+    async def _ga_send_quoted(self, scene: str, target: str, text: str, quote_id: str):
+        """Send an active message and return (result, quoted). Never set passive msg_id."""
+        path = self._messages_path(scene, target)
         body = self._build_text_body(text, None)
         reference = {"message_id": quote_id, "ignore_get_message_error": True}
         try:
@@ -1935,41 +1972,49 @@ class GroupAdminQQAdapter(QQAdapter):
         except RuntimeError as exc:
             if not str(exc).startswith("QQ Bot API error [400]"):
                 raise
-            logger.warning("[%s] QQ refused active quote for group=%s [400]; retrying without quote",
-                           self._log_tag, group_openid[:8])
+            logger.warning("[%s] QQ refused active quote for %s=%s [400]; retrying without quote",
+                           self._log_tag, "user" if scene == "c2c" else "group", target[:8])
         return await self._post_message(path, body), False
 
     async def _ga_ticket_send(self, number: int, entry: dict, label: str, actor: str, respond) -> bool:
-        """Post ticket N's current draft in the customer group (under the ticket's lock); True when it
+        """Post ticket N's current draft in the original chat (under the ticket's lock); True when it
         went out. Learning is the caller's next step, after the lock."""
         draft = entry.get("draft", "")
-        group_openid, member = entry.get("group_openid", ""), entry.get("member_openid", "")
+        scene, target = self._ga_ticket_target(entry)
+        private = scene == "c2c"
+        member = entry.get("member_openid", "")
         text = draft
-        if self._markdown_support and _OPENID_RE.match(member):
+        if not private and self._markdown_support and _OPENID_RE.match(member):
             text = f'<qqbot-at-user id="{member}" /> {draft}'
         age = time.time() - float(entry.get("asked_at") or 0)
         active = age >= ga.TICKET_REPLY_SECONDS - ga.TICKET_REPLY_MARGIN_SECONDS
         try:
             if active:
-                result, quoted = await self._ga_send_group_quoted(group_openid, text, entry["msg_id"])
+                result, quoted = await self._ga_send_quoted(scene, target, text, entry["msg_id"])
                 mode = "active, quoted" if quoted else "active, no quote"
             else:
-                result = await self._send_group_text(group_openid, text, reply_to=entry["msg_id"])
+                sender = self._send_c2c_text if private else self._send_group_text
+                result = await sender(target, text, reply_to=entry["msg_id"])
                 mode = "passive"
             if getattr(result, "success", True) is False:
                 raise RuntimeError("QQ 未确认发送成功")
         except Exception as exc:
-            logger.warning("[%s] Ticket %d reply to group=%s failed: %s", self._log_tag, number, group_openid[:8], exc)
-            await respond(f"工单 {number} 的回答没发出去（{str(exc)[:80]}）。请直接到「{label}」回复 {ga.who(entry)}。")
+            logger.warning("[%s] Ticket %d reply to %s=%s failed: %s", self._log_tag, number,
+                           "user" if private else "group", target[:8], _short_ids(exc, target))
+            if private:
+                await respond(f"工单 {number} 的回答没发出去。请直接私聊回复 {label}。")
+            else:
+                await respond(f"工单 {number} 的回答没发出去（{str(exc)[:80]}）。请直接到「{label}」回复 {ga.who(entry)}。")
             return False
         sent_id = str(getattr(result, "message_id", "") or "")
         rev = int(entry.get("rev") or 0)
         entry = self._ga_tickets.update(number, status="sent", sent_by=actor, sent_at=time.time(),
                                         sent_msg_id=sent_id, sent_rev=rev, learned_number=None,
                                         learn_status="", learn_rev=None) or entry
-        self._ga_chat.record(group_openid, BOT_SPEAKER, kb.neutralize_tags(draft), time.time())
-        logger.info("[%s] Ticket %d reply (rev %d) sent to group=%s (%s)", self._log_tag, number, rev,
-                    group_openid[:8], mode)
+        if not private:
+            self._ga_chat.record(target, BOT_SPEAKER, kb.neutralize_tags(draft), time.time())
+        logger.info("[%s] Ticket %d reply (rev %d) sent to %s=%s (%s)", self._log_tag, number, rev,
+                    "user" if private else "group", target[:8], mode)
         await respond(ga.format_ticket_sent(number, entry, label, draft, actor, active_age=age if active else None),
                       keyboard=self._ga_recall_keyboard(number, rev) if sent_id else None)
         return True
@@ -1978,12 +2023,13 @@ class GroupAdminQQAdapter(QQAdapter):
         if entry.get("status") != "sent":
             await respond(f"工单 {number} 还没有发出去的回答。")
             return
-        recalled = await self._ga_recall_group_message(entry.get("group_openid", ""), entry.get("sent_msg_id", ""))
+        scene, target = self._ga_ticket_target(entry)
+        recalled = await self._ga_recall_message(scene, target, entry.get("sent_msg_id", ""))
         if not recalled:
             late = time.time() - float(entry.get("sent_at") or 0) >= ga.TICKET_RECALL_SECONDS
-            label = await self._ga_group_label(entry.get("group_openid", ""))
-            await respond(f"工单 {number} 的回答没撤回（{'已经超过 2 分钟' if late else 'QQ 没让撤回'}），"
-                          f"请到「{label}」发一条更正。")
+            label = await self._ga_ticket_label(entry)
+            hint = f"请私聊 {label} 发一条更正。" if scene == "c2c" else f"请到「{label}」发一条更正。"
+            await respond(f"工单 {number} 的回答没撤回（{'已经超过 2 分钟' if late else 'QQ 没让撤回'}），{hint}")
             return
         self._ga_tickets.update(number, status="recalled", recalled_by=actor)
         logger.info("[%s] Ticket %d reply recalled", self._log_tag, number)
@@ -2726,7 +2772,7 @@ class GroupAdminQQAdapter(QQAdapter):
             data = await self._api_request("GET", f"/v2/users/{quote(openid, safe='')}/info")
             return str((data or {}).get("username") or "")
         except Exception as exc:
-            logger.info("[%s] User info lookup for %s failed: %s", self._log_tag, openid[:8], exc)
+            logger.info("[%s] User info lookup for %s failed: %s", self._log_tag, openid[:8], _short_ids(exc, openid))
             return ""
 
     async def _ga_on_c2c_reject(self, d: dict) -> None:
@@ -2825,6 +2871,32 @@ class GroupAdminQQAdapter(QQAdapter):
                            message_id, group_openid, resp.status_code, detail)
             return False
         logger.info("[%s] Recalled message %s in group_openid=%s", self._log_tag, message_id, group_openid)
+        return True
+
+    async def _ga_recall_message(self, scene: str, target: str, message_id: str) -> bool:
+        """Group: ``_ga_recall_group_message``; private (#114): DELETE /v2/users/{openid}/messages/{id},
+        same rules (True on any 2xx, never raises)."""
+        if scene != "c2c":
+            return await self._ga_recall_group_message(target, message_id)
+        if not target or not message_id:
+            return False
+        path = f"/v2/users/{quote(target, safe='')}/messages/{quote(str(message_id), safe='')}"
+        try:
+            client = self._require_http_client()
+            resp = await client.request("DELETE", f"{API_BASE}{path}", headers=await self._auth_headers(),
+                                        timeout=DEFAULT_API_TIMEOUT)
+        except Exception as exc:
+            logger.warning("[%s] Recall of a private message to user=%s failed: %s", self._log_tag, target[:8], _short_ids(exc, target))
+            return False
+        if resp.status_code >= 400:
+            try:
+                detail = resp.json().get("message")
+            except Exception:
+                detail = (resp.text or "")[:200]
+            logger.warning("[%s] Recall of a private message to user=%s refused: HTTP %d %s", self._log_tag,
+                           target[:8], resp.status_code, detail)
+            return False
+        logger.info("[%s] Recalled a private message to user=%s", self._log_tag, target[:8])
         return True
 
     _GA_NAME_TTL = 1800  # seconds a looked-up nickname is kept

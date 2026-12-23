@@ -5183,3 +5183,228 @@ def test_a_digest_that_did_not_go_out_is_tried_again():
         asyncio.run(env.adapter._ga_digest_tick(monday_1030 + 60))
         asyncio.run(env.adapter._ga_digest_tick(monday_1030 + 120))
         assert len(sent) == 2 and env.adapter._ga_digest.last() == "2026-12-21"
+
+
+# ── Private answers and team replies (#114) ──
+
+def test_dm_feedback_through_hermes_ingest_and_keyboard_post():
+    with tmpdir() as t:
+        env = Env(Path(t))
+        adapter = env.adapter
+        del adapter._ingest, adapter._send_c2c_text  # use Hermes up to the HTTP boundary
+
+        async def connected():
+            return True
+
+        async def post(path, body):
+            env.posts.append((path, body))
+            return SendResult(success=True, message_id="bot-answer")
+
+        async def handle(event):
+            assert event.source.chat_type == "dm" and adapter._guess_chat_type(event.source.chat_id) == "c2c"
+            await adapter.send_final_ledgered(event, "test-dm", "先注册。", {}, reply_to=event.message_id)
+
+        adapter._ensure_connected, adapter._post_message, adapter.handle_message = connected, post, handle
+        env.c2c_message("怎么开通？", user=MEMBER, msg_id="dm-question")
+        [(path, body)] = env.posts
+        assert path == f"/v2/users/{MEMBER}/messages" and body["msg_id"] == "dm-question"
+        buttons = body["keyboard"]["content"]["rows"][-1]["buttons"]
+        assert [b["render_data"]["label"] for b in buttons] == ["👍 已解决", "🙋 转人工"]
+        assert all(b["action"]["permission"] == {"type": 2} for b in buttons)
+        assert all("到群里" in b["action"]["unsupport_tips"] for b in buttons)
+        qa = ga.parse_feedback_data(buttons[-1]["action"]["data"])[1]
+        record = adapter._ga_support.get(qa, time.time())
+        assert record["scene"] == "c2c" and record["group_openid"] == ""
+        assert record["member_openid"] == MEMBER and record["msg_id"] == "dm-question"
+        _click(env, buttons[-1]["action"]["data"], operator=MEMBER)
+        assert env.adapter._ga_tickets.get(1)["msg_id"] == "dm-question"
+
+
+def test_dm_feedback_excludes_owner_commands_ephemeral_and_failure():
+    for user, question, answer, ephemeral in (
+            (OWNER, "问题", "答案", False), (MEMBER, " /help", "说明", False),
+            (MEMBER, "问题", "等一下", True), (MEMBER, "问题", FAIL_GATEWAY_ZH, False)):
+        with tmpdir() as t:
+            env = Env(Path(t))
+            assert _answer(env, question, answer, user=user, chat_type="dm", ephemeral=ephemeral) is None
+            assert not env.adapter._ga_support._records
+
+
+def test_dm_feedback_permissions_scene_and_resolved():
+    with tmpdir() as t:
+        env = Env(Path(t))
+        qa = _answer(env, "问题", "回答", chat_type="dm")
+        _click(env, f"qa:human:{qa}", operator=OTHER_USER)
+        _click(env, f"qa:human:{qa}", operator=MEMBER, scene_code=1)
+        other = _answer(env, "群里的问题", "回答")
+        _click(env, f"qa:human:{other}", operator=MEMBER)
+        assert [code for _, code in env.acks] == [4, 4, 4] and not _feedback_rows(env)
+        _click(env, f"qa:ok:{qa}", operator=MEMBER)
+        _click(env, f"qa:human:{qa}", operator=OWNER)
+        assert env.acks[-1][1] == 0 and not env.posts and env.adapter._ga_tickets.get(1) is None
+        [row] = _feedback_rows(env)
+        assert row["scene"] == "c2c" and row["status"] == "resolved" and "question" not in row
+
+
+def test_dm_feedback_expired_and_unreachable_team(caplog):
+    async def down(*args, **kwargs):
+        raise RuntimeError("offline")
+
+    with tmpdir() as t:
+        env = _admin_env(t)
+        expired = _answer(env, "旧提问", "回答", chat_type="dm")
+        env.adapter._ga_support.get(expired, time.time())["created_at"] -= ga.FEEDBACK_TTL_SECONDS + 1
+        qa = _answer(env, "私聊问题", "回答", chat_type="dm")
+        env.adapter._send_group_text = env.adapter._send_c2c_text = down
+        for key, expected in ((expired, ga.DM_EXPIRED_REPLY), (qa, ga.DM_ESCALATE_FAILED_REPLY)):
+            iid = _click(env, f"qa:human:{key}", operator=MEMBER)
+            path, body = env.posts[-1]
+            assert path == f"/v2/users/{MEMBER}/messages" and body["event_id"] == f"INTERACTION_CREATE:{iid}"
+            assert body["markdown"]["content"] == expected and "到群里 @群主 或 @管理员" in expected
+        assert "私聊问题" not in json.dumps(_feedback_rows(env), ensure_ascii=False)
+        assert MEMBER not in caplog.text and "私聊问题" not in caplog.text
+
+
+def _open_dm_ticket(env, *, username="小蓝", operator=MEMBER, msg_id="dm-question"):
+    qa = env.adapter._ga_support.add("", MEMBER, username, "私聊问题", "最初回答", time.time(),
+                                     msg_id=msg_id, scene="c2c")
+    _click(env, f"qa:human:{qa}", operator=operator)
+    path, body = env.posts[-1]
+    assert path == f"/v2/users/{operator}/messages" and body["markdown"]["content"] == ga.ESCALATED_REPLY
+    return next(text for _, text, _ in env.group_sends + env.c2c if "转人工工单" in text)
+
+
+@pytest.mark.parametrize("nickname", ["小绿", ""])
+def test_dm_ticket_name_lookup_persistence_and_owner_reply(nickname):
+    with tmpdir() as t:
+        env = _ticket_env(t, admin=False, kb_writer=False)
+
+        async def info(method, path, **kwargs):
+            env.api_calls.append((method, path))
+            return {"username": nickname}
+
+        env.adapter._api_request = info
+        ticket = _open_dm_ticket(env, username="", operator=OWNER)
+        name = nickname or f"（无昵称）（{MEMBER[:8]}）"
+        assert f"私聊：{name}" in ticket and "去群里回答" not in ticket
+        env.adapter._ga_tickets = ga.TicketStore(env.adapter._ga_tickets.path)
+        entry = env.adapter._ga_tickets.get(1)
+        assert entry["scene"] == "c2c" and entry["username"] == nickname and not entry["group_openid"]
+        env.c2c_message("回复 1 让他用国际站")
+        assert (MEMBER, DRAFT, "dm-question") in env.c2c
+        assert f"已发到「{name}」的私聊" in env.c2c[-1][1]
+        assert env.api_calls == [("GET", f"/v2/users/{MEMBER}/info")]
+
+
+def test_dm_passive_ticket_candidate_and_recall(caplog, monkeypatch):
+    with tmpdir() as t:
+        env = _ticket_env(t)
+        monkeypatch.setattr(env.adapter._ga_chat, "record", lambda *args: pytest.fail("private chat recorded"))
+        ticket = _open_dm_ticket(env)
+        assert "私聊：小蓝" in ticket and not env.api_calls
+        del env.adapter._send_c2c_text
+
+        async def post(path, body):
+            env.posts.append((path, body))
+            return SendResult(success=True, message_id="dm/reply")
+
+        env.adapter._post_message = post
+        with caplog.at_level(logging.INFO):
+            _quote(env, "让他用国际站", ticket)
+        path, body = env.posts[-1]
+        assert path == f"/v2/users/{MEMBER}/messages" and body["msg_id"] == "dm-question"
+        assert body["markdown"]["content"] == DRAFT and not _to_customers(env)
+        assert f"sent to user={MEMBER[:8]} (passive)" in caplog.text
+        assert all(word not in caplog.text for word in (MEMBER, DRAFT, "私聊问题", "最初回答"))
+        assert "已发到「小蓝」的私聊" in env.group_sends[-2][1]
+        assert "待确认入库 · 工单 1 · 第 1 版" in env.group_sends[-1][1] and env.kb.attempts == 0
+        [entry] = env.distilled
+        assert entry["scene"] == "c2c" and entry["draft"] == DRAFT
+        prompt = ga.distill_messages(entry)[1]["content"]
+        assert "私聊问题" in prompt and DRAFT in prompt and MEMBER not in prompt
+        _confirm(env)
+        assert env.kb.pushed[0][2] == "qq-bot工单 1"
+        _admin_click(env, ga.ticket_data("recall", 1, 1), operator=TEAM_A)
+        [call] = env.http.calls
+        assert call["method"] == "DELETE" and call["url"].endswith(f"/v2/users/{MEMBER}/messages/dm%2Freply")
+        assert env.adapter._ga_tickets.get(1)["status"] == "recalled" and env.kb.deleted == ["10269"]
+
+
+@pytest.mark.parametrize("errors,mode", [((), "quoted"), ((400,), "no quote"), ((503,), ""), ((400, 400), "")])
+def test_dm_active_ticket_quote_retry_and_failure(errors, mode, caplog):
+    with tmpdir() as t:
+        env = _ticket_env(t, kb_writer=False)
+        ticket = _open_dm_ticket(env)
+        env.adapter._ga_tickets.update(1, asked_at=time.time() - (58 * 60 if mode == "quoted" else 4000))
+        bodies = []
+
+        async def post(path, body):
+            assert path == f"/v2/users/{MEMBER}/messages"
+            bodies.append(body)
+            if len(bodies) <= len(errors):
+                raise RuntimeError(f"QQ Bot API error [{errors[len(bodies) - 1]}] {path}: 请求参数错误")
+            return SendResult(success=True, message_id="active-dm")
+
+        env.adapter._post_message = post
+        with caplog.at_level(logging.INFO):
+            _quote(env, "让他用国际站", ticket)
+        assert bodies[0]["message_reference"] == {"message_id": "dm-question", "ignore_get_message_error": True}
+        assert all("msg_id" not in body and body["markdown"]["content"] == DRAFT for body in bodies)
+        assert len(bodies) == (2 if errors[:1] == (400,) else 1)
+        if len(bodies) == 2:
+            assert "message_reference" not in bodies[-1]
+        assert MEMBER not in caplog.text and DRAFT not in caplog.text and not _to_customers(env)
+        if mode:
+            assert f"sent to user={MEMBER[:8]} (active, {mode})" in caplog.text
+            assert env.adapter._ga_tickets.get(1)["sent_msg_id"] == "active-dm"
+        else:
+            assert "请直接私聊回复 小蓝" in env.group_sends[-1][1]
+            assert env.adapter._ga_tickets.get(1)["status"] != "sent"
+
+
+def test_dm_ticket_draft_recall_failure_and_missing_id():
+    with tmpdir() as t:
+        env = _ticket_env(t, kb_writer=False)
+        ticket = _open_dm_ticket(env)
+        _quote(env, "已经退款 100 元", ticket)
+        assert "确认后私聊回复 小蓝" in env.group_sends[-1][1] and not env.c2c
+        _admin_say(env, "发送 1-1", role="admin")
+        assert env.c2c == [(MEMBER, DRAFT, "dm-question")]
+        env.http.status_code = 403
+        _admin_say(env, "撤回 1", role="admin")
+        assert "请私聊 小蓝 发一条更正" in env.group_sends[-1][1]
+        assert env.adapter._ga_tickets.get(1)["status"] == "sent"
+    with tmpdir() as t:
+        env = _ticket_env(t)
+        _quote(env, "让他用国际站", _open_dm_ticket(env, msg_id=""))
+        assert "请直接私聊回复 小蓝" in env.group_sends[-1][1] and not env.c2c and not env.rewrites
+
+
+def test_ticket_without_scene_keeps_group_delivery():
+    with tmpdir() as t:
+        env = _ticket_env(t, kb_writer=False)
+        number, ticket = _open_ticket(env)
+        path = env.adapter._ga_tickets.path
+        data = json.loads(path.read_text())
+        del data["tickets"][str(number)]["scene"]
+        path.write_text(json.dumps(data))
+        env.adapter._ga_tickets = ga.TicketStore(path)
+        assert env.adapter._ga_tickets.get(number)["scene"] == "group"
+        _quote(env, "让他用国际站", ticket)
+        assert _to_customers(env) == [(GROUP, f'<qqbot-at-user id="{MEMBER}" /> {DRAFT}', "QMSG1")]
+
+
+def test_dm_ticket_lookup_and_rewrite_failure(caplog):
+    with tmpdir() as t:
+        env = _ticket_env(t, rewrite=RuntimeError("私聊问题"))
+
+        async def unavailable(method, path):
+            raise RuntimeError(path)
+
+        env.adapter._api_request = unavailable
+        with caplog.at_level(logging.INFO):
+            ticket = _open_dm_ticket(env, username="")
+            _quote(env, "让他用国际站", ticket)
+        assert f"私聊：（无昵称）（{MEMBER[:8]}）" in ticket
+        assert ga.DM_TICKET_REWRITE_FAILED in env.group_sends[-1][1] and not env.c2c
+        assert MEMBER not in caplog.text and "私聊问题" not in caplog.text
