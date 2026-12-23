@@ -34,6 +34,8 @@ from typing import Any, Optional
 from urllib.parse import quote
 from weakref import WeakValueDictionary
 
+import httpx
+
 from plugins.platforms.qqbot.adapter import QQAdapter
 from plugins.platforms.qqbot.constants import DEFAULT_API_TIMEOUT
 from plugins.platforms.qqbot.keyboards import parse_interaction_event
@@ -57,6 +59,12 @@ _LEADING_AT_RE = re.compile(r"^@\S+\s*")
 # PUT /interactions/{id} result codes (QQ: 0 成功, 4 没有权限).
 INTERACTION_OK, INTERACTION_NO_PERMISSION = 0, 4
 _OPENID_RE = re.compile(r"^[A-Za-z0-9_-]+$")
+
+
+class _ReviewHTTPError(RuntimeError):
+    def __init__(self, status: int, detail: Any):
+        super().__init__(f"HTTP {status}: {detail}")
+        self.status = status
 
 
 class _Keyboard:
@@ -813,6 +821,8 @@ class GroupAdminQQAdapter(QQAdapter):
         logger.info("[%s] Bot added to group: group_openid=%s op_member_openid=%s",
                     self._log_tag, d.get("group_openid", ""), d.get("op_member_openid", ""))
 
+    _GA_AUTO_APPROVE_RETRY_DELAY = 2.5  # seconds
+
     async def _ga_on_join_request(self, d: dict) -> None:
         group_openid = str(d.get("group_openid") or "")
         member_openid = str(d.get("member_openid") or "")
@@ -850,16 +860,32 @@ class GroupAdminQQAdapter(QQAdapter):
             await self._ga_auto_reject(cfg, d, reject_index)
             return
         if decision == ga.APPROVE:
-            try:
-                await self._ga_review(group_openid, member_openid, d.get("join_request_id"), "approve")
-            except Exception as exc:
-                logger.warning("[%s] Auto approval failed for member_openid=%s (%s); forwarding to owner",
-                               self._log_tag, member_openid, exc)
-            else:
-                logger.info("[%s] Join request approved by %s: group_openid=%s member_openid=%s",
-                            self._log_tag, "open group" if open_group else "recent order", group_openid, member_openid)
-                self._ga_pending.discard_member(group_openid, member_openid)
-                return
+            for attempt in range(2):
+                try:
+                    await self._ga_review(group_openid, member_openid, d.get("join_request_id"), "approve")
+                    break
+                except Exception as exc:
+                    server_error = isinstance(exc, _ReviewHTTPError) and 500 <= exc.status <= 599
+                    retryable = server_error or isinstance(exc, (httpx.TimeoutException, httpx.TransportError))
+                    if attempt == 0 and retryable:
+                        await asyncio.sleep(self._GA_AUTO_APPROVE_RETRY_DELAY)
+                        continue
+                    # Issue #105: report the final QQ error, not "no recent order number".
+                    detail = str(exc) or type(exc).__name__
+                    retried = " (retried once)" if attempt else ""
+                    logger.warning("[%s] Auto approval failed for member_openid=%s (%s)%s; forwarding to owner",
+                                   self._log_tag, member_openid, detail, retried)
+                    error = detail[:80]
+                    passed = "开放审批的群" if open_group else "订单号有效"
+                    await self._ga_forward_to_owner(
+                        cfg, d, f"auto approval failed: {error}{retried}",
+                        note_for=lambda n: ga.format_auto_approve_failed_note(n, passed, error))
+                    return
+            logger.info("[%s] Join request approved by %s%s: group_openid=%s member_openid=%s",
+                        self._log_tag, "open group" if open_group else "recent order",
+                        " after 1 retry" if attempt else "", group_openid, member_openid)
+            self._ga_pending.discard_member(group_openid, member_openid)
+            return
         reason = "risk_tips" if str(d.get("risk_tips") or "").strip() else "no recent order number"
         await self._ga_forward_to_owner(cfg, d, reason)
 
@@ -2773,7 +2799,7 @@ class GroupAdminQQAdapter(QQAdapter):
                 detail = resp.json().get("message")
             except Exception:
                 detail = (resp.text or "")[:200]
-            raise RuntimeError(f"HTTP {resp.status_code}: {detail}")
+            raise _ReviewHTTPError(resp.status_code, detail)
 
     async def _ga_recall_group_message(self, group_openid: str, message_id: str) -> bool:
         """DELETE /v2/groups/{group}/messages/{id} (issue #13). True on any 2xx (the body may be
