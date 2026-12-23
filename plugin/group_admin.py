@@ -492,7 +492,7 @@ def _letters(text: str) -> str:
 
 
 def nothing_to_read(text: Any, has_attachments: bool = False) -> bool:
-    """True when a group message carries nothing the model could answer: no text, only emoji, QQ
+    """True when a group or private message carries nothing the model could answer: no text, only emoji, QQ
     faces or punctuation, or QQ's 「暂不能查看该消息内容」. Images and files count as content."""
     if has_attachments:
         return False

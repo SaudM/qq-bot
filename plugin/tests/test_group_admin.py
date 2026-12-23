@@ -3259,6 +3259,19 @@ def test_wakeup_store_opt_out_prune_and_failures():
         assert store.get(MEMBER) == {}
 
 
+def test_private_message_with_nothing_to_read_is_not_answered(caplog):
+    with tmpdir() as t, caplog.at_level(logging.INFO):
+        env = _wakeup_env(t)
+        msg = env.c2c_message('<faceType=1,faceId="15",ext="eA==">', user=MEMBER)
+        env.c2c_message("😂？", user=MEMBER)
+        assert env.ingested == [] and env.c2c[0] == (MEMBER, ga.NOTHING_TO_READ_REPLY, msg) and len(env.c2c) == 2
+        assert f"Private message with nothing to read not answered: user={MEMBER[:8]}" in caplog.text
+        env.c2c_message("报错 401 了怎么办", user=MEMBER)  # a real question still goes through
+        asyncio.run(env.adapter._handle_c2c_message(  # so does a file or image without text
+            {"id": "f1", "attachments": [{"content_type": "file", "url": "u"}]}, "f1", "", {"user_openid": MEMBER}, ""))
+        assert [m[1] for m in env.ingested] == ["报错 401 了怎么办", ""] and len(env.c2c) == 2
+
+
 def test_private_error_question_queues_a_follow_up_and_is_still_answered(caplog):
     with tmpdir() as t, caplog.at_level(logging.INFO):
         env = _wakeup_env(t)
