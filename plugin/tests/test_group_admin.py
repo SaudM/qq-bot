@@ -4562,14 +4562,110 @@ def test_forget_button_and_learned_list():
         assert env.kb.deleted == [] and f"来源是「qq-bot工单 {number}」" in env.group_sends[-1][1]
 
 
-def test_tickets_older_than_an_hour_are_left_to_the_team():
+def _ticket_posts(env, *errors):
+    """Capture customer POSTs after opening the ticket, optionally refusing the first attempts."""
+    bodies = []
+
+    async def post(path, body):
+        assert path == f"/v2/groups/{GROUP}/messages"
+        bodies.append(body)
+        if len(bodies) <= len(errors):
+            raise RuntimeError(f"QQ Bot API error [{errors[len(bodies) - 1]}] {path}: refused")
+        return SendResult(success=True, message_id="customer-reply")
+
+    env.adapter._post_message = post
+    return bodies
+
+
+def test_ticket_before_margin_keeps_passive_msg_id_and_quote(caplog):
+    with tmpdir() as t:
+        env = _ticket_env(t, kb_writer=False)
+        _, ticket = _open_ticket(env, asked_ago=57 * 60)
+        del env.adapter._send_group_text  # exercise the bundled sender down to the fake POST
+        env.posts.clear()
+        with caplog.at_level(logging.INFO):
+            _quote(env, "让他用国际站", ticket)
+        [body] = [b for path, b in env.posts if path == f"/v2/groups/{GROUP}/messages"]
+        assert body["msg_id"] == "QMSG1"
+        assert body["message_reference"] == {"message_id": "QMSG1", "ignore_get_message_error": True}
+        assert "(passive)" in caplog.text
+
+
+@pytest.mark.parametrize("age,when", [(58 * 60, "已接近"), (5 * 86400, "已超过")])
+def test_old_ticket_sends_active_quote_and_keeps_recall_and_candidate(age, when, caplog):
     with tmpdir() as t:
         env = _ticket_env(t)
-        number, ticket = _open_ticket(env, asked_ago=ga.TICKET_REPLY_SECONDS - 60)
-        env.adapter._ga_tickets.update(number, asked_at=time.time() - ga.TICKET_REPLY_SECONDS - 10)
+        number, ticket = _open_ticket(env)
+        env.adapter._ga_tickets.update(number, asked_at=time.time() - age)
+        bodies = _ticket_posts(env)
+        with caplog.at_level(logging.INFO):
+            _quote(env, "让他用国际站", ticket)
+        [body] = bodies
+        assert "msg_id" not in body and _to_customers(env) == []
+        assert body["message_reference"] == {"message_id": "QMSG1", "ignore_get_message_error": True}
+        assert body["markdown"]["content"] == f'<qqbot-at-user id="{MEMBER}" /> {DRAFT}'
+        entry = env.adapter._ga_tickets.get(number)
+        assert entry["status"] == "sent" and entry["sent_msg_id"] == "customer-reply"
+        assert f"提问{when} 1 小时，用主动消息发出" in env.group_sends[-2][1]
+        assert ga.ticket_data("recall", number, 1) in _datas(env.group_keyboards[-2])
+        assert "尚未写入" in env.group_sends[-1][1]
+        assert f"group={GROUP[:8]} (active, quoted)" in caplog.text and DRAFT not in caplog.text
+
+
+def test_active_ticket_400_retries_once_without_quote(caplog):
+    with tmpdir() as t:
+        env = _ticket_env(t, kb_writer=False)
+        number, ticket = _open_ticket(env)
+        env.adapter._ga_tickets.update(number, asked_at=time.time() - 4000)
+        bodies = _ticket_posts(env, 400)
+        with caplog.at_level(logging.INFO):
+            _quote(env, "让他用国际站", ticket)
+        first, retry = bodies
+        assert first == {**retry, "message_reference": {"message_id": "QMSG1", "ignore_get_message_error": True}}
+        assert "msg_id" not in retry and "message_reference" not in retry
+        assert retry["markdown"]["content"].startswith(f'<qqbot-at-user id="{MEMBER}" /> ')
+        assert env.adapter._ga_tickets.get(number)["sent_msg_id"] == "customer-reply"
+        assert env.adapter._ga_quote_ok and "retrying without quote" in caplog.text
+        assert "(active, no quote)" in caplog.text and GROUP not in caplog.text
+
+
+@pytest.mark.parametrize("errors", [(503,), (400, 400)])
+def test_failed_active_ticket_reports_failure_without_extra_retries(errors):
+    with tmpdir() as t:
+        env = _ticket_env(t)
+        number, ticket = _open_ticket(env)
+        env.adapter._ga_tickets.update(number, asked_at=time.time() - 4000)
+        bodies = _ticket_posts(env, *errors)
         _quote(env, "让他用国际站", ticket)
-        assert env.rewrites == [] and "已经超过 1 小时" in env.group_sends[-1][1]
+        assert len(bodies) == len(errors) and _to_customers(env) == []
+        assert "没发出去" in env.group_sends[-1][1] and "请直接到「测试群」回复 小红" in env.group_sends[-1][1]
+        assert env.adapter._ga_tickets.get(number)["status"] != "sent" and env.distilled == []
+
+
+def test_ticket_draft_switches_to_active_at_confirmation():
+    with tmpdir() as t:
+        env = _ticket_env(t, rewrite={"reply": "已经给你退款了。"}, kb_writer=False)
+        number, ticket = _open_ticket(env)
+        bodies = _ticket_posts(env)
+        _quote(env, "跟他说退款了", ticket)
+        assert not bodies and env.adapter._ga_tickets.get(number)["status"] == "drafted"
+        env.adapter._ga_tickets.update(number, asked_at=time.time() - 4000)
+        _admin_click(env, ga.ticket_data("send", number, 1), operator=TEAM_A)
+        [body] = bodies
+        assert "msg_id" not in body and body["message_reference"]["message_id"] == "QMSG1"
+        assert env.adapter._ga_tickets.get(number)["status"] == "sent"
+
+
+def test_ticket_without_question_id_is_left_to_the_team():
+    with tmpdir() as t:
+        env = _ticket_env(t)
+        number, ticket = _open_ticket(env, msg_id="")
+        bodies = _ticket_posts(env)
+        _quote(env, "让他用国际站", ticket)
+        assert not env.rewrites and not bodies and not _to_customers(env)
+        assert "缺少原提问的消息 ID" in env.group_sends[-1][1] and "1 小时" not in env.group_sends[-1][1]
         assert "请直接到「测试群」回复 小红" in env.group_sends[-1][1]
+        assert env.adapter._ga_tickets.get(number)["status"] == "open"
 
 
 def test_rewrite_and_send_failures_are_reported_not_sent():

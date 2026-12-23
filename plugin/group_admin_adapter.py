@@ -1785,9 +1785,9 @@ class GroupAdminQQAdapter(QQAdapter):
                 await respond(f"工单 {number} 的草稿不发了。")
                 return
             label = await self._ga_group_label(entry.get("group_openid", ""))
-            if ga.ticket_expired(entry, time.time()):
-                logger.info("[%s] Ticket %d %s: past the reply window", self._log_tag, number, command.op)
-                await respond(ga.format_ticket_expired(number, entry, label))
+            if not entry.get("msg_id"):
+                logger.info("[%s] Ticket %d %s: missing question id", self._log_tag, number, command.op)
+                await respond(ga.format_ticket_missing_id(number, entry, label))
                 return
             if command.op == "send":
                 if entry.get("status") != "drafted" or not entry.get("draft"):
@@ -1867,6 +1867,20 @@ class GroupAdminQQAdapter(QQAdapter):
         """``{"reply": words for the asker}`` or ``{"not_answer": why}`` (see ``ga.parse_rewrite``)."""
         return ga.parse_rewrite(await self._ga_llm_text("qq_ticket_reply", messages))
 
+    async def _ga_send_group_quoted(self, group_openid: str, text: str, quote_id: str):
+        """Send an active group message and return (result, quoted). Never set passive msg_id."""
+        path = self._messages_path("group", group_openid)
+        body = self._build_text_body(text, None)
+        reference = {"message_id": quote_id, "ignore_get_message_error": True}
+        try:
+            return await self._post_message(path, {**body, "message_reference": reference}), True
+        except RuntimeError as exc:
+            if not str(exc).startswith("QQ Bot API error [400]"):
+                raise
+            logger.warning("[%s] QQ refused active quote for group=%s [400]; retrying without quote",
+                           self._log_tag, group_openid[:8])
+        return await self._post_message(path, body), False
+
     async def _ga_ticket_send(self, number: int, entry: dict, label: str, actor: str, respond) -> bool:
         """Post ticket N's current draft in the customer group (under the ticket's lock); True when it
         went out. Learning is the caller's next step, after the lock."""
@@ -1875,8 +1889,15 @@ class GroupAdminQQAdapter(QQAdapter):
         text = draft
         if self._markdown_support and _OPENID_RE.match(member):
             text = f'<qqbot-at-user id="{member}" /> {draft}'
+        age = time.time() - float(entry.get("asked_at") or 0)
+        active = age >= ga.TICKET_REPLY_SECONDS - ga.TICKET_REPLY_MARGIN_SECONDS
         try:
-            result = await self._send_group_text(group_openid, text, reply_to=entry.get("msg_id") or None)
+            if active:
+                result, quoted = await self._ga_send_group_quoted(group_openid, text, entry["msg_id"])
+                mode = "active, quoted" if quoted else "active, no quote"
+            else:
+                result = await self._send_group_text(group_openid, text, reply_to=entry["msg_id"])
+                mode = "passive"
             if getattr(result, "success", True) is False:
                 raise RuntimeError("QQ 未确认发送成功")
         except Exception as exc:
@@ -1889,8 +1910,9 @@ class GroupAdminQQAdapter(QQAdapter):
                                         sent_msg_id=sent_id, sent_rev=rev, learned_number=None,
                                         learn_status="", learn_rev=None) or entry
         self._ga_chat.record(group_openid, BOT_SPEAKER, kb.neutralize_tags(draft), time.time())
-        logger.info("[%s] Ticket %d reply (rev %d) sent to group=%s", self._log_tag, number, rev, group_openid[:8])
-        await respond(ga.format_ticket_sent(number, entry, label, draft, actor),
+        logger.info("[%s] Ticket %d reply (rev %d) sent to group=%s (%s)", self._log_tag, number, rev,
+                    group_openid[:8], mode)
+        await respond(ga.format_ticket_sent(number, entry, label, draft, actor, active_age=age if active else None),
                       keyboard=self._ga_recall_keyboard(number, rev) if sent_id else None)
         return True
 
