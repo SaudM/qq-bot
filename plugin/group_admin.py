@@ -2148,6 +2148,8 @@ def format_candidate(candidate_no: int, ticket: int, rev: int, qa: dict) -> str:
         lines.append("（没查到知识库里是否已有同样的问题；如果已有，LMU 可能不收这条。）")
     lines.append(f"候选 {candidate_no} 仅限本群群主或管理员处理（私聊仅限群主）。"
                  "点「✅ 确认入库」才会写进知识库；创建后 24 小时内不处理自动失效，不会入库。")
+    if qa.get("source_note"):  # #118: the replier spoke in the customer group, so a click carries no role
+        lines.append(f"按钮没反应时，@我 发：确认入库 {candidate_no} / 不入库 {candidate_no}")
     return "\n".join(lines)
 
 

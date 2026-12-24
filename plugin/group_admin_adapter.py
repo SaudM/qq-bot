@@ -306,6 +306,7 @@ class GroupAdminQQAdapter(QQAdapter):
     # ── Continuous chat: GROUP_MESSAGE_CREATE, recent messages as context, follow-ups without @ ──
 
     _GA_QUOTE_MATCH_MIN_CHARS = 4
+    _GA_MENTION_MATCH_SECONDS = 24 * 3600  # #118: only an @ to the asker, no quote: tickets of the last day
 
     @staticmethod
     def _ga_match_text(text: Any) -> str:
@@ -344,8 +345,9 @@ class GroupAdminQQAdapter(QQAdapter):
                 if value:
                     mentioned.add(value)
         if mentioned:
+            recent = time.time() - self._GA_MENTION_MATCH_SECONDS  # an @ alone may be small talk
             for number, entry in rows:  # ticket numbers are monotonic, so this is the newest one
-                if entry.get("member_openid") in mentioned:
+                if entry.get("member_openid") in mentioned and float(entry.get("opened_at") or 0) >= recent:
                     return number, "mention"
         return None
 

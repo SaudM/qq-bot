@@ -5559,3 +5559,24 @@ def test_direct_reply_short_quote_does_not_match():
         number, _ = _direct_ticket(env)
         _direct_group_message(env, "好的收到。", message_type=103, quoted="分组", ref_idx="OTHER")
         assert env.adapter._ga_tickets.get(number)["status"] == "open"
+
+
+def test_direct_mention_ignores_tickets_older_than_a_day_but_quote_still_matches():
+    with tmpdir() as t:
+        env = _direct_ticket_env(t, kb_writer=False)
+        number, _ = _direct_ticket(env)
+        env.adapter._ga_tickets.update(number, opened_at=time.time() - 25 * 3600)
+        _direct_group_message(env, "<@%s> 还有问题再找我。" % MEMBER, mentions=[MEMBER], msg_id="chat")
+        assert env.adapter._ga_tickets.get(number)["status"] == "open"
+        _direct_group_message(env, "回复一下。", message_type=103, quoted="新建密钥选不了 claude 分组，提示地区不可用",
+                              ref_idx="OTHER", msg_id="quoted")
+        assert env.adapter._ga_tickets.get(number)["status"] == "sent"
+
+
+def test_direct_reply_card_tells_how_to_answer_without_buttons():
+    with tmpdir() as t:
+        env = _direct_ticket_env(t)
+        _direct_ticket(env)
+        _direct_group_message(env, "<@%s> 直接回答。" % MEMBER, mentions=[MEMBER])
+        card = next(text for group, text, _ in env.group_sends if group == ADMIN and "📚 待确认入库" in text)
+        assert "按钮没反应时，@我 发：确认入库 1 / 不入库 1" in card
