@@ -44,6 +44,7 @@ plugin = sys.modules[_PKG]
 ga = sys.modules[f"{_PKG}.group_admin"]
 gaa = sys.modules[f"{_PKG}.group_admin_adapter"]
 kb = sys.modules[f"{_PKG}.kb_retriever"]
+qd = sys.modules[f"{_PKG}.question_digest"]
 
 from gateway.config import PlatformConfig  # noqa: E402
 from gateway.platforms.base import SendResult  # noqa: E402
@@ -1359,6 +1360,26 @@ def test_api_keys_are_masked_in_ticket_and_statistics(caplog):
         stored = (env.pending_path.parent / ga.FEEDBACK_FILENAME).read_text(encoding="utf-8")
         assert KEY not in ticket and KEY not in stored and KEY not in caplog.text
         assert "sk-***" in ticket and "sk-***" in stored
+
+
+def test_group_feedback_question_uses_question_digest_mask_without_changing_ticket():
+    with tmpdir() as t:
+        env = Env(Path(t))
+        question = ("手机号 13812345678，邮箱 user@example.com，订单 order_20261224ABCDEFGH，"
+                    "账号 AbCdefGhiJklMnoPqrStUv12，key sk-" + "A1b2C3d4E5f6G7h8J9k0")
+        qa_id = _answer(env, question, "答案")
+        _click(env, f"qa:human:{qa_id}", operator=MEMBER, scene_code=1)
+
+        [feedback] = _feedback_rows(env)
+        tickets = json.loads((env.pending_path.parent / ga.TICKETS_FILENAME).read_text(encoding="utf-8"))
+        ticket_question = tickets["tickets"]["1"]["question"]
+        assert ticket_question == ga.excerpt(question)
+        assert feedback["question"] == qd.mask(ticket_question, PREFIX)
+        assert "13812345678" not in feedback["question"]
+        assert "user@example.com" not in feedback["question"]
+        assert "order_20261224ABCDEFGH" not in feedback["question"]
+        assert "AbCdefGhiJklMnoPqrStUv12" not in feedback["question"]
+        assert "sk-A1b2C3d4E5f6G7h8J9k0" not in feedback["question"]
 
 
 def test_expired_or_evicted_answer_gets_a_hint():
@@ -4269,6 +4290,20 @@ def test_tool_call_markup_detection():
     for text in (DSML_REPLY.format(path="/x.png"), "前面\n< | DSML | calls>", "</｜DSML｜ invoke>"):
         assert ga.failure_detail(text) == ga.TOOL_MARKUP_DETAIL, text
     for text in ("DSML 是什么？", "用 <think> 标签", "｜DSML｜", "a | b"):
+        assert ga.failure_detail(text) is None, text
+
+
+def test_common_raw_tool_call_markers_are_detected():
+    for marker in ("<tool_call>", "</tool_call>", "<function_calls>", '<invoke name="x">',
+                   "<|tool_calls_begin|>", "<｜tool▁calls▁begin｜>", "<|tool_call|>",
+                   "<|python_tag|>", "[TOOL_CALLS]"):
+        assert ga.failure_detail(marker) == ga.TOOL_MARKUP_DETAIL, marker
+
+
+def test_tool_markup_regex_does_not_match_ordinary_markup_or_xml():
+    for text in ("正常的 **Markdown** 回答", "```html\n<div data-id='x'>内容</div>\n```",
+                 "<qqbot-at-user id=\"member\">", "<kb_context>参考片段</kb_context>",
+                 "普通尖括号 < 3 和 > 2", "<tool_calls>"):
         assert ga.failure_detail(text) is None, text
 
 

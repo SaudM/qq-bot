@@ -1734,7 +1734,7 @@ class GroupAdminQQAdapter(QQAdapter):
         if private and not record["username"]:
             record["username"] = ga.clean_name(await self._ga_user_name(record["member_openid"]))
         if not private:
-            row["question"] = record["question"]  # keep private text out of feedback statistics
+            row["question"] = qd.mask(record["question"], cfg.order_prefix)  # group question is masked in feedback only
         ga.append_feedback(self._ga_feedback_path, {**row, "status": "escalated"})
         try:
             number = self._ga_tickets.add(record, now)
