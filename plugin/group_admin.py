@@ -898,7 +898,7 @@ class SupportStore:
         self._records: dict = {}
 
     def add(self, group_openid: str, member_openid: str, name: str, question: str, answer: str,
-            now: float, msg_id: str = "", scene: str = "group") -> str:
+            now: float, msg_id: str = "", scene: str = "group", msg_idx: str = "") -> str:
         """*msg_id*: the question's message, which a team reply quotes (issue #83)."""
         import secrets
         qa_id = secrets.token_hex(4)
@@ -909,7 +909,7 @@ class SupportStore:
             "member_openid": member_openid, "username": name,
             "question": excerpt(question), "question_len": len(str(question or "")),
             "answer": excerpt(answer), "created_at": now, "resolved": False, "escalated": False,
-            "msg_id": str(msg_id or "")}
+            "msg_id": str(msg_id or ""), "msg_idx": str(msg_idx or "")}
         while len(self._records) > self.max_records:
             self._records.pop(next(iter(self._records)))  # oldest first
         return qa_id
@@ -1702,6 +1702,30 @@ def quoted_text(d: Any) -> str:
                     if isinstance(e, dict) and str(e.get("content") or "").strip())
 
 
+def message_scene_index(d: Any, key: str = "msg_idx") -> str:
+    """Read a ``msg_idx`` or ``ref_msg_idx`` value from QQ ``message_scene.ext``."""
+    if not isinstance(d, dict):
+        return ""
+    scene = d.get("message_scene")
+    ext = scene.get("ext") if isinstance(scene, dict) else d.get("message_scene_ext")
+    if isinstance(ext, dict):
+        return str(ext.get(key) or "").strip()
+    if isinstance(ext, str):
+        ext = re.split(r"[,;\s]+", ext)
+    if not isinstance(ext, (list, tuple)):
+        return ""
+    for item in ext:
+        if isinstance(item, dict) and key in item:
+            value = str(item.get(key) or "").strip()
+            if value:
+                return value
+        elif isinstance(item, str):
+            name, separator, value = item.partition("=")
+            if separator and name.strip() == key and value.strip():
+                return value.strip()
+    return ""
+
+
 class TicketStore(_NumberedStore):
     """Tickets from "🙋 转人工": the question (masked excerpt), the bot's answer, where to reply,
     and what the team sent. Keeps ``TICKET_KEEP_SECONDS`` and at most ``TICKET_MAX_ENTRIES``."""
@@ -1724,6 +1748,7 @@ class TicketStore(_NumberedStore):
             "group_openid": record.get("group_openid", ""), "member_openid": record.get("member_openid", ""),
             "username": record.get("username", ""), "question": record.get("question", ""),
             "answer": record.get("answer", ""), "msg_id": record.get("msg_id", ""),
+            "msg_idx": record.get("msg_idx", ""),
             "asked_at": float(record.get("created_at") or now), "opened_at": now, "status": "open"}
         cutoff = now - TICKET_KEEP_SECONDS
         for key in [k for k, v in data[self.KEY].items() if float(v.get("opened_at") or 0) < cutoff]:
@@ -2037,6 +2062,7 @@ class CandidateStore(_NumberedStore):
         answer = qa["answer"] + (f"\n适用范围：{scope}" if scope else "")
         self._load()[self.KEY][str(number)] = {
             "origin": origin, "ticket": ticket, "rev": rev, "question": qa["question"], "answer": answer, "scope": scope,
+            "source_note": str(qa.get("source_note") or ""),
             "state": "pending", "created_at": now, "expires_at": now + CANDIDATE_TTL_SECONDS,
             "by": by, "message_id": "", "session": session, "decided_by": "", "decided_at": None,
             "learned": None, "row_id": "",
@@ -2121,6 +2147,8 @@ def format_candidate(candidate_no: int, ticket: int, rev: int, qa: dict) -> str:
     title = "📚 待确认入库 · 修改知识库已有条目" if old else "📚 待确认入库"
     label = "补答" if qa.get("origin") == "topic" else "工单"
     lines = [f"{title} · {label} {ticket} · 第 {rev} 版（尚未写入）"]
+    if qa.get("source_note"):
+        lines.append(f"来源：{escape_markup(qa['source_note'])}")
     if old:  # #102: LMU would drop a second row with the same question; this one changes the first
         lines += [f"知识库里已经有这个问题，确认后替换原来那条：",
                   f"原来的答：{escape_markup(excerpt(old.get('answer'), 300))}", "新的："]
@@ -2131,6 +2159,8 @@ def format_candidate(candidate_no: int, ticket: int, rev: int, qa: dict) -> str:
         lines.append("（没查到知识库里是否已有同样的问题；如果已有，LMU 可能不收这条。）")
     lines.append(f"候选 {candidate_no} 仅限本群群主或管理员处理（私聊仅限群主）。"
                  "点「✅ 确认入库」才会写进知识库；创建后 24 小时内不处理自动失效，不会入库。")
+    if qa.get("source_note"):  # #118: the replier spoke in the customer group, so a click carries no role
+        lines.append(f"按钮没反应时，@我 发：确认入库 {candidate_no} / 不入库 {candidate_no}")
     return "\n".join(lines)
 
 
@@ -2939,6 +2969,7 @@ ADMIN_GROUP_GUIDE = "\n".join([
     "客户在群里或私聊点了「🙋 转人工」，这里会收到「🙋 转人工工单 N」，写着问题和我原来的回答。",
     "要回答：引用这条工单回一句，说清楚要告诉客户什么（例：让他用国际站，再重新建一个 key）。"
     "我会改写成对客户说的话。群里提问的，回原群引用提问并 @他；私聊提问的，只发回他的私聊。这里回一条「已发到…」。"
+    "也可以直接在客户群里引用客户的提问回复，我也会记下来并发入库卡片。"
     "消息范围不是「获取群内全部消息」时，引用的同时要 @我；也可以发：回复 N 要告诉客户的话。",
     "- 涉及退款、金额、价格、到账时间、承诺、微信号手机号、非官方链接的，先发草稿，点「✅ 发送」才发。"
     "没有按钮时按草稿上写的回：发送 N-R（R 是草稿版本，旧版本的不算）。",

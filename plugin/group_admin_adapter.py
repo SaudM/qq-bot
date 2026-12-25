@@ -305,6 +305,81 @@ class GroupAdminQQAdapter(QQAdapter):
 
     # ── Continuous chat: GROUP_MESSAGE_CREATE, recent messages as context, follow-ups without @ ──
 
+    _GA_QUOTE_MATCH_MIN_CHARS = 4
+    _GA_MENTION_MATCH_SECONDS = 24 * 3600  # #118: only an @ to the asker, no quote: tickets of the last day
+
+    @staticmethod
+    def _ga_match_text(text: Any) -> str:
+        return re.sub(r"\s+", "", str(text or "")).casefold()
+
+    def _ga_direct_ticket_match(self, d: dict, group_openid: str, mentions) -> Optional[tuple]:
+        """Return ``(ticket number, ref|quote|mention)`` for an open group ticket."""
+        rows = []
+        for number in reversed(self._ga_tickets.numbers()):
+            entry = self._ga_tickets.get(number)
+            if (entry and entry.get("scene", "group") == "group" and entry.get("status") == "open"
+                    and entry.get("group_openid") == group_openid):
+                rows.append((number, entry))
+        if not rows:
+            return None
+
+        reference = ga.message_scene_index(d, "ref_msg_idx")
+        if reference:
+            for number, entry in rows:
+                if entry.get("msg_idx") and entry["msg_idx"] == reference:
+                    return number, "ref"
+
+        quoted = self._ga_match_text(ga.quoted_text(d))
+        if len(quoted) >= self._GA_QUOTE_MATCH_MIN_CHARS:  # a short quote like 「好」 matches too much
+            for number, entry in rows:
+                question = self._ga_match_text(entry.get("question"))
+                if question and (question in quoted or quoted in question):
+                    return number, "quote"
+
+        mentioned = set()
+        for mention in mentions or ():
+            if not isinstance(mention, dict):
+                continue
+            for key in ("member_openid", "user_openid", "openid"):
+                value = str(mention.get(key) or "")
+                if value:
+                    mentioned.add(value)
+        if mentioned:
+            recent = time.time() - self._GA_MENTION_MATCH_SECONDS  # an @ alone may be small talk
+            for number, entry in rows:  # ticket numbers are monotonic, so this is the newest one
+                if entry.get("member_openid") in mentioned and float(entry.get("opened_at") or 0) >= recent:
+                    return number, "mention"
+        return None
+
+    def _ga_direct_reply_text(self, content: str) -> str:
+        """The whole first message a team member sends for the ticket; later ones do not count (the
+        ticket is no longer open). The card lets the team edit it."""
+        return ga.clean_draft(self._ga_strip_mentions(content)).strip()
+
+    async def _ga_answer_direct_group_ticket(self, number: int, content: str, author: dict, match: str) -> bool:
+        """Mark one open ticket as answered by a team member in its customer group."""
+        async with self._ga_ticket_lock(number):
+            entry = self._ga_tickets.get(number) or {}
+            if entry.get("status") != "open" or entry.get("scene", "group") != "group":
+                return False
+            draft = self._ga_direct_reply_text(content)
+            if not draft:
+                return False
+            actor = ga.display_name(author) or f"（{str(author.get('member_openid') or '')[:8]}）"
+            rev = int(entry.get("rev") or 0) + 1
+            now = time.time()
+            self._ga_tickets.update(number, instruction=draft, draft=draft, rev=rev, status="sent",
+                                    sent_by=actor, sent_at=now, sent_msg_id="", sent_rev=rev,
+                                    sent_via="group_direct", learned_number=None, learn_status="", learn_rev=None)
+        logger.info("[%s] Ticket %d answered directly in group=%s by member=%s (match=%s)", self._log_tag,
+                    number, str(entry.get("group_openid") or "")[:8], str(author.get("member_openid") or "")[:8],
+                    match)
+        if self._kb.enabled:
+            async def respond(text: str, keyboard=None) -> None:
+                await self._ga_notify(text, keyboard, what=f"Ticket {number} direct group reply")
+            await self._ga_candidate_create(number, rev, actor, respond)
+        return True
+
     async def _ga_on_full_group_message(self, d: Any) -> None:
         """Every group message in "获取群内全部消息" mode. Kept in memory as context; answered when it
         @s the bot, or when its sender @'d the bot within ``chat_window_seconds`` and does not @
@@ -337,6 +412,11 @@ class GroupAdminQQAdapter(QQAdapter):
         self._ga_remember_name(group_openid, member, ga.display_name(author))  # for 最近退群 (#66)
         self._ga_watch_spam(d, group_openid, member, content)
         addressed, to_others, mentions = await self._ga_mentions(d, group_openid, content)
+        if not addressed and str(author.get("member_role") or "") in ga.ADMIN_GROUP_MANAGER_ROLES:
+            direct = self._ga_direct_ticket_match(d, group_openid, mentions)
+            if direct is not None and await self._ga_answer_direct_group_ticket(direct[0], content, author, direct[1]):
+                self._ga_chat.record(group_openid, ga.display_name(author), self._ga_strip_mentions(content), time.time())
+                return
         if not self._ga_full_mode_logged:
             self._ga_full_mode_logged = True
             logger.info("[%s] Receiving all group messages (GROUP_MESSAGE_CREATE): fields=%s mention_fields=%s",
@@ -769,9 +849,10 @@ class GroupAdminQQAdapter(QQAdapter):
             return None
         raw = getattr(event, "raw_message", None)
         name = ga.display_name(raw.get("author")) if isinstance(raw, dict) else ""
+        msg_idx = ga.message_scene_index(raw) if isinstance(raw, dict) else ""
         qa_id = self._ga_support.add("" if private else chat_id, member, name, question, answer, time.time(),
                                      msg_id=str(getattr(event, "message_id", "") or ""),
-                                     scene="c2c" if private else "group")
+                                     scene="c2c" if private else "group", msg_idx=msg_idx)
         return qa_id, [member, owner]
 
     def _ga_followup_prompts(self, question: str, answer: str, ephemeral: bool) -> list:
@@ -2057,6 +2138,9 @@ class GroupAdminQQAdapter(QQAdapter):
         if entry.get("status") != "sent":
             await respond(f"工单 {number} 还没有发出去的回答。")
             return
+        if entry.get("sent_via") == "group_direct":
+            await respond(f"工单 {number} 是 {entry.get('sent_by') or '团队成员'} 在群里直接回的，机器人撤不了，请到群里自己撤回")
+            return
         scene, target = self._ga_ticket_target(entry)
         recalled = await self._ga_recall_message(scene, target, entry.get("sent_msg_id", ""))
         if not recalled:
@@ -2167,6 +2251,8 @@ class GroupAdminQQAdapter(QQAdapter):
                 await respond(ga.format_candidate_unsafe(number, problems))
             return
         qa = dict(qa)
+        if not topic and entry.get("sent_via") == "group_direct":
+            qa["source_note"] = f"来自 {entry.get('sent_by') or '团队成员'} 在群里的直接回复"
         try:  # #102: a question LMU already has would be dropped as a duplicate; change that row instead
             same = await self._kb.find_same(qa["question"])
         except Exception as exc:

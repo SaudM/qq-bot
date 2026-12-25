@@ -5443,3 +5443,175 @@ def test_dm_ticket_lookup_and_rewrite_failure(caplog):
         assert f"私聊：（无昵称）（{MEMBER[:8]}）" in ticket
         assert ga.DM_TICKET_REWRITE_FAILED in env.group_sends[-1][1] and not env.c2c
         assert MEMBER not in caplog.text and "私聊问题" not in caplog.text
+
+# ── Direct customer-group replies to tickets (issue #118) ──
+
+
+def _direct_ticket_env(t, *, kb_writer=True):
+    env = _ticket_env(t, kb_writer=kb_writer)
+    env.adapter._group_policy, env.adapter._group_allow_from = "allowlist", [GROUP]
+    env.adapter._ga_bot_ids[GROUP] = BOT
+    return env
+
+
+def _direct_ticket(env, *, asker=MEMBER, question="新建密钥选不了 claude 分组，提示地区不可用", msg_idx="QIDX"):
+    number, ticket = _open_ticket(env, msg_id="QMSG", question=question)
+    env.adapter._ga_tickets.update(number, msg_idx=msg_idx)
+    return number, ticket
+
+
+def _direct_group_message(env, content, *, mentions=(), message_type=0, quoted="", ref_idx="",
+                           member=TEAM_A, role="admin", name="小李", msg_id=None):
+    d = {"id": msg_id or f"direct-{time.monotonic_ns()}", "group_openid": GROUP, "content": content,
+         "author": {"member_openid": member, "member_nickname": name, "member_role": role},
+         "mentions": [{"member_openid": value, "bot": value == BOT} for value in mentions]}
+    if message_type:
+        d["message_type"] = message_type
+        d["msg_elements"] = [{"content": quoted}]
+    if ref_idx:
+        d["message_scene"] = {"ext": [f"ref_msg_idx={ref_idx}"]}
+    asyncio.run(env.adapter._ga_on_full_group_message(d))
+    return d
+
+
+@pytest.mark.parametrize("mode", ["ref", "quote", "mention"])
+def test_direct_customer_group_reply_matches_ref_quote_or_mention(mode, caplog):
+    with tmpdir() as t:
+        env = _direct_ticket_env(t, kb_writer=False)
+        number, _ = _direct_ticket(env)
+        customer_count = len(_to_customers(env))
+        kwargs = {"mentions": [MEMBER] if mode == "mention" else ()}
+        if mode == "ref":
+            kwargs.update(message_type=103, quoted="无关的旧消息", ref_idx="QIDX")
+        elif mode == "quote":
+            kwargs.update(message_type=103, quoted="新建密钥选不了 claude 分组，提示地区不可用", ref_idx="OTHER")
+        with caplog.at_level(logging.INFO):
+            _direct_group_message(env, "<@%s> 第一句。第二句。" % MEMBER, **kwargs)
+        entry = env.adapter._ga_tickets.get(number)
+        assert entry["status"] == "sent" and entry["sent_via"] == "group_direct"
+        assert entry["draft"] == "第一句。第二句。" and entry["sent_msg_id"] == ""
+        assert len(_to_customers(env)) == customer_count
+        assert f"Ticket {number} answered directly in group={GROUP[:8]} by member={TEAM_A[:8]} (match={mode})" in caplog.text
+
+
+def test_direct_mention_uses_the_askers_most_recent_open_ticket():
+    with tmpdir() as t:
+        env = _direct_ticket_env(t, kb_writer=False)
+        first, _ = _direct_ticket(env, msg_idx="QIDX1")
+        second, _ = _direct_ticket(env, msg_idx="QIDX2")
+        _direct_group_message(env, "<@%s> 最近这句。" % MEMBER, mentions=[MEMBER])
+        assert env.adapter._ga_tickets.get(first)["status"] == "open"
+        assert env.adapter._ga_tickets.get(second)["status"] == "sent"
+
+
+def test_direct_reply_requires_manager_role_and_does_not_run_for_at_bot_or_missing_ticket():
+    with tmpdir() as t:
+        env = _direct_ticket_env(t, kb_writer=False)
+        number, _ = _direct_ticket(env)
+        customer_count = len(_to_customers(env))
+        _direct_group_message(env, "<@%s> 普通成员。" % MEMBER, mentions=[MEMBER], member=TEAM_B, role="member",
+                              msg_id="plain-member")
+        _direct_group_message(env, "<@%s> <@%s> 帮他看一下这个分组。" % (MEMBER, BOT), mentions=[MEMBER, BOT], msg_id="at-bot")
+        _direct_group_message(env, "没有对应工单。", mentions=[OTHER_USER], msg_id="no-ticket")
+        assert env.adapter._ga_tickets.get(number)["status"] == "open"
+        assert not any("第一句" in text or "直接回答" in text for _, text, _ in _to_customers(env)[customer_count:])
+
+
+def test_direct_reply_does_not_match_private_ticket():
+    with tmpdir() as t:
+        env = _direct_ticket_env(t, kb_writer=False)
+        _open_dm_ticket(env)
+        _direct_group_message(env, "<@%s> 群里回复。" % MEMBER, mentions=[MEMBER])
+        assert env.adapter._ga_tickets.get(1)["scene"] == "c2c"
+        assert env.adapter._ga_tickets.get(1)["status"] == "open"
+
+
+def test_direct_reply_with_kb_creates_card_with_source_and_no_customer_message():
+    with tmpdir() as t:
+        env = _direct_ticket_env(t)
+        number, _ = _direct_ticket(env)
+        customer_count = len(_to_customers(env))
+        _direct_group_message(env, "<@%s> 第一句。第二句。" % MEMBER, mentions=[MEMBER])
+        assert len(_to_customers(env)) == customer_count
+        card = next(text for group, text, _ in env.group_sends if group == ADMIN and "📚 待确认入库" in text)
+        assert "来源：来自 小李 在群里的直接回复" in card
+        assert env.adapter._ga_candidates.get(1)["ticket"] == number
+
+
+def test_direct_reply_without_kb_only_marks_ticket():
+    with tmpdir() as t:
+        env = _direct_ticket_env(t, kb_writer=False)
+        number, _ = _direct_ticket(env)
+        admin_count = len([x for x in env.group_sends if x[0] == ADMIN])
+        _direct_group_message(env, "<@%s> 直接回答。" % MEMBER, mentions=[MEMBER])
+        entry = env.adapter._ga_tickets.get(number)
+        assert entry["status"] == "sent" and entry["sent_via"] == "group_direct"
+        assert len([x for x in env.group_sends if x[0] == ADMIN]) == admin_count
+        assert env.adapter._ga_candidates.numbers() == []
+
+
+def test_direct_reply_recall_explains_that_bot_cannot_recall():
+    with tmpdir() as t:
+        env = _direct_ticket_env(t, kb_writer=False)
+        number, _ = _direct_ticket(env)
+        _direct_group_message(env, "<@%s> 直接回答。" % MEMBER, mentions=[MEMBER])
+        before_delete = [c for c in env.http.calls if c.get("method") == "DELETE"]
+        _admin_say(env, f"撤回 {number}", role="admin")
+        assert "在群里直接回的，机器人撤不了，请到群里自己撤回" in env.group_sends[-1][1]
+        assert env.adapter._ga_tickets.get(number)["status"] == "sent"
+        assert [c for c in env.http.calls if c.get("method") == "DELETE"] == before_delete
+
+
+def test_message_scene_index_is_saved_and_tolerates_other_ext_shapes():
+    assert ga.message_scene_index({"message_scene": {"ext": ["msg_idx=REFIDX_Q"]}}) == "REFIDX_Q"
+    assert ga.message_scene_index({"message_scene": {"ext": {"ref_msg_idx": "REFIDX_R"}},
+                                   }, "ref_msg_idx") == "REFIDX_R"
+    assert ga.message_scene_index({"message_scene": {"ext": ["broken"]}}) == ""
+    with tmpdir() as t:
+        support = ga.SupportStore()
+        qa_id = support.add(GROUP, MEMBER, "小红", "问题", "回答", time.time(), msg_idx="REFIDX_Q")
+        record = support.get(qa_id, time.time())
+        assert record["msg_idx"] == "REFIDX_Q"
+        tickets = ga.TicketStore(Path(t) / "tickets.json")
+        number = tickets.add(record, time.time())
+        assert tickets.get(number)["msg_idx"] == "REFIDX_Q"
+
+
+def test_direct_reply_keeps_the_whole_first_message_and_ignores_later_ones():
+    with tmpdir() as t:
+        env = _direct_ticket_env(t, kb_writer=False)
+        number, _ = _direct_ticket(env)
+        _direct_group_message(env, "<@%s> 国内站只有国产模型。GPT 要到国际站用。" % MEMBER, mentions=[MEMBER],
+                              msg_id="team-1")
+        _direct_group_message(env, "<@%s> 补充一句。" % MEMBER, mentions=[MEMBER], msg_id="team-2")
+        entry = env.adapter._ga_tickets.get(number)
+        assert entry["draft"] == "国内站只有国产模型。GPT 要到国际站用。" and entry["rev"] == 1
+
+
+def test_direct_reply_short_quote_does_not_match():
+    with tmpdir() as t:
+        env = _direct_ticket_env(t, kb_writer=False)
+        number, _ = _direct_ticket(env)
+        _direct_group_message(env, "好的收到。", message_type=103, quoted="分组", ref_idx="OTHER")
+        assert env.adapter._ga_tickets.get(number)["status"] == "open"
+
+
+def test_direct_mention_ignores_tickets_older_than_a_day_but_quote_still_matches():
+    with tmpdir() as t:
+        env = _direct_ticket_env(t, kb_writer=False)
+        number, _ = _direct_ticket(env)
+        env.adapter._ga_tickets.update(number, opened_at=time.time() - 25 * 3600)
+        _direct_group_message(env, "<@%s> 还有问题再找我。" % MEMBER, mentions=[MEMBER], msg_id="chat")
+        assert env.adapter._ga_tickets.get(number)["status"] == "open"
+        _direct_group_message(env, "回复一下。", message_type=103, quoted="新建密钥选不了 claude 分组，提示地区不可用",
+                              ref_idx="OTHER", msg_id="quoted")
+        assert env.adapter._ga_tickets.get(number)["status"] == "sent"
+
+
+def test_direct_reply_card_tells_how_to_answer_without_buttons():
+    with tmpdir() as t:
+        env = _direct_ticket_env(t)
+        _direct_ticket(env)
+        _direct_group_message(env, "<@%s> 直接回答。" % MEMBER, mentions=[MEMBER])
+        card = next(text for group, text, _ in env.group_sends if group == ADMIN and "📚 待确认入库" in text)
+        assert "按钮没反应时，@我 发：确认入库 1 / 不入库 1" in card
