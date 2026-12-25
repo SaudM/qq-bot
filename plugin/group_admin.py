@@ -981,10 +981,21 @@ _BILLING_LABEL_RE = re.compile(
 _BALANCE_WORDS = ("insufficient", "balance", "quota", "billing", "credit", "余额", "欠费")
 
 
-# The bot runs with no tools; a model that still "calls" one writes the call as text. DeepSeek's form
-# (seen 12-19, a private chat got it verbatim): <｜DSML｜ calls> <｜DSML｜ invoke name="..."> ...
-# Full-width "｜" or ASCII "|" around DSML, any spacing. Such a reply is answered like a failed turn.
-_TOOL_MARKUP_RE = re.compile(r"<\s*/?\s*[｜|]\s*DSML\s*[｜|]")
+# The bot runs with no tools; a model that still "calls" one writes the call as text. Keep this list
+# to exact, known tool-call markers so ordinary angle-bracket text and XML/HTML examples stay answers.
+_TOOL_MARKUP_RE = re.compile(
+    r"(?:"
+    r"<\s*/?\s*[｜|]\s*DSML\s*[｜|]"
+    r"|</?tool_call>"
+    r"|<function_calls>"
+    r"|<invoke name="
+    r"|<\|tool_calls_begin\|>"
+    r"|<｜tool▁calls▁begin｜>"
+    r"|<\|tool_call\|>"
+    r"|<\|python_tag\|>"
+    r"|\[TOOL_CALLS\]"
+    r")"
+)
 TOOL_MARKUP_DETAIL = "模型没有回答，输出了原始的工具调用标记"
 
 
