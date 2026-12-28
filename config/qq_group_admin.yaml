@@ -39,17 +39,19 @@ reject_keywords: []
 welcome_text: |
   **欢迎加入灵眸用户群！**
 
-  ⚠️ **谨防诈骗**
-  群内可能混入第三方推广号，请勿轻信私聊、链接或二维码，请认准群管理员。
+  ⚠️ **谨防诈骗**：群内可能混入第三方推广号，请勿轻信私聊、链接或二维码，请认准群管理员。
 
   🔗 **官方网址（仅认准以下地址）**
 
-  - 国际站「全量模型」：[api.lmuai.ai](https://api.lmuai.ai)
-  - 国内站「国产大模型」：[api.lmuai.com](https://api.lmuai.com)
+  - 国际站「全量模型」：[lmuai.org](https://lmuai.org)
+  - 国内站「仅国产模型」：[api.lmuai.com](https://api.lmuai.com)
   - 官方社区：[community.lmuai.ai](https://community.lmuai.ai)
-  - 官方文档：[docs.lmuai.ai](https://docs.lmuai.ai)（国际站）、[docs.lmuai.com](https://docs.lmuai.com)（国内站）
+  - 官方文档：[docs.lmuai.com](https://docs.lmuai.com)
+  - 官方blog：[blog.lmuai.com](https://blog.lmuai.com)
+  - 官方立刻图：[liketu.ai](https://liketu.ai)
 
   📢 发现可疑账号，请 @管理员 举报
+
   💬 有问题请 @我
 
 # 欢迎语下面的按钮（选填，删掉这一段就不带按钮）。最多 5 行，每行最多 5 个。
